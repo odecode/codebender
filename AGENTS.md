@@ -1,0 +1,57 @@
+# briev-agent — agent operating manual
+
+Read this before changing anything. It is short on purpose.
+
+## What this is
+
+A coding agent harness written **entirely in Briev**. The deliverable is a
+native binary (`bagent`) plus the stdlib improvements it forces into Briev
+upstream.
+
+## Hard rules
+
+1. **Briev only.** No Rust, TypeScript, Python, or any other language in the
+   harness. Bash is allowed **only** for build/test/plumbing scripts under
+   `scripts/`. If you feel you need another language, stop and record why in
+   `docs/` — that is a design decision, not a shortcut.
+
+2. **No private stdlib copies.** When you need something the stdlib lacks, add
+   it upstream in the Briev checkout, then consume it through the pin. Update
+   `docs/stdlib-gaps.md`. Never vendor a module into `src/`.
+
+3. **Contracts on every callable.** Every `defn` and `node` carries `[pre][post]`.
+   The postcondition describes the returned value. Contracts are the spec —
+   do not weaken one to make code pass; fix the code.
+
+4. **Verify before extending.** Build and run the test for the layer you touch
+   before moving up. A green `scripts/test.sh` is the floor, not the goal.
+
+5. **Pin awareness.** `toolchain.toml` names the compiler commit. If the
+   checkout moves, update the pin and say so in the commit.
+
+6. **Record reality.** When a phase's acceptance check passes (or a blocker is
+   found), record the exact command and outcome in `ROADMAP.md` or a dated note
+   under `docs/`. Do not claim success that was not run.
+
+## Working loop
+
+```bash
+scripts/build.sh            # compile src/main.bv -> build/main
+./build/main version        # smoke
+scripts/test.sh             # all tests
+scripts/test.sh tests/tier1/smoke.bv   # one test
+scripts/pin-check.sh        # confirm the toolchain matches the pin
+```
+
+## Layout and layering
+
+Bottom-up, strictly: platform → encoding → crypto → transport → model → agent →
+interface. A layer may depend only on layers below it. See `DESIGN.md §4`.
+
+## Definition of done for a change
+
+- Compiles on the pinned toolchain with no new errors.
+- Has a test (golden or known-answer) that fails before and passes after.
+- Contracts are present and honest.
+- `scripts/test.sh` is green.
+- Any stdlib gap it exposed is recorded in `docs/stdlib-gaps.md`.

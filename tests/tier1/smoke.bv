@@ -1,0 +1,8 @@
+// smoke — proves the test harness runs and pins stdout.
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    println!("ok");
+    done = true;
+    term;
+};

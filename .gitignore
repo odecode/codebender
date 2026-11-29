@@ -1,0 +1,12 @@
+# Build output
+/build/
+*.ll
+*.o
+
+# Local scratch
+/.scratch/
+/tmp/
+
+# Editor
+*.swp
+.vscode/

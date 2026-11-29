@@ -1,0 +1,30 @@
+# Pinned Briev toolchain for briev-agent.
+#
+# The harness is written in Briev and compiled by an exact compiler revision.
+# `scripts/pin-check.sh` verifies the checkout matches these fields.
+#
+# The compiler checkout is a sibling worktree, not vendored here: Briev is
+# under active development and the harness intentionally tracks upstream.
+# Stdlib gaps the harness needs are added upstream (see docs/stdlib-gaps.md)
+# and consumed through this pin.
+
+[briev]
+repo    = "https://github.com/Randozart/briev-lang.git"
+tag     = "v1.0.0"
+commit  = "6d395c387c96eeb05e8d58e5adf76e5d7014f36a"
+version = "1.0.0"
+
+# sha256 of target/release/brievc built from `commit` on this host.
+# Informational; the binary is rebuilt per host, so this is a sanity check,
+# not a hard gate. First 16 hex chars.
+binary_sha256_prefix = "b24b904ad490172a"
+
+# Paths (relative to this repo) that the build scripts resolve by default.
+# Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
+checkout = "../briev-synced-main"
+brievc   = "../briev-synced-main/target/release/brievc"
+stdlib   = "../briev-synced-main/lib"
+
+[harness]
+name    = "bagent"
+version = "0.0.1"
