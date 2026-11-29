@@ -1,7 +1,7 @@
 # Codebender — design priorities and tradeoffs
 
-**Status: draft for discussion.** This document decides *what we optimize for and
-what we knowingly give up*. It is the "why" behind `DESIGN.md`.
+This document decides *what we optimize for and what we knowingly give up*. It
+is the "why" behind `DESIGN.md`.
 
 Sources: the OpenCode session *"Claude Code npm source"* (the harness comparison
 and the code-performance analysis), `~/harness-compare/{ARCHITECTURE,ASSESSMENT}.md`,
@@ -9,6 +9,16 @@ and the paper *Harness Engineering: Anatomy, Architecture, and Evolution of
 Coding Agents* (Barbaste et al., arXiv:2609.00006, July 2026), a source-code study
 of eleven production harnesses (Claude Code, Codex CLI, Gemini CLI, Mistral Vibe,
 OpenHands, Aider, Mini-SWE-Agent, Hermes, Pi, OpenCode, OpenClaw).
+
+**Decided (2026-11-29):**
+- **D1 — Purpose priority: co-equal.** Harness quality and Briev stress-testing
+  are both first-class. The transport stack (crypto, DNS, TLS, HTTP) is on the
+  critical path, not deferred.
+- **D2 — What we want: minimal and fast, with OpenCode-like UX and sensible
+  defaults.** Small memory footprint and efficient execution are first-order
+  design constraints, not optimizations to add later.
+- **D3 — Measurement: deferred.** Build the eval suite once there is a loop to
+  measure. Until then, design for measurement but do not build it.
 
 ---
 
@@ -22,14 +32,13 @@ SWE-Bench numbers, and that going beyond them is primarily a *model* question.
 
 Most of a production harness's code mass — sandboxing, permission UX, TUI,
 transports, MCP catalogs, plugin marketplaces — buys *production readiness*, not
-capability. That is not an argument against building it. It is an argument for
-being **deliberate about what we spend effort on**, and for **measuring** instead
-of guessing.
+capability.
 
-Codebender has a genuine conflict here that the paper does not: two of our three
-purposes (stress-test Briev, learn agentic SE) push us to build layers the paper
-says are not accuracy levers. We accept that consciously and keep the two goals
-separated.
+Codebender has a conflict the paper does not: two of our three purposes
+(stress-test Briev, learn agentic SE) push us to build layers the paper says are
+**not** accuracy levers. We have chosen to build them anyway (D1), consciously,
+and to keep the two goals separable so the accuracy core can still be reasoned
+about and measured on its own.
 
 ## 2. The levers that actually move code accuracy
 
@@ -58,66 +67,92 @@ Ranked by evidence strength (paper Observations 2, 4, 5, 7, 9 and Recs. 1–8):
 8. **Not multi-agent.** ~15× tokens; not an accuracy lever. Add only for a
    concrete breadth-first exploration phase.
 
-## 3. Codebender's purpose hierarchy
-
-When goals conflict, this is the order that resolves them:
+## 3. Purpose hierarchy
 
 1. **A harness we like and fully control.** Own the whole stack. No borrowed
    abstractions we cannot see through.
 2. **Stress-test Briev.** Build real systems in it; find and fix gaps upstream.
 3. **Learn agentic software engineering.** Measure, iterate, keep what works.
 
-Constraint that shapes everything: **Briev only, zero third-party runtime
-deps.** Bash is build plumbing, not the harness.
+1 and 2 are **co-equal** (D1). When they conflict, prefer the choice that keeps
+both honest rather than silently dropping one.
 
-## 4. Priorities, in build order
+## 4. Operating principles (from D2)
 
-| # | Priority | Leverage | Notes |
-|---|---|---|---|
-| P1 | Model access (client + streaming) | prerequisite | OpenAI-compatible first; OpenRouter, then local. |
-| P2 | Edit tool with exact-substring contract | **highest accuracy lever** | Plus a per-model metadata table. |
-| P3 | Deterministic retrieval: read/glob/grep | high | No embeddings, ever. |
-| P4 | Context: AGENTS.md discovery + compaction | high | Design the transcript for compaction from day one. |
-| P5 | Linear, bounded turn loop | medium | Boring on purpose. |
-| P6 | Safety: 3-mode approval, policy-as-code | unmeasured | Needed for unattended use, not for accuracy. |
-| P7 | JSONL interface + sessions | enables measurement | The contract for any front end. |
-| P8 | Briev exercise layers (crypto, DNS, TLS, HTTP) | **our goal, not an accuracy lever** | Necessary for P1; also the language stress test. |
+These are non-negotiable design constraints, applied from the first module:
 
-Note the ordering tension: P8 is a *dependency* of P1 (hosted APIs need TLS), yet
-P8 is explicitly **not** an accuracy lever. This is the core tradeoff of the
-project and it should be a conscious choice, not an accident.
+- **Small footprint.** Target a binary and idle RSS orders of magnitude below the
+  200–400 MB incumbents. No heavyweight dependencies (we have none). Prefer
+  compact data structures and bounded buffers.
+- **Efficient execution.** Stream, do not buffer twice. Parse SSE incrementally.
+  Build strings with a builder or arena, never repeated concatenation. Avoid
+  redundant copies of the transcript.
+- **Bounded memory everywhere.** Tool-output truncation, compaction, per-turn
+  caps. A harness that can grow without bound is a bug.
+- **Sensible defaults.** It should work out of the box with no configuration.
+  Configuration exists to change behavior, not to make it function.
+- **OpenCode-like UX.** The eventual interaction model should feel like OpenCode:
+  sessions, visible tool activity, clear permissions, a model picker — without
+  its front-loaded setup burden. Headless JSONL is the substrate; the UX is a
+  client on top of it.
 
-## 5. Tradeoffs we are making
+## 5. Priorities: two co-equal tracks
 
-1. **Briev-only over time-to-working.** We accept a slower start, higher risk,
-   and building TLS/DNS/HTTP ourselves. We gain ownership, an ~1000× smaller
-   footprint than the 200–400 MB incumbents, and a real language stress test.
+Because D1 makes the transport first-class, the work is two tracks, not one
+sequence. They share the interface (JSONL events) and the model layer.
+
+**Track A — the accuracy core** (the paper's levers):
+| # | Priority | Notes |
+|---|---|---|
+| A1 | Model client + streaming | OpenAI-compatible; OpenRouter, then local. |
+| A2 | Edit tool, exact-substring contract | Highest accuracy lever. Plus per-model metadata. |
+| A3 | Deterministic retrieval: read/glob/grep | No embeddings, ever. |
+| A4 | Context: AGENTS.md discovery + compaction | Design the transcript for compaction from day one. |
+| A5 | Linear, bounded turn loop | Boring on purpose. |
+| A6 | JSONL interface + sessions | The contract for any front end. |
+| A7 | Safety: 3-mode approval, policy-as-code | Needed for unattended use, not accuracy. |
+
+**Track B — the Briev exercise stack** (our goal; also a dependency of A1):
+| # | Priority | Notes |
+|---|---|---|
+| B1 | Crypto: SHA-256, HMAC, HKDF, AES-GCM, X25519, CSPRNG | Pure Briev, known-answer tested. |
+| B2 | DNS resolver | `/etc/resolv.conf` + UDP. |
+| B3 | HTTP/1.1 client | Chunked + Content-Length. |
+| B4 | TLS 1.3 client | The high-risk item. Certificate validation, ALPN. |
+
+A1 depends on B1–B4 for hosted providers. That dependency is the price of D1 and
+is accepted. Track B is **not** an accuracy lever; it is measured against Briev's
+capability, not against edit-apply rate.
+
+## 6. Tradeoffs we are making
+
+1. **Briev-only over time-to-working.** Slower start, higher risk, building
+   TLS/DNS/HTTP ourselves. We gain ownership, a ~1000× smaller footprint, and a
+   real language stress test.
 2. **Own the transport over shelling out to `curl`/`openssl`.** More Briev
-   exercised; no external runtime dependency; but TLS 1.3 is the highest-risk
-   item in the project. (Decided: native.)
-3. **Provider-neutral over vendor-coupled.** We take OpenCode's position: a
-   provider-neutral core with a per-model conditioning table, not Claude
-   Code/Codex's co-designed coupling.
-4. **Single-agent over multi-agent.** Per the evidence. Multi-agent is deferred
-   until we can name a breadth-first task that needs it.
-5. **Minimal tool surface over a rich one.** bash + read/write/edit + grep/glob
+   exercised; no external runtime dependency; TLS 1.3 is the highest-risk item.
+3. **Provider-neutral over vendor-coupled.** OpenCode's position: a
+   provider-neutral core with a per-model conditioning table.
+4. **Minimal and fast over feature-rich.** Fewer tools, fewer abstractions,
+   smaller footprint — even where the paper is silent. (D2)
+5. **Single-agent over multi-agent.** Per the evidence; deferred until we can
+   name a breadth-first task that needs it.
+6. **Minimal tool surface over a rich one.** bash + read/write/edit + grep/glob
    first; add only against an observed failure.
-6. **Contracts everywhere over raw velocity.** Briev requires `[pre][post]`; we
-   treat the prover as a design partner. Cost: more upfront thought.
-7. **Measurement over feature count.** We will build a small task suite from our
-   own repos, scoring pass rate, **edit-apply failure rate**, turns/task,
-   tokens/turn — or we are guessing.
-8. **Keep the accuracy core separable from the Briev exercise.** So we can
-   measure the core without the transport mass confusing the picture.
+7. **Contracts everywhere over raw velocity.** Briev requires `[pre][post]`; we
+   treat the prover as a design partner.
+8. **Measurement later, but designed-in now.** (D3) We do not build the eval
+   suite yet, but we keep the accuracy core separable and log every model call
+   verbatim, so measurement is cheap to add.
 
-## 6. What we borrow from each harness
+## 7. What we borrow from each harness
 
 - **Claude Code** — prompt/tool-description craft; compaction below a fixed
   buffer with post-restore; CLAUDE.md-style discovery; hooks as policy points.
 - **Codex** — policy-as-code (execpolicy), typed protocol, OS sandbox, the patch
   DSL edit contract, deferred/BM25 tool loading.
 - **OpenCode** — provider-neutral model layer; **per-model tool dialect swap**;
-  client/server split; LSP and snapshots.
+  client/server split; LSP and snapshots; the UX target (D2).
 - **Pi** — minimal core, per-model compat flags, byte-fidelity edit overlay with
   Unicode/whitespace canonicalization, JSONL extension surface.
 - **Hermes** — declarative provider profiles, BM25 tool bridging, a hardline
@@ -128,27 +163,26 @@ project and it should be a conscious choice, not an accident.
 - **Aider** — RelativeIndenter (relative-indentation markers for
   indentation-sensitive matching).
 
-## 7. Architecture implications
+## 8. Architecture implications
 
 - Keep the loop **linear and boring**; introduce composable policies only when we
   have three or more.
 - **The transcript is the state.** Design it for compaction, replay, and exact
-  tool-result reproduction from the start.
+  tool-result reproduction from the start — and for a compact in-memory
+  representation (D2).
 - **Tools are pure functions** of `(args, cwd)` → result. Retrieval is
   deterministic. This keeps testing and replay honest.
 - **Per-model metadata is a first-class module**, not scattered conditionals.
-- **Separate the accuracy core from the transport/exercise layers** in the
-  module tree, so each can be measured and reasoned about alone.
+- **Keep Track A and Track B separable** in the module tree, so each can be
+  measured and reasoned about alone.
+- **Every model call is logged verbatim** (request and raw SSE) so measurement
+  (D3) can be added without re-plumbing.
 
-## 8. Open decisions (need your input)
+## 9. Still open
 
-- **D1 — Purpose priority.** Is Briev stress-testing *co-equal* with harness
-  quality (build TLS ourselves, accept the cost), or *subordinate* (get the loop
-  working first, treat transport as a later exercise)? This is the biggest fork.
-- **D2 — "A harness just how you like it."** What specifically do you want that
-  the incumbents do not? This is purpose #1 and I cannot infer it.
-- **D3 — Measurement.** Commit to a small eval suite in v1, or defer?
 - **D4 — Edit contract.** Exact-substring only, or fuzzy cascade from the start
   (we may run weaker local models later)?
 - **D5 — Safety posture.** Three-mode approval (PLAN/DEFAULT/YOLO) now, or
   minimal until the loop works?
+- **D6 — UX surface timing.** When does the OpenCode-like client arrive — after
+  the JSONL protocol works, or earlier to shape the protocol?

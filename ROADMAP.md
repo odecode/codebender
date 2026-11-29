@@ -4,6 +4,12 @@ Phases are ordered by dependency, not by visible progress. Each phase ends
 with a concrete acceptance check; a phase is not "done" until that check
 passes on the pinned toolchain.
 
+> **Two co-equal tracks** (see [docs/design-priorities.md](docs/design-priorities.md), D1).
+> Track A is the accuracy core (model, edit, retrieval, context, loop).
+> Track B is the Briev exercise stack (crypto, DNS, HTTP, TLS), which is also a
+> dependency of Track A's model client. Phases 1–4 below are Track B; phases 5–6
+> are Track A. They may proceed in parallel.
+
 ## Phase 0 — Scaffold ✅ (2026-11-29)
 
 Repo, toolchain pin, build/test scripts, a compiling CLI (`version`/`help`/`argv`),
