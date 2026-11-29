@@ -1,4 +1,4 @@
-# Pinned Briev toolchain for briev-agent.
+# Pinned Briev toolchain for codebender.
 #
 # The harness is written in Briev and compiled by an exact compiler revision.
 # `scripts/pin-check.sh` verifies the checkout matches these fields.
@@ -26,5 +26,5 @@ brievc   = "../briev-synced-main/target/release/brievc"
 stdlib   = "../briev-synced-main/lib"
 
 [harness]
-name    = "bagent"
+name    = "codebender"
 version = "0.0.1"

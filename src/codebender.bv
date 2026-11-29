@@ -1,4 +1,4 @@
-// briev-agent — a coding agent harness written in Briev.
+// codebender — a coding agent harness written in Briev.
 //
 // Phase 0: prove the toolchain, the CLI surface and the test harness.
 // Subcommands: version, help, argv.
@@ -17,8 +17,8 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
 
 // print_help — usage text.
 defn print_help() -> Void {
-    println!("bagent - a coding agent harness written in Briev");
-    println!("usage: bagent <command> [options]");
+    println!("codebender - a coding agent harness written in Briev");
+    println!("usage: codebender <command> [options]");
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
@@ -37,7 +37,7 @@ defn print_argv_from(i: Int) [i >= 0][true] -> Void {
 node main [done == false][done == true] {
     let cmd: String = entry_cmd();
     when cmd == "version" {
-        println!("bagent 0.0.1");
+        println!("codebender 0.0.1");
     };
     when cmd == "argv" {
         print_argv_from(0);

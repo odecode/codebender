@@ -1,4 +1,4 @@
-# briev-agent
+# codebender
 
 A coding agent harness, written entirely in [Briev](https://github.com/Randozart/briev-lang).
 
@@ -21,8 +21,8 @@ architecture.
 ```bash
 # Requires the pinned Briev checkout (see toolchain.toml).
 scripts/build.sh
-./build/main version
-./build/main help
+./build/codebender version
+./build/codebender help
 
 # Tests
 scripts/test.sh
@@ -34,7 +34,7 @@ Toolchain paths are overridable: `BRIEVC`, `BRIEV_STDLIB_PATH`, `BRIEV_ROOT`.
 
 ```
 src/            harness source (Briev)
-  main.bv         entry point / CLI dispatch
+  codebender.bv   entry point / CLI dispatch
   agent/          turn loop, session, prompt, protocol
   model/          model client, SSE, streaming assembly
   net/            dns, tcp, http client, tls

@@ -1,4 +1,4 @@
-# briev-agent — design
+# codebender — design
 
 A coding agent harness, written **entirely in Briev**. No Rust, no TypeScript,
 no Python in the harness itself. Bash appears only as build/plumbing glue.
@@ -29,20 +29,20 @@ or a model client. We build those, in that order.
 
 ## 2. Shape
 
-One native binary, `bagent`, subcommand-driven, JSONL in/out.
+One native binary, `codebender`, subcommand-driven, JSONL in/out.
 
 ```
-bagent run   --prompt <text> [--session <id>]   one-shot turn, streams JSONL events
-bagent chat  [--session <id>]                    interactive; stdin lines -> events
-bagent serve                                     JSONL protocol over stdio (future: socket)
-bagent version | help
+codebender run     --prompt <text> [--session <id>]   one-shot turn, streams JSONL events
+codebender chat    [--session <id>]                   interactive; stdin lines -> events
+codebender serve                                      JSONL protocol over stdio (future: socket)
+codebender version | help
 ```
 
 Everything the agent does is an **event** on stdout:
 
 ```json
 {"type":"assistant_delta","text":"..."}
-{"type":"tool_call","id":"call_1","name":"read","args":{"path":"src/main.bv"}}
+{"type":"tool_call","id":"call_1","name":"read","args":{"path":"src/codebender.bv"}}
 {"type":"tool_result","id":"call_1","ok":true,"output":"..."}
 {"type":"turn_end","reason":"stop","tokens":{"in":1234,"out":56}}
 {"type":"error","message":"..."}

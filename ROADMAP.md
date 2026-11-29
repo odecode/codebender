@@ -1,4 +1,4 @@
-# briev-agent — roadmap
+# codebender — roadmap
 
 Phases are ordered by dependency, not by visible progress. Each phase ends
 with a concrete acceptance check; a phase is not "done" until that check
@@ -9,7 +9,7 @@ passes on the pinned toolchain.
 Repo, toolchain pin, build/test scripts, a compiling CLI (`version`/`help`/`argv`),
 and a passing golden test.
 
-**Acceptance:** `scripts/build.sh && ./build/main version` prints the version;
+**Acceptance:** `scripts/build.sh && ./build/codebender version` prints the version;
 `scripts/test.sh` passes. ✅
 
 ## Phase 1 — Crypto core
@@ -77,9 +77,9 @@ result matches a golden transcript.
 
 - `agent/protocol.bv` — the JSONL event contract.
 - `cli.bv` — `run` / `chat` / `serve`, session ids, `--json` output.
-- Session storage under `~/.briev-agent/sessions/`.
+- Session storage under `~/.codebender/sessions/`.
 
-**Acceptance:** `bagent run --prompt "..."` streams a well-formed JSONL
+**Acceptance:** `codebender run --prompt "..."` streams a well-formed JSONL
 transcript end-to-end.
 
 ## Phase 7 — Hardening, performance, evaluation

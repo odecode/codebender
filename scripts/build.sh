@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh — compile bagent with the pinned Briev toolchain.
+# build.sh — compile codebender with the pinned Briev toolchain.
 #
 # Usage: scripts/build.sh [out-dir] [extra brievc args...]
 #
@@ -30,7 +30,7 @@ export BRIEV_STDLIB_PATH="$stdlib"
 mkdir -p "$out"
 
 # Keep the compiler's informational chatter, drop the link-triple warning.
-"$brievc" build "$root/src/main.bv" --stdlib-path "$stdlib" --out "$out" "$@" \
+"$brievc" build "$root/src/codebender.bv" --stdlib-path "$stdlib" --out "$out" "$@" \
     2> >(grep -v "LLVM gold plugin: Linking two modules" >&2)
 
-echo "built: $out/main"
+echo "built: $out/codebender"

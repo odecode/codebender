@@ -1,11 +1,11 @@
-# briev-agent — agent operating manual
+# codebender — agent operating manual
 
 Read this before changing anything. It is short on purpose.
 
 ## What this is
 
 A coding agent harness written **entirely in Briev**. The deliverable is a
-native binary (`bagent`) plus the stdlib improvements it forces into Briev
+native binary (`codebender`) plus the stdlib improvements it forces into Briev
 upstream.
 
 ## Hard rules
@@ -36,8 +36,8 @@ upstream.
 ## Working loop
 
 ```bash
-scripts/build.sh            # compile src/main.bv -> build/main
-./build/main version        # smoke
+scripts/build.sh            # compile src/codebender.bv -> build/codebender
+./build/codebender version        # smoke
 scripts/test.sh             # all tests
 scripts/test.sh tests/tier1/smoke.bv   # one test
 scripts/pin-check.sh        # confirm the toolchain matches the pin

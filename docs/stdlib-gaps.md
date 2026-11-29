@@ -1,6 +1,6 @@
 # Stdlib gaps the harness needs
 
-Each row is something briev-agent needs that Briev's stdlib does not yet
+Each row is something codebender needs that Briev's stdlib does not yet
 provide. The rule: **fix it upstream**, never carry a private copy. Work lands
 in a Briev worktree, is upstreamed, and reaches the harness through the pin in
 `toolchain.toml`.
