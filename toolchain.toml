@@ -1,23 +1,29 @@
 # Pinned Briev toolchain for codebender.
 #
 # The harness is written in Briev and compiled by an exact compiler revision.
-# `scripts/pin-check.sh` verifies the checkout matches these fields.
+# `scripts/pin-check.sh` verifies the checkout matches these fields; CI fetches
+# `repo` at `commit` (.github/workflows/ci.yml).
 #
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
-# under active development and the harness intentionally tracks upstream.
-# Stdlib gaps the harness needs are added upstream (see docs/stdlib-gaps.md)
-# and consumed through this pin.
+# under active development and the harness intentionally tracks it.
+#
+# The pin tracks a *downstream integration branch* in our fork, not upstream
+# `main`: upstream merges slowly, so `codebender` is upstream `main` plus the
+# PRs the harness needs (compiler fixes, stdlib gaps) that have not landed
+# upstream yet. Stdlib gaps are still added upstream first (docs/stdlib-gaps.md)
+# and reach the harness through this branch. See docs/toolchain-branch.md and
+# `scripts/toolchain-sync.sh`.
 
 [briev]
-repo    = "https://github.com/Randozart/briev-lang.git"
-tag     = "v1.0.0"
-commit  = "6d395c387c96eeb05e8d58e5adf76e5d7014f36a"
+repo    = "https://github.com/odecode/brief-lang.git"
+branch  = "codebender"
+commit  = "75cfacc4eedac68cd5eb0ae220a7bff61da66163"
 version = "1.0.0"
 
 # sha256 of target/release/brievc built from `commit` on this host.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "b24b904ad490172a"
+binary_sha256_prefix = "41b834af78d813f9"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.

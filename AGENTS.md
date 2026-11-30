@@ -34,7 +34,9 @@ a ticket that says so with evidence; do not silently diverge.
    `docs/` — that is a design decision, not a shortcut.
 
 2. **No private stdlib copies.** When you need something the stdlib lacks, add
-   it upstream in the Briev checkout, then consume it through the pin. Update
+   it upstream in the Briev checkout, then consume it through the pin — the
+   downstream `codebender` branch until upstream merges
+   ([docs/toolchain-branch.md](docs/toolchain-branch.md)). Update
    `docs/stdlib-gaps.md`. Never vendor a module into `src/`.
 
 3. **Contracts on every callable.** Every `defn` and `node` carries `[pre][post]`.
@@ -44,7 +46,9 @@ a ticket that says so with evidence; do not silently diverge.
 4. **Verify before extending.** Build and run the test for the layer you touch
    before moving up. A green `scripts/test.sh` is the floor, not the goal.
 
-5. **Pin awareness.** `toolchain.toml` names the compiler commit. If the
+5. **Pin awareness.** `toolchain.toml` names the compiler repo, branch and
+   commit. The pin tracks the downstream `codebender` branch in our fork, not
+   upstream `main` ([docs/toolchain-branch.md](docs/toolchain-branch.md)). If the
    checkout moves, update the pin and say so in the commit.
 
 6. **Record reality.** When a phase's acceptance check passes (or a blocker is
@@ -64,7 +68,9 @@ a ticket that says so with evidence; do not silently diverge.
      the full error output. See [docs/upstream-bugs.md](docs/upstream-bugs.md).
    - **Mark the ticket `blocked`** and link the upstream issue.
    - A **separate agent or developer** fixes the compiler. Do not fix it here
-     unless the ticket explicitly says to; then bump the pin and resume.
+     unless the ticket explicitly says to; then merge the fix branch into the
+     downstream `codebender` branch and bump the pin
+     ([docs/toolchain-branch.md](docs/toolchain-branch.md)).
 
    This is distinct from a missing stdlib capability, which is a *pull request*
    upstream (rule 2), not a blocking issue.
