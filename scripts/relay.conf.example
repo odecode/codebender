@@ -1,0 +1,44 @@
+# codebender relay configuration (stunnel format).
+#
+# Copy to ~/.config/codebender/relay.conf (scripts/relay.sh does this for you
+# on first `start`). This file is DATA: the wrapper reads the `accept` lines to
+# know which loopback ports it owns, and hands the rest to stunnel unchanged.
+#
+# One stanza per provider host; give each a distinct `accept` port. Point the
+# provider's base URL at the matching loopback port, e.g.
+#
+#     https://openrouter.ai   ->   http://127.0.0.1:8443
+#
+# The relay is a transparent TCP/TLS pipe: it does NOT rewrite HTTP headers.
+# Most providers front their API with Cloudflare, which answers 403 when the
+# HTTP Host header is the loopback address. Send the provider's own Host
+# header (e.g. `Host: openrouter.ai`) when talking through the relay.
+#
+# Certificate validation is the relay's job, so each stanza must ask for it:
+# stunnel's `verifyChain` defaults to "no" (and warns "needs authentication to
+# prevent MITM attacks" otherwise). `verifyChain` also needs a CA store; the
+# path below is Debian/Ubuntu's. `checkHost` pins the leaf certificate to the
+# provider hostname.
+#
+# relay.sh forces `foreground = yes` at runtime and writes its own log; the
+# `foreground` line below is only for running stunnel by hand.
+
+foreground = yes
+
+[openrouter]
+client      = yes
+accept      = 127.0.0.1:8443
+connect     = openrouter.ai:443
+sni         = openrouter.ai
+CAfile      = /etc/ssl/certs/ca-certificates.crt
+verifyChain = yes
+checkHost   = openrouter.ai
+
+[openai]
+client      = yes
+accept      = 127.0.0.1:8444
+connect     = api.openai.com:443
+sni         = api.openai.com
+CAfile      = /etc/ssl/certs/ca-certificates.crt
+verifyChain = yes
+checkHost   = api.openai.com
