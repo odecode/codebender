@@ -39,7 +39,7 @@ jobs:
       BRIEV_STDLIB_PATH: ${{ github.workspace }}/briev/lib
     steps:
       - name: Check out codebender
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Read the pinned Briev commit
         id: pin
@@ -61,7 +61,7 @@ jobs:
       # different commit's tree would defeat the pin.
       - name: Restore the Briev checkout and build cache
         id: briev-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: briev
           key: briev-v1-${{ runner.os }}-${{ steps.pin.outputs.commit }}
@@ -88,7 +88,7 @@ jobs:
             clang lld llvm build-essential z3
 
       - name: Restore the Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
