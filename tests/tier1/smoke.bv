@@ -2,7 +2,7 @@
 let done: Bool = false;
 
 node main [done == false][done == true] {
-    println!("ok");
+    println!("deliberately broken to prove CI fails");
     done = true;
     term;
 };
