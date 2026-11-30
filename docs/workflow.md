@@ -60,7 +60,9 @@ A ticket that cannot state its acceptance as commands is not ready.
 - **PR:** title `#<id>: <summary>`; body contains the acceptance evidence and
   `Closes #<id>` so the issue closes on merge.
 - **Upstream changes:** any Briev stdlib work is a *separate* upstream PR in the
-  Briev repo, linked from the issue and labelled `needs-upstream`.
+  Briev repo, linked from the issue and labelled `needs-upstream`. The PR branch
+  is also merged into the downstream `codebender` toolchain branch so the harness
+  can consume it before upstream merges ([toolchain-branch.md](toolchain-branch.md)).
 - **Definition of done:** see `AGENTS.md` (compiles on the pin, has a test that
   fails before and passes after, contracts present, `scripts/test.sh` green,
   stdlib gap recorded).
@@ -124,7 +126,9 @@ rule 7). When a ticket hits one:
    ([docs/upstream-bugs.md](upstream-bugs.md) has the required contents and a
    template).
 4. Mark the Codebender ticket `blocked` and link the issue.
-5. A separate agent or developer fixes it; then bump the pin and resume.
+5. A separate agent or developer fixes it upstream; merge the fix branch into
+   the downstream `codebender` toolchain branch
+   ([toolchain-branch.md](toolchain-branch.md)) and bump the pin, then resume.
 
 ## Guardrails
 

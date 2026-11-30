@@ -3,14 +3,15 @@
 Each row is something codebender needs that Briev's stdlib does not yet provide.
 The rule: **fix it upstream**, never carry a private copy. Work lands in a Briev
 worktree, is upstreamed, and reaches the harness through the pin in
-`toolchain.toml`.
+`toolchain.toml`. Until upstream merges, it reaches the harness through the
+downstream `codebender` toolchain branch ([toolchain-branch.md](toolchain-branch.md)).
 
 Status legend: ☐ not started · ◐ in progress · ☑ upstreamed · ✗ descoped
 
 | # | Need | Proposed stdlib path | Status | Notes |
 |---|---|---|---|---|
-| 1 | HTTP client | `std/net/http_client.bv` | ☐ | Server exists; client does not. Request writer + response parser (Content-Length, chunked), redirects. |
-| 2 | SSE framing | `std/net/sse.bv` | ☐ | Incremental `data:`/`event:`/`[DONE]` parsing. |
+| 1 | HTTP client | `std/net/http_client.bv` | ◐ | PR #180 open; merged into `codebender`. Server exists; client does not. Request writer + response parser (Content-Length, chunked), redirects. |
+| 2 | SSE framing | `std/net/sse.bv` | ◐ | PR #178 open; merged into `codebender`. Incremental `data:`/`event:`/`[DONE]` parsing. |
 | 3 | DNS resolver | `std/net/dns.bv` | ☐ | `/etc/resolv.conf` + UDP A-record query. **Optional** while the relay resolves names. |
 | 4 | TCP client helper | `std/net/socket.bv` | ☑ | `sock_connect` already present. |
 | 5 | JSON extensions | `std/json.bv` (extend) | ☐ | Only if streaming parse or object iteration proves too weak. |
@@ -18,6 +19,7 @@ Status legend: ☐ not started · ◐ in progress · ☑ upstreamed · ✗ desco
 | 7 | SHA-256 / HMAC / HKDF / AES-GCM / X25519 | `std/crypto/*` | ✗ | Descoped with TLS (D7). |
 | 8 | ASN.1 / X.509 | `std/crypto/asn1.bv`, `x509.bv` | ✗ | Descoped with TLS (D7). |
 | 9 | TLS 1.3 client | `std/net/tls.bv` | ✗ | Descoped. Handled by an external relay; see [tls-relay.md](tls-relay.md). |
+| 10 | Bounded process spawn (fork + pipe + poll + kill + wait) | `std/os/process.bv` (fill the stub) | ☐ | Not a blocker: the harness implements it over the raw `std/posix/syscall.bv` lane in `src/agent/bounded.bv` (fs.bv's house pattern). A shared lane would remove the duplicated fork/exec dance; revisit when `os/process.bv` is filled. |
 
 When a gap is closed upstream, replace its row status and record the upstream
 commit here. When a gap is descoped, keep the row (with ✗) so the decision is

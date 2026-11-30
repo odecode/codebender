@@ -1,0 +1,48 @@
+// model_table — per-model metadata table (issue #7).
+//
+// Pins three things:
+//   1. the table is queried by model id;
+//   2. an unknown id falls back to D4/D8 defaults (str_replace, exact, 200k);
+//   3. a new row is served by the same lookup — adding a model is data only.
+import "../../src/agent/model_table.bv";
+
+// A table the module has never seen. If the lookup were model-specific this
+// row would need code; it needs none.
+let extra_rows: List<ModelRow> = [
+    ModelRow {
+        id: "test/extra-model",
+        meta: ModelMeta {
+            dialect: "apply_patch",
+            edit_cascade: "full",
+            window: 128000,
+            cache_breakpoints: 2,
+            thinking_budget: 8192
+        }
+    }
+];
+
+defn show(label: String, m: ModelMeta) [true][m.window >= 0] -> Void {
+    println!(label);
+    println!(m.dialect);
+    println!(m.edit_cascade);
+    println!(m.window as String);
+    println!(m.cache_breakpoints as String);
+    println!(m.thinking_budget as String);
+    term;
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let known: ModelMeta = model_meta("openrouter/deepseek/deepseek-v4.1-flash");
+    show("known", known);
+
+    let unknown: ModelMeta = model_meta("openrouter/does-not-exist/model");
+    show("unknown", unknown);
+
+    let added: ModelMeta = lookup_in(extra_rows, "test/extra-model");
+    show("added", added);
+
+    done = true;
+    term;
+};

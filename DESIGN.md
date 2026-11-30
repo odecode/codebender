@@ -20,7 +20,7 @@ Three purposes, in tension, resolved deliberately:
 | Briev only | Every layer is ours: JSON, HTTP/1.1, SSE, the model client, the loop. TLS is the one exception (D7). |
 | Native binary | No interpreter, no runtime deps beyond the TLS relay. `brievc` → `clang`-free link. |
 | Contracts everywhere | Every `defn`/`node` carries `[pre][post]`. The compiler is a proof partner. |
-| Pinned toolchain | `toolchain.toml` names the exact compiler commit. Stdlib gaps are fixed **upstream**, not patched locally. |
+| Pinned toolchain | `toolchain.toml` names the exact compiler repo, branch and commit — the downstream `codebender` branch ([docs/toolchain-branch.md](docs/toolchain-branch.md)). Stdlib gaps are fixed **upstream**, not patched locally. |
 | Headless first | The binary speaks a JSONL protocol. A TUI, if we want one, is a separate client later. |
 
 The stdlib today has: TCP, HTTP/1.1 **server**, JSON, filesystem, and process
@@ -150,8 +150,10 @@ Every test is a `.bv` file with a `.golden` stdout pin, run by `scripts/test.sh`
 ## 8. Stdlib gaps to close upstream
 
 Tracked in [docs/stdlib-gaps.md](docs/stdlib-gaps.md). Each gap is fixed in a
-Briev worktree and upstreamed; the harness then consumes it through the pin.
-The harness never carries a private copy of a stdlib module.
+Briev worktree and upstreamed; the harness consumes it through the pin — via the
+downstream `codebender` branch until upstream merges
+([docs/toolchain-branch.md](docs/toolchain-branch.md)). The harness never carries
+a private copy of a stdlib module.
 
 ## 9. Open questions
 

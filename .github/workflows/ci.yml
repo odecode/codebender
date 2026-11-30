@@ -4,8 +4,9 @@
 # hard rule 1. The harness under src/ stays Briev-only.
 #
 # On every push and pull request:
-#   1. checks out codebender and fetches the Briev compiler at the exact commit
-#      named in toolchain.toml;
+#   1. checks out codebender and fetches the Briev compiler at the exact repo and
+#      commit named in toolchain.toml (the downstream integration branch — see
+#      docs/toolchain-branch.md);
 #   2. builds `brievc` (release) against the host LLVM/clang tools, cached;
 #   3. verifies the checkout against the pin (scripts/pin-check.sh);
 #   4. builds codebender (scripts/build.sh) and runs the suite (scripts/test.sh).
@@ -41,18 +42,21 @@ jobs:
       - name: Check out codebender
         uses: actions/checkout@v5
 
-      - name: Read the pinned Briev commit
+      - name: Read the pinned Briev repo and commit
         id: pin
         run: |
           set -euo pipefail
           # Read only the [briev] section so the [harness] version is ignored.
           briev_section="$(awk '/^\[briev\]/{f=1} /^\[harness\]/{f=0} f' toolchain.toml)"
+          repo="$(sed -n 's/^repo[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' <<<"$briev_section")"
           commit="$(sed -n 's/^commit[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' <<<"$briev_section")"
-          if [[ -z "$commit" ]]; then
-            echo "error: no [briev] commit found in toolchain.toml" >&2
+          if [[ -z "$repo" || -z "$commit" ]]; then
+            echo "error: no [briev] repo/commit found in toolchain.toml" >&2
             exit 1
           fi
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "pinned Briev repo:   $repo"
           echo "pinned Briev commit: $commit"
 
       # Cache the checkout and the Cargo build directory together, keyed by the
@@ -71,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           git init briev
-          git -C briev remote add origin https://github.com/Randozart/briev-lang.git
+          git -C briev remote add origin "${{ steps.pin.outputs.repo }}"
           git -C briev fetch --depth 1 origin "${{ steps.pin.outputs.commit }}"
           git -C briev checkout --detach FETCH_HEAD
 

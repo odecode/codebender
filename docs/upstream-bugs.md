@@ -17,7 +17,10 @@ hard rule 7): they are **blockers, not workarounds**.
 2. **Reduce** it to the smallest possible reproduction.
 3. **File an issue upstream** at <https://github.com/Randozart/briev-lang/issues>.
 4. **Mark the Codebender ticket `blocked`** and link the upstream issue.
-5. **Resume** when the fix lands; bump the pin in `toolchain.toml` and record it.
+5. **Resume** when the fix lands upstream — or sooner, by merging the fix branch
+   into the downstream `codebender` toolchain branch
+   ([toolchain-branch.md](toolchain-branch.md)); bump the pin in `toolchain.toml`
+   and record it.
 
 The fix is done by a **separate agent or developer**. The harness agent files the
 issue and moves on — unless a ticket explicitly says to fix the compiler, in
@@ -66,4 +69,6 @@ brievc build repro.bv --out /tmp/repro && /tmp/repro/repro
 
 - Missing stdlib capability → a **pull request** upstream (rule 2), not a blocking
   issue. See [stdlib-gaps.md](stdlib-gaps.md).
-- The pin and how to bump it: `toolchain.toml`, `scripts/pin-check.sh`.
+- The pin and how to advance it: `toolchain.toml`, `scripts/pin-check.sh`, and
+  `scripts/toolchain-sync.sh` (the downstream `codebender` branch —
+  [toolchain-branch.md](toolchain-branch.md)).

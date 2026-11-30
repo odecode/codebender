@@ -1,0 +1,55 @@
+// bounded — wall-clock timeout, output truncation, and normal execution.
+//
+// Acceptance for issue #10 (minimal safety): a command exceeding the timeout is
+// reported as `timeout` (not success), and oversized output is truncated with an
+// explicit marker. Output is deterministic: no timings are printed.
+import "../../src/agent/bounded.bv";
+import { file_exists, remove_file } from "std/os/fs";
+
+node main [beginprogram][true] {
+    // Pure truncation helper + explicit marker.
+    let t: String = truncate_output("abcdefghij", 4);
+    println!("truncate=[" + t + "]");
+
+    // A short command finishes normally and its output is captured.
+    let okn: ExecOutcome = run_with_timeout("echo hello", 5000, 4096);
+    println!("normal timed_out=" + (okn.timed_out as String)
+        + " exit=" + (okn.exit_code as String)
+        + " captured=[" + okn.captured + "]");
+
+    // A command that outlives the deadline is killed and reported as timeout.
+    let tk: ExecOutcome = run_with_timeout("sleep 5; echo late", 400, 4096);
+    println!("timeout timed_out=" + (tk.timed_out as String)
+        + " exit=" + (tk.exit_code as String)
+        + " captured=[" + tk.captured + "]");
+
+    // Output beyond the cap is truncated; the marker is the tail of `captured`.
+    let ov: ExecOutcome = run_with_timeout("yes | head -c 100000", 5000, 64);
+    let n: Int = ov.captured::Length;
+    let m: Int = truncation_marker()::Length;
+    let tail: String = ov.captured[n - m:n];
+    println!("oversize truncated=" + (ov.truncated as String)
+        + " len=" + (n as String)
+        + " tail=[" + tail + "]"
+        + " marker_ok=" + (tail == truncation_marker()) as String);
+
+    // Regression (issue #10): a child that closes stdout/stderr and keeps
+    // running must still be killed at the deadline and reported as `timeout`,
+    // not success. The marker is written at t=1s, well past the 400 ms
+    // deadline; if the bound holds, the kill lands first and it never appears.
+    let marker: String = "/tmp/codebender-bounded-bypass.marker";
+    remove_file(marker);
+    let bp: ExecOutcome = run_with_timeout(
+        "exec 1>&- 2>&-; sleep 1; touch /tmp/codebender-bounded-bypass.marker; sleep 2; true",
+        400, 4096);
+    println!("bypass timed_out=" + (bp.timed_out as String)
+        + " exit=" + (bp.exit_code as String)
+        + " marker_exists=" + (file_exists(marker) as String));
+
+    // Exact-cap output is not truncated: nothing was dropped.
+    let ex: ExecOutcome = run_with_timeout("printf 'abcd'", 5000, 4);
+    println!("exactcap truncated=" + (ex.truncated as String)
+        + " captured=[" + ex.captured + "]");
+
+    endprogram 0;
+};

@@ -1,0 +1,166 @@
+// audit.bv — verbatim audit log for tool calls and results (D5, minimal safety).
+//
+// The tool runs with full system access (D5): no approval prompts and no
+// sandbox. This module keeps the one cheap record that makes the loop
+// inspectable after the fact — every tool call and its result written
+// *verbatim* to a session artifact, for safety review and as groundwork for
+// measurement (D3).
+//
+// Format: newline-delimited JSON (JSONL), one object per line, appended with
+// O_APPEND. Two record kinds:
+//
+//   {"kind":"tool_call","name":<tool>,"args":<args>,"t_ns":<ns>}
+//   {"kind":"tool_result","name":<tool>,"status":"ok|error|timeout",
+//    "exit_code":<n>,"duration_ms":<n>,"timed_out":<b>,"truncated":<b>,
+//    "captured":<text>}
+//
+// Fields are JSON-escaped (quote, backslash, and control bytes), which is the
+// standard lossless transport for arbitrary bytes; the payload is not
+// summarised or reformatted. `captured` is the bounded guard applied by
+// src/agent/bounded.bv, whose truncation marker travels with it.
+//
+// Layering: sits on src/agent/bounded.bv (execution limits) and the raw
+// syscall interface. It owns no policy — the caller names the tool and args.
+//
+// Verified on the pinned toolchain: see tests/tier1/audit.bv.
+
+import "./bounded.bv";
+import { syscall } from "std/posix/syscall.bv";
+import { to_c_string } from "std/string_c.bv";
+import { now_ns } from "std/os/time.bv";
+
+// open(2) flags/mode for the append.
+const O_WRONLY:  Int = 1;
+const O_CREAT:   Int = 64;
+const O_APPEND:  Int = 1024;
+const MODE_0644: Int = 420;
+
+// audit_write_all — short-write loop over the String's data area (base + 8).
+// Returns the byte count, or -1 on the first write error.
+defn audit_write_all(fd: Int, s: String, done: Int) [done >= 0][term >= -1] -> Int {
+    when done >= s::Length {
+        term done;
+    };
+    let n: Int = syscall(1, fd, (s as Data) as Int + 8 + done, s::Length - done);
+    when n <= 0 {
+        term 0 - 1;
+    };
+    term audit_write_all(fd, s, done + n);
+};
+
+// bool_str — lowercase JSON booleans.
+defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
+    when b {
+        term "true";
+    };
+    term "false";
+};
+
+// json_escape — JSON string-body escaping. Lossless: quote, backslash and the
+// short control escapes are named; every other control byte becomes \u00XX.
+defn json_escape(s: String) [true][term::Length >= 0] -> String {
+    term json_escape_loop(s, 0, "");
+};
+
+defn json_escape_loop(s: String, i: Int, acc: String)
+    [i >= 0 && i <= s::Length][term::Length >= 0] -> String {
+    when i >= s::Length {
+        term acc;
+    };
+    let b: Int = byte_at(s, i);
+    when b == 34 { term json_escape_loop(s, i + 1, acc + "\\\""); };
+    when b == 92 { term json_escape_loop(s, i + 1, acc + "\\\\"); };
+    when b == 10 { term json_escape_loop(s, i + 1, acc + "\\n"); };
+    when b == 13 { term json_escape_loop(s, i + 1, acc + "\\r"); };
+    when b == 9  { term json_escape_loop(s, i + 1, acc + "\\t"); };
+    when b < 32 {
+        let hex: String = "0123456789abcdef";
+        term json_escape_loop(s, i + 1,
+            acc + "\\u00" + hex[b / 16:b / 16 + 1] + hex[b % 16:b % 16 + 1]);
+    };
+    term json_escape_loop(s, i + 1, acc + s[i:i + 1]);
+};
+
+// audit_append — append one record as a line to the session artifact, creating
+// it if absent. Ok on a full write; false when the file cannot be opened or
+// written.
+export defn audit_append(path: String, line: String)
+    [path != ""][term == true || term == false] -> Bool {
+    let cpath: Int = to_c_string(path);
+    let fd: Int = syscall(2, cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
+    Free#(cpath as Ptr);
+    when fd < 0 {
+        term false;
+    };
+    let w: Int = audit_write_all(fd, line + "\n", 0);
+    syscall(3, fd);
+    term w >= 0;
+};
+
+// tool_status — the audit status for an outcome: a timed-out command is
+// reported as `timeout`, never as success.
+export defn tool_status(o: ExecOutcome) [true][term::Length >= 0] -> String {
+    when o.timed_out {
+        term "timeout";
+    };
+    when o.exit_code != 0 {
+        term "error";
+    };
+    term "ok";
+};
+
+// call_line — one tool_call record.
+defn call_line(tool: String, args: String, t_ns: Int) [true][term::Length >= 0] -> String {
+    term "{\"kind\":\"tool_call\",\"name\":\"" + json_escape(tool)
+        + "\",\"args\":\"" + json_escape(args)
+        + "\",\"t_ns\":" + (t_ns as String) + "}";
+};
+
+// result_line — one tool_result record.
+defn result_line(tool: String, status: String, exit_code: Int, duration_ms: Int,
+                 timed_out: Bool, truncated: Bool, captured: String)
+    [true][term::Length >= 0] -> String {
+    term "{\"kind\":\"tool_result\",\"name\":\"" + json_escape(tool) + "\""
+        + ",\"status\":\"" + status + "\""
+        + ",\"exit_code\":" + (exit_code as String)
+        + ",\"duration_ms\":" + (duration_ms as String)
+        + ",\"timed_out\":" + bool_str(timed_out)
+        + ",\"truncated\":" + bool_str(truncated)
+        + ",\"captured\":\"" + json_escape(captured) + "\"}";
+};
+
+// record_tool_call — append the call (tool name + verbatim args) before it runs.
+export defn record_tool_call(path: String, tool: String, args: String)
+    [path != "" && tool != ""][term == true || term == false] -> Bool {
+    term audit_append(path, call_line(tool, args, now_ns()));
+};
+
+// record_tool_result — append the result of a bounded execution: status,
+// exit code, timing, truncation flag, and the (possibly capped) captured text.
+export defn record_tool_result(path: String, tool: String, outcome: ExecOutcome)
+    [path != "" && tool != ""][term == true || term == false] -> Bool {
+    term audit_append(path, result_line(tool, tool_status(outcome),
+        outcome.exit_code, outcome.duration_ms, outcome.timed_out,
+        outcome.truncated, outcome.captured));
+};
+
+// record_tool_text — append a non-exec tool result (read/write/grep/…), capped
+// with the bounded truncation marker under the same record shape.
+export defn record_tool_text(path: String, tool: String, text: String, max_bytes: Int)
+    [path != "" && tool != "" && max_bytes >= 0][term == true || term == false] -> Bool {
+    let shown: String = truncate_output(text, max_bytes);
+    let capped: Bool = shown::Length != text::Length;
+    term audit_append(path, result_line(tool, "ok", 0, 0, false, capped, shown));
+};
+
+// record_bounded_call — the integration the tool layer uses: log the call, run
+// the command under the bounded guards, log the result, return the outcome.
+export defn record_bounded_call(path: String, tool: String, args: String,
+                                cmd: String, timeout_ms: Int, max_output: Int)
+    [path != "" && tool != "" && cmd != "" && timeout_ms > 0 && max_output > 0]
+    [term.duration_ms >= 0] -> ExecOutcome {
+    record_tool_call(path, tool, args);
+    let outcome: ExecOutcome = run_with_timeout(cmd, timeout_ms, max_output);
+    record_tool_result(path, tool, outcome);
+    term outcome;
+};

@@ -1,0 +1,110 @@
+// model_table — per-model conditioning metadata (D4, D8).
+//
+// One maintained table selects per-model behavior instead of scattering
+// conditionals through the harness (design-priorities.md §8: "Per-model
+// metadata is a first-class module"). The edit tool reads `dialect` and
+// `edit_cascade` (D4, docs/edit-contract.md); compaction reads `window`
+// (D8, docs/compaction.md). `cache_breakpoints` and `thinking_budget` are
+// placeholders for the prompt-cache and reasoning-effort knobs described in
+// design-priorities.md §2.6; they are carried now so adding them later is a
+// read, not a schema change.
+//
+// Adding a model is **one row in `model_table`** — a data edit. No lookup
+// code changes: `model_meta` scans whatever rows are present and falls back
+// to `default_meta` when the id is unknown.
+//
+// Defaults (D4, D8):
+//   dialect        = "str_replace"
+//   edit_cascade   = "exact"
+//   window         = 200000   (UNKNOWN_WINDOW; never guess low)
+
+// ModelMeta — the conditioning knobs for a single model.
+//
+//   dialect          edit-tool contract the model is asked to produce:
+//                    "str_replace" | "apply_patch" | "write"
+//   edit_cascade     matcher depth when applying an edit:
+//                    "exact" | "exact+canon" | "full"
+//   window           context window in tokens (D8).
+//   cache_breakpoints placeholder: prompt-cache breakpoints to mark
+//                    (0 = none/unset).
+//   thinking_budget  placeholder: reasoning/thinking token budget
+//                    (0 = off/unset).
+struct ModelMeta {
+    dialect: String;
+    edit_cascade: String;
+    window: Int;
+    cache_breakpoints: Int;
+    thinking_budget: Int;
+};
+
+// ModelRow — one table entry: a model id and its metadata.
+struct ModelRow {
+    id: String;
+    meta: ModelMeta;
+};
+
+// default_meta — the safe fallback for an unknown model id (D4, D8).
+defn default_meta()
+    [true]
+    [term.dialect == "str_replace" && term.edit_cascade == "exact" && term.window == 200000]
+    -> ModelMeta
+{
+    term ModelMeta {
+        dialect: "str_replace",
+        edit_cascade: "exact",
+        window: 200000,
+        cache_breakpoints: 0,
+        thinking_budget: 0
+    };
+};
+
+// model_table — the maintained rows. Add a model by adding a row here; the
+// lookup below is generic over this list and needs no change.
+let model_table: List<ModelRow> = [
+    ModelRow {
+        id: "openrouter/deepseek/deepseek-v4.1-flash",
+        meta: ModelMeta {
+            dialect: "str_replace",
+            edit_cascade: "exact",
+            window: 200000,
+            cache_breakpoints: 0,
+            thinking_budget: 0
+        }
+    }
+];
+
+// lookup_row — scan `table` for `id` from index `i`; default when exhausted.
+defn lookup_row(table: List<ModelRow>, id: String, i: Int)
+    [i >= 0]
+    [term.dialect != ""]
+    -> ModelMeta
+{
+    when i >= table.Count#() {
+        term default_meta();
+    };
+    when table[i].id == id {
+        term table[i].meta;
+    };
+    term lookup_row(table, id, i + 1);
+};
+
+// lookup_in — query an arbitrary table by model id; unknown ids fall back to
+// the safe defaults. Kept separate from `model_meta` so a caller (or a test)
+// can prove "a new row needs no code change" against its own table.
+defn lookup_in(table: List<ModelRow>, id: String)
+    [true]
+    [term.dialect != ""]
+    -> ModelMeta
+{
+    term lookup_row(table, id, 0);
+};
+
+// model_meta — the metadata for `id`, from the maintained `model_table`;
+// safe defaults when the id is not present (D4, D8).
+defn model_meta(id: String)
+    [true]
+    [term.dialect != ""]
+    -> ModelMeta
+{
+    term lookup_in(model_table, id);
+};
