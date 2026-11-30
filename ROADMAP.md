@@ -42,40 +42,48 @@ parse a chunked response; parse a scripted SSE stream incrementally.
 **Acceptance:** a GET through `127.0.0.1:8443` returns the provider's model list,
 from both `curl` and the Briev client.
 
-## Phase 3 — Model client (Track A)
+## Phase 3 — Model client and event protocol (Track A)
 
 - `model/openai.bv` — OpenAI-compatible `POST /v1/chat/completions` with
   `tools`, `stream: true`.
 - `model/stream.bv` — assemble SSE deltas into one assistant message; accumulate
   tool-call fragments by index.
+- `agent/protocol.bv` — the JSONL event contract, defined **now** (D6) so the
+  client can attach without re-plumbing.
 
 **Acceptance:** against a scripted local SSE server, reconstruct a text reply
 and a tool call byte-for-byte. Then a live OpenRouter call.
 
-## Phase 4 — Agent loop and tools (Track A)
+## Phase 4 — Agent loop, tools, minimal client (Track A)
 
 - `agent/loop.bv` — the turn loop ([DESIGN.md §3](DESIGN.md)).
 - `agent/prompt.bv` — system prompt assembly (tool docs, repo context, rules).
-- `agent/session.bv` — transcript persistence (JSONL), resume.
 - `tools/{read,write,edit,bash,glob,grep}.bv` — the first tool set, each a pure
-  `(args, cwd) → result` function.
+  `(args, cwd) → result` function. The edit tool is `str_replace`, exact +
+  fail-fast, with a stubbed cascade (D4, [docs/edit-contract.md](docs/edit-contract.md)).
+- `agent/session.bv` — transcript persistence (JSONL), resume.
+- A **minimal client**: `codebender chat` prints events as readable text, so we
+  can watch the loop work while building (D6).
 
 **Acceptance:** a scripted model drives a real edit of a real file and the
-result matches a golden transcript.
+result matches a golden transcript; `chat` shows a live turn.
 
-## Phase 5 — Interface and sessions (Track A)
+## Phase 5 — Interactive TUI (Track A)
 
 - `agent/protocol.bv` — the JSONL event contract.
+- A Briev TUI (raw mode, ANSI, tty): streaming transcript, visible tool activity,
+  and the inspection surfaces we use to make design decisions (D6).
 - `cli.bv` — `run` / `chat` / `serve`, session ids, `--json` output.
 - Session storage under `~/.codebender/sessions/`.
 
 **Acceptance:** `codebender run --prompt "..."` streams a well-formed JSONL
-transcript end-to-end.
+transcript end-to-end, and the TUI renders a live session.
 
 ## Phase 6 — Hardening, performance, evaluation
 
 - Context management: truncation, summarization, token accounting.
-- Sandboxing: filesystem scope, command allow/deny, timeouts.
+- Safety: the minimal floor is in place (audit log, caps); the three-mode
+  approval model is deferred (D5).
 - Performance: profile JSON, socket reads, string building.
 - Evaluation: a small task suite run against the harness and against
   opencode/codex for comparison.

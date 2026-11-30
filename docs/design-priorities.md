@@ -19,6 +19,21 @@ OpenHands, Aider, Mini-SWE-Agent, Hermes, Pi, OpenCode, OpenClaw).
   design constraints, not optimizations to add later.
 - **D3 — Measurement: deferred.** Build the eval suite once there is a loop to
   measure. Until then, design for measurement but do not build it.
+- **D4 — Edit contract: exact first, cascade later (2026-11-30).** Implement
+  `str_replace` with exact match + canonicalization and **fail-fast** for cloud
+  models. The matcher is an ordered pipeline with fuzzy stages stubbed; a
+  per-model table selects dialect and cascade depth. Detail:
+  [docs/edit-contract.md](edit-contract.md).
+- **D5 — Safety: minimal, full-access (2026-11-30).** The tool is intended to run
+  with full system access to do arbitrary computer tasks. No approval prompts, no
+  OS sandbox for now. Keep three cheap things regardless: a verbatim audit log,
+  bounded execution (timeouts, output truncation), and a small hardline floor we
+  can grow. The three-mode approval model (PLAN/DEFAULT/YOLO) is deferred.
+- **D6 — UX: early, as a development instrument (2026-11-30).** The OpenCode-like
+  UX is how we test, inspect, and improve the system, so it is not end-of-project
+  polish. Define the JSONL event protocol in Phase 3, land a minimal client when
+  the loop works (Phase 4), and make the interactive TUI a first-class phase
+  (Phase 5). The TUI is Briev (raw mode, ANSI, tty).
 - **D7 — TLS is external (2026-11-30).** We do **not** handroll TLS 1.3. A local
   TLS relay (`stunnel`/`socat`) terminates TLS; Briev speaks plain HTTP/1.1 to
   `127.0.0.1`. This drops the TLS crypto (SHA-256, HMAC, HKDF, AES-GCM, X25519,
@@ -111,12 +126,13 @@ sequence. They share the interface (JSONL events) and the model layer.
 | # | Priority | Notes |
 |---|---|---|
 | A1 | Model client + streaming | OpenAI-compatible; OpenRouter, then local. |
-| A2 | Edit tool, exact-substring contract | Highest accuracy lever. Plus per-model metadata. |
+| A2 | Edit tool: `str_replace`, exact + fail-fast | Highest accuracy lever. Cascade stages stubbed; per-model dialect. (D4) |
 | A3 | Deterministic retrieval: read/glob/grep | No embeddings, ever. |
 | A4 | Context: AGENTS.md discovery + compaction | Design the transcript for compaction from day one. |
 | A5 | Linear, bounded turn loop | Boring on purpose. |
-| A6 | JSONL interface + sessions | The contract for any front end. |
-| A7 | Safety: 3-mode approval, policy-as-code | Needed for unattended use, not accuracy. |
+| A6 | JSONL interface + sessions | The contract for any front end. Define early. (D6) |
+| A7 | Interactive TUI (OpenCode-like) | The development instrument: watch, inspect, decide. Briev. (D6) |
+| A8 | Safety: minimal now, 3-mode later | Full-access is the intended mode; keep audit log + caps + floor. (D5) |
 
 **Track B — the Briev exercise stack** (our goal; also a dependency of A1):
 | # | Priority | Notes |
@@ -191,9 +207,11 @@ edit-apply rate.
 
 ## 9. Still open
 
-- **D4 — Edit contract.** Exact-substring only, or fuzzy cascade from the start
-  (we may run weaker local models later)?
-- **D5 — Safety posture.** Three-mode approval (PLAN/DEFAULT/YOLO) now, or
-  minimal until the loop works?
-- **D6 — UX surface timing.** When does the OpenCode-like client arrive — after
-  the JSONL protocol works, or earlier to shape the protocol?
+- **Relay lifecycle.** Who starts and supervises the TLS relay — a systemd user
+  unit, a wrapper script, or the harness itself? Leaning: a wrapper script; never
+  the harness. (Also in `DESIGN.md §9`.)
+- **TUI scope.** How much of OpenCode's UX do we reproduce first — streaming
+  transcript and tool visibility, or also a model picker, diff view, and
+  session browser?
+- **Compaction thresholds.** Model-specific; set them with the per-model table,
+  not as constants.
