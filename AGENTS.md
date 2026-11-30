@@ -11,14 +11,14 @@ upstream.
 ## Design context (read before designing anything)
 
 - `docs/design-priorities.md` — what we optimize for, the two co-equal tracks,
-  and the tradeoffs. **Decisions D1–D7 are settled; the remaining opens are in
-  its §9.**
+  and the tradeoffs. **Decisions D1–D10 are settled; §9 lists what remains.**
 - `docs/borrowed-concepts.md` — what we take, adapt, defer, or skip from the
   eleven studied harnesses, with the evidence.
 - `docs/edit-contract.md` — the edit tool: dialects, the matcher cascade, and the
   fail-fast rule for cloud models (D4).
-- `docs/tls-relay.md` — TLS is external (D7). Never add TLS crypto to the
-  roadmap; the relay is the only runtime dependency.
+- `docs/compaction.md` — compaction thresholds, borrowed from OpenCode (D8).
+- `docs/tls-relay.md` — TLS is external (D7); a wrapper script supervises the
+  relay (D9). Never add TLS crypto to the roadmap.
 - `DESIGN.md` — the architecture. `ROADMAP.md` — the phases.
 
 Do not relitigate settled decisions in a ticket. If you think one is wrong, open

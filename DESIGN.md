@@ -162,6 +162,3 @@ The harness never carries a private copy of a stdlib module.
   `SysCall#`? Determines how much is proof vs. test.
 - **JSON performance.** `json_stringify` via string concatenation may be too
   slow for large transcripts. May need a `StringBuilder` path or an arena.
-- **Relay lifecycle.** Who starts and supervises the TLS relay — a systemd user
-  unit, a wrapper script, or the harness itself? Leaning: a wrapper script for
-  now; never the harness (it must not manage a security component).

@@ -58,6 +58,19 @@ socat TCP-LISTEN:8443,fork,reuseaddr OPENSSL:openrouter.ai:443,verify=1,snihost=
 A local server (llama.cpp, VITRIUL, any OpenAI-compatible endpoint on localhost)
 is already plain HTTP. It needs **no relay** — point the harness straight at it.
 
+## Lifecycle (D9)
+
+A **wrapper script** starts and supervises the relay — not the harness. The
+harness must not manage a security component; it only connects to the port and
+fails clearly when the port is closed.
+
+The script (`scripts/relay.sh`, once written) should:
+
+- start the relay for the configured provider host(s), and be idempotent;
+- refuse to start if the port is already taken by something else;
+- log to a file so failures are diagnosable;
+- be usable as a systemd user unit later, if we want it always-on.
+
 ## Trust and verification
 
 - Certificate validation is the relay's job (`verify=1` for socat; stunnel

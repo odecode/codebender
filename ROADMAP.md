@@ -37,6 +37,8 @@ parse a chunked response; parse a scripted SSE stream incrementally.
 
 - Wire the relay per [docs/tls-relay.md](docs/tls-relay.md); base-URL handling so
   a provider is just `http://127.0.0.1:<port>`.
+- A **wrapper script** starts and supervises the relay (D9); the harness never
+  manages it.
 - Fail with a clear message when the relay port is closed.
 
 **Acceptance:** a GET through `127.0.0.1:8443` returns the provider's model list,
@@ -62,6 +64,8 @@ and a tool call byte-for-byte. Then a live OpenRouter call.
   `(args, cwd) → result` function. The edit tool is `str_replace`, exact +
   fail-fast, with a stubbed cascade (D4, [docs/edit-contract.md](docs/edit-contract.md)).
 - `agent/session.bv` — transcript persistence (JSONL), resume.
+- Context: AGENTS.md discovery, and compaction using OpenCode's thresholds (D8,
+  [docs/compaction.md](docs/compaction.md)).
 - A **minimal client**: `codebender chat` prints events as readable text, so we
   can watch the loop work while building (D6).
 
@@ -70,9 +74,9 @@ result matches a golden transcript; `chat` shows a live turn.
 
 ## Phase 5 — Interactive TUI (Track A)
 
-- `agent/protocol.bv` — the JSONL event contract.
-- A Briev TUI (raw mode, ANSI, tty): streaming transcript, visible tool activity,
-  and the inspection surfaces we use to make design decisions (D6).
+- A Briev TUI (raw mode, ANSI, tty): a **streaming transcript** and **visible tool
+  activity** — v1 scope (D10). Diff view, session browser, and a model picker come
+  later; early development uses a single model.
 - `cli.bv` — `run` / `chat` / `serve`, session ids, `--json` output.
 - Session storage under `~/.codebender/sessions/`.
 

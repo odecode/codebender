@@ -39,6 +39,18 @@ OpenHands, Aider, Mini-SWE-Agent, Hermes, Pi, OpenCode, OpenClaw).
   `127.0.0.1`. This drops the TLS crypto (SHA-256, HMAC, HKDF, AES-GCM, X25519,
   X.509/ASN.1) from the roadmap entirely. See
   [docs/tls-relay.md](tls-relay.md).
+- **D8 — Compaction thresholds: borrow OpenCode's (2026-11-30).** Compact at
+  `window − max(15%·window, 16k)`; keep a **15,000-token** verbatim tail; assume
+  a 200k window when unknown; merge summaries incrementally; on overflow re-aim
+  at 85/70/50/35% of the rejected size. Do not invent our own. See
+  [docs/compaction.md](compaction.md).
+- **D9 — Relay lifecycle: a wrapper script (2026-11-30).** A script starts and
+  supervises the TLS relay. The harness never manages it — it should not own a
+  security component. The harness fails clearly when the relay port is closed.
+- **D10 — TUI v1 scope (2026-11-30).** The first TUI shows a **streaming
+  transcript** and **tool activity**, nothing more. One model is used throughout
+  early development, so no model picker yet. A diff view, session browser, and
+  multi-model support come later.
 
 ---
 
@@ -205,13 +217,10 @@ edit-apply rate.
 - **Every model call is logged verbatim** (request and raw SSE) so measurement
   (D3) can be added without re-plumbing.
 
-## 9. Still open
+## 9. Open decisions
 
-- **Relay lifecycle.** Who starts and supervises the TLS relay — a systemd user
-  unit, a wrapper script, or the harness itself? Leaning: a wrapper script; never
-  the harness. (Also in `DESIGN.md §9`.)
-- **TUI scope.** How much of OpenCode's UX do we reproduce first — streaming
-  transcript and tool visibility, or also a model picker, diff view, and
-  session browser?
-- **Compaction thresholds.** Model-specific; set them with the per-model table,
-  not as constants.
+None. New decisions get a `D#` in the list at the top.
+
+Not decisions, just next work: the tool set beyond the core; the TUI's second
+iteration (diff view, session browser, model picker); and enabling the
+edit-cascade and compaction-precompute stages when local models arrive.
