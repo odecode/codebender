@@ -19,6 +19,8 @@ upstream.
 - `docs/compaction.md` — compaction thresholds, borrowed from OpenCode (D8).
 - `docs/tls-relay.md` — TLS is external (D7); a wrapper script supervises the
   relay (D9). Never add TLS crypto to the roadmap.
+- `docs/upstream-bugs.md` — how to file a Briev compiler bug (hard rule 7).
+- `docs/workflow.md` — the ticket-driven process and conventions.
 - `DESIGN.md` — the architecture. `ROADMAP.md` — the phases.
 
 Do not relitigate settled decisions in a ticket. If you think one is wrong, open
@@ -48,6 +50,24 @@ a ticket that says so with evidence; do not silently diverge.
 6. **Record reality.** When a phase's acceptance check passes (or a blocker is
    found), record the exact command and outcome in `ROADMAP.md` or a dated note
    under `docs/`. Do not claim success that was not run.
+
+7. **Compiler bugs are blockers, never workarounds.** Briev is young and will
+   have defects — miscompiles, crashes, wrong codegen, missing diagnostics. These
+   are expected. When you hit one:
+   - **Stop.** Do not hack around it, special-case it, or "make it work" with a
+     local shim. A workaround hides a compiler bug, and it will bite again.
+     Finding the bug *is* part of the project's value.
+   - **File an issue upstream** at
+     <https://github.com/Randozart/briev-lang/issues> with a **minimal
+     reproduction**, the exact command(s), the compiler version and commit
+     (`brievc --version`, `git rev-parse HEAD`), expected vs actual behavior, and
+     the full error output. See [docs/upstream-bugs.md](docs/upstream-bugs.md).
+   - **Mark the ticket `blocked`** and link the upstream issue.
+   - A **separate agent or developer** fixes the compiler. Do not fix it here
+     unless the ticket explicitly says to; then bump the pin and resume.
+
+   This is distinct from a missing stdlib capability, which is a *pull request*
+   upstream (rule 2), not a blocking issue.
 
 ## Workflow (ticket-driven)
 

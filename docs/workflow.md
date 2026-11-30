@@ -36,7 +36,7 @@ Backlog ──▶ Todo ──▶ In Progress ──▶ In Review ──▶ Done
 | Todo → In Progress | An implementer claims it; a branch is cut. |
 | In Progress → In Review | Tests pass locally; evidence attached; PR opened. |
 | In Review → Done | A verifier reproduces the acceptance on a clean checkout. |
-| Any → Blocked | Reason recorded; a dependency ticket linked. |
+| Any → Blocked | Reason recorded. A dependency ticket, or an **upstream Briev issue** for a compiler bug, is linked. |
 
 ## Ticket template
 
@@ -113,10 +113,24 @@ is project configuration and documentation — YAML and Markdown, not Briev. The
 - No issue cap, so no archive discipline is needed.
 - The repo is the system of record for both code and work.
 
+## Compiler bugs
+
+Briev will have defects; they are **blockers, not workarounds** (`AGENTS.md` hard
+rule 7). When a ticket hits one:
+
+1. Stop; do not work around it.
+2. Reduce it to a minimal reproduction.
+3. File an issue upstream at <https://github.com/Randozart/briev-lang/issues>
+   ([docs/upstream-bugs.md](upstream-bugs.md) has the required contents and a
+   template).
+4. Mark the Codebender ticket `blocked` and link the issue.
+5. A separate agent or developer fixes it; then bump the pin and resume.
+
 ## Guardrails
 
 - Never weaken a contract to make a ticket pass.
 - Never vendor a stdlib module into `src/`; fix it upstream.
+- Never work around a compiler bug; file it upstream and mark the ticket blocked.
 - Never mark Done without attached evidence.
 - Never let the verifier be the author.
 - Do not discard prior runs, snapshots, or artifacts.
