@@ -8,6 +8,17 @@ A coding agent harness written **entirely in Briev**. The deliverable is a
 native binary (`codebender`) plus the stdlib improvements it forces into Briev
 upstream.
 
+## Design context (read before designing anything)
+
+- `docs/design-priorities.md` — what we optimize for, the two co-equal tracks,
+  and the tradeoffs. **Decisions D1–D3 are settled; D4–D6 are open.**
+- `docs/borrowed-concepts.md` — what we take, adapt, defer, or skip from the
+  eleven studied harnesses, with the evidence.
+- `DESIGN.md` — the architecture. `ROADMAP.md` — the phases.
+
+Do not relitigate settled decisions in a ticket. If you think one is wrong, open
+a ticket that says so with evidence; do not silently diverge.
+
 ## Hard rules
 
 1. **Briev only.** No Rust, TypeScript, Python, or any other language in the
@@ -33,6 +44,23 @@ upstream.
    found), record the exact command and outcome in `ROADMAP.md` or a dated note
    under `docs/`. Do not claim success that was not run.
 
+## Workflow (ticket-driven)
+
+Work is tracked in Linear and driven one ticket at a time. The full process is in
+[docs/workflow.md](docs/workflow.md). The essentials:
+
+- **One ticket = one deliverable** with acceptance criteria stated as commands.
+- **Claim before working.** Move the ticket Todo → In Progress, then cut a branch
+  `cb-<id>-<slug>` from `main`.
+- **Commit** as `CB-<id>: <summary>`; open a PR that links the ticket and carries
+  the evidence.
+- **The author is never the verifier.** Move to In Review; a different agent (or
+  the human) reproduces acceptance on a clean checkout.
+- **Evidence is exact commands and their output.** No claim of success that was
+  not run.
+- **Upstream work is separate.** A stdlib change is its own PR in the Briev repo,
+  linked from the ticket and labelled `needs-upstream`.
+
 ## Working loop
 
 ```bash
@@ -50,8 +78,11 @@ interface. A layer may depend only on layers below it. See `DESIGN.md §4`.
 
 ## Definition of done for a change
 
+- It belongs to a ticket, and the ticket's acceptance criteria are met.
 - Compiles on the pinned toolchain with no new errors.
 - Has a test (golden or known-answer) that fails before and passes after.
 - Contracts are present and honest.
 - `scripts/test.sh` is green.
+- Evidence (exact commands + output) is attached to the ticket.
+- A different agent or the human has reproduced the acceptance.
 - Any stdlib gap it exposed is recorded in `docs/stdlib-gaps.md`.
