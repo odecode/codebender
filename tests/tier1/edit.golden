@@ -1,0 +1,8 @@
+exact ok=true count=1 stage=exact preserved=true
+replace_all ok=true count=3 exact=true
+nonunique ok=false stage=exact names_candidates=true bytes_intact=true
+missing ok=false lists_regions=true bytes_intact=true
+canon_crlf ok=true stage=canonical crlf_preserved=true
+canon_ws ok=true stage=canonical trimmed=true
+utf8 ok=true exact=true
+render=ok: replaced 1 occurrence(s) via exact

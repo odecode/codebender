@@ -1,10 +1,12 @@
 // edit_logic — interpreter-pinned checks of the str_replace matcher logic
 // (SPEC §8.11 `test {}` blocks, run by the reference interpreter).
 //
-// These pin the pipeline semantics independently of the native backend. Two
-// native codegen defects block a native build of anything that uses this tool;
-// see docs/2026-11-30-edit-tool-blocked.md and the upstream issues linked
-// there. The interpreter executes this file: all blocks below pass.
+// These pin the pipeline semantics. `brievc test` runs the blocks through the
+// reference interpreter AND builds the file natively as a program, so the file
+// also carries a trivial entry node (any test program does; without one the
+// backend emits a bootstrap `_start` that collides with the C runtime's at
+// link time). The native byte-fidelity path is pinned end-to-end by the
+// sibling fixture tests/tier1/edit.bv.
 import "../../src/tools/edit.bv";
 
 // ── stage 1: exact ───────────────────────────────────────────────────────
@@ -107,4 +109,11 @@ test fuzzy_stages_are_present_and_off {
     // A near-miss is NOT fuzzy-applied even at the deepest cascade setting.
     let o: EditOutcome = apply_cascade("hello wrld\n", req, DEPTH_LLM);
     expect o.ok == false;
+};
+
+// Entry node: `brievc test` builds and runs the file natively after the blocks
+// above. It exists only so the native build links; the assertions are the
+// `test { }` blocks. Nothing is printed, so no `.golden` is needed.
+node main [beginprogram][true] {
+    endprogram 0;
 };

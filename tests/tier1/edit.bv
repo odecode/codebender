@@ -1,0 +1,95 @@
+// edit — end-to-end native test of the str_replace edit tool (issue #11, D4).
+//
+// edit_logic.bv pins the matcher in the reference interpreter. This fixture
+// drives the real tool through the native backend: `str_replace` reads a temp
+// file, applies the edit, and writes the result back. That exercises the
+// struct-passing path on LLVM — an `EditOutcome` returned by value and fed to
+// `render_outcome` (the shape of upstream #177) — and pins byte fidelity:
+// bytes outside the matched span, including CRLF line endings and multi-byte
+// UTF-8, survive exactly.
+//
+// Deterministic: no timings; the temp path carries no run id.
+import "../../src/tools/edit.bv";
+import "std/os/fs.bv";
+import { is_ok, unwrap } from "std/result.bv";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// put — write `data` to `path`; a marker line if the write did not land. A
+// path is required to be non-empty (the pre is genuine, so the contract is
+// not the rejected `[true][true]` tautology).
+defn put(path: String, data: String) [path::Length > 0][true] -> Void {
+    let r: Result<Int, Int> = write_file(path, data);
+    when is_ok(r) == false { println!("WRITE-FAILED"); };
+    term;
+};
+
+// get — read `path` back as a String ("<read-error>" on failure).
+defn get(path: String) [true][term::Length >= 0] -> String {
+    let r: Result<String, Int> = read_file(path);
+    when is_ok(r) == false { term "<read-error>"; };
+    term unwrap(r);
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let path: String = "/tmp/codebender-edit-test.txt";
+
+    // 1. Exact unique match: only the matched span changes.
+    put(path, "alpha\nbeta\ngamma\n");
+    let o1: EditOutcome = str_replace(make_request(path, "beta", "BETA", false), "");
+    println!("exact ok=" + bstr(o1.ok) + " count=" + (o1.count as String)
+        + " stage=" + o1.stage + " preserved=" + bstr(get(path) == "alpha\nBETA\ngamma\n"));
+
+    // 2. replace_all replaces every occurrence.
+    put(path, "x x x");
+    let o2: EditOutcome = str_replace(make_request(path, "x", "yy", true), "");
+    println!("replace_all ok=" + bstr(o2.ok) + " count=" + (o2.count as String)
+        + " exact=" + bstr(get(path) == "yy yy yy"));
+
+    // 3. Non-unique: fail-fast, no silent pick, candidates named.
+    put(path, "foo\nfoo\n");
+    let o3: EditOutcome = str_replace(make_request(path, "foo", "bar", false), "");
+    println!("nonunique ok=" + bstr(o3.ok) + " stage=" + o3.stage
+        + " names_candidates=" + bstr(contains_seq(o3.error, "candidates:"))
+        + " bytes_intact=" + bstr(get(path) == "foo\nfoo\n"));
+
+    // 4. Missing: fail-fast with the nearest regions.
+    put(path, "alpha\nbeta\n");
+    let o4: EditOutcome = str_replace(make_request(path, "nope", "z", false), "");
+    println!("missing ok=" + bstr(o4.ok)
+        + " lists_regions=" + bstr(contains_seq(o4.error, "nearest regions:"))
+        + " bytes_intact=" + bstr(get(path) == "alpha\nbeta\n"));
+
+    // 5. Canonical stage, CRLF: matched in canonical space, applied to the
+    //    ORIGINAL bytes, so the file stays CRLF.
+    put(path, "alpha\r\nbeta\r\ngamma\r\n");
+    let o5: EditOutcome = str_replace(make_request(path, "beta\n", "BETA\n", false), "");
+    println!("canon_crlf ok=" + bstr(o5.ok) + " stage=" + o5.stage
+        + " crlf_preserved=" + bstr(get(path) == "alpha\r\nBETA\r\ngamma\r\n"));
+
+    // 6. Canonical stage, trailing whitespace ignored for the match.
+    put(path, "line one   \nline two\n");
+    let o6: EditOutcome = str_replace(make_request(path, "line one\n", "LINE ONE\n", false), "");
+    println!("canon_ws ok=" + bstr(o6.ok) + " stage=" + o6.stage
+        + " trimmed=" + bstr(get(path) == "LINE ONE\nline two\n"));
+
+    // 7. Multi-byte UTF-8 outside the match survives.
+    put(path, "héllo wörld");
+    let o7: EditOutcome = str_replace(make_request(path, "wörld", "Briev", false), "");
+    println!("utf8 ok=" + bstr(o7.ok) + " exact=" + bstr(get(path) == "héllo Briev"));
+
+    // 8. Struct-passing path (#177 shape): EditOutcome by value → render_outcome.
+    put(path, "abc");
+    let o8: EditOutcome = str_replace(make_request(path, "abc", "xyz", false), "");
+    println!("render=" + render_outcome(o8));
+
+    remove_file(path);
+    done = true;
+    term;
+};
