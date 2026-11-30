@@ -1,0 +1,9 @@
+call_logged=true
+name_logged=true
+args_verbatim=true
+result_logged=true
+output_verbatim=true
+normal_ok=true
+timeout_reported=true
+timeout_flagged=true
+ok_exit=0 tk_exit=-1

@@ -1,0 +1,43 @@
+// audit — a tool call and its result land in the session artifact verbatim, and
+// a timed-out command is recorded as `timeout`.
+//
+// Acceptance for issue #10 (minimal safety). Output is deterministic: the log
+// carries timestamps, so the test asserts on structure and payload, not bytes.
+import "../../src/agent/audit.bv";
+import { contains } from "std/string";
+import { unwrap } from "std/result";
+import { read_file, remove_file } from "std/os/fs";
+
+// bstr — Bool → "true"/"false" for the assertion lines.
+defn bstr(b: Bool) [true][term::Length >= 0] -> String {
+    when b {
+        term "true";
+    };
+    term "false";
+};
+
+node main [beginprogram][true] {
+    let path: String = "/tmp/codebender-audit-test.jsonl";
+    remove_file(path);
+
+    // A normal call and its result.
+    let ok: ExecOutcome = record_bounded_call(path, "echo", "greet --name world", "echo hello", 5000, 4096);
+    // A call that outlives its deadline.
+    let tk: ExecOutcome = record_bounded_call(path, "sleep", "duration=5", "sleep 5", 400, 4096);
+
+    let r: Result<String, Int> = read_file(path);
+    let log: String = unwrap(r);
+
+    println!("call_logged=" + bstr(contains(log, "\"kind\":\"tool_call\"")));
+    println!("name_logged=" + bstr(contains(log, "\"name\":\"echo\"")));
+    println!("args_verbatim=" + bstr(contains(log, "greet --name world")));
+    println!("result_logged=" + bstr(contains(log, "\"kind\":\"tool_result\"")));
+    println!("output_verbatim=" + bstr(contains(log, "\"captured\":\"hello\\n\"")));
+    println!("normal_ok=" + bstr(contains(log, "\"status\":\"ok\"")));
+    println!("timeout_reported=" + bstr(contains(log, "\"status\":\"timeout\"")));
+    println!("timeout_flagged=" + bstr(contains(log, "\"timed_out\":true")));
+    println!("ok_exit=" + (ok.exit_code as String) + " tk_exit=" + (tk.exit_code as String));
+
+    remove_file(path);
+    endprogram 0;
+};
