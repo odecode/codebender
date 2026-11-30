@@ -46,14 +46,14 @@ a ticket that says so with evidence; do not silently diverge.
 
 ## Workflow (ticket-driven)
 
-Work is tracked in Linear and driven one ticket at a time. The full process is in
-[docs/workflow.md](docs/workflow.md). The essentials:
+Work is tracked in **GitHub Issues** and driven one ticket at a time. The full
+process is in [docs/workflow.md](docs/workflow.md). The essentials:
 
 - **One ticket = one deliverable** with acceptance criteria stated as commands.
 - **Claim before working.** Move the ticket Todo → In Progress, then cut a branch
   `cb-<id>-<slug>` from `main`.
-- **Commit** as `CB-<id>: <summary>`; open a PR that links the ticket and carries
-  the evidence.
+- **Commit** as `#<id>: <summary>`; open a PR that links the ticket (`Closes
+  #<id>`) and carries the evidence.
 - **The author is never the verifier.** Move to In Review; a different agent (or
   the human) reproduces acceptance on a clean checkout.
 - **Evidence is exact commands and their output.** No claim of success that was

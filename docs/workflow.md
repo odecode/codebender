@@ -1,7 +1,7 @@
 # Implementation workflow
 
 How work gets planned, done, and verified on Codebender. The core is
-tracker-agnostic; a Linear mapping follows. This is the process the project's
+tracker-agnostic; a GitHub Issues mapping follows. This is the process the project's
 `AGENTS.md` points agents at.
 
 ## Principles
@@ -54,11 +54,13 @@ A ticket that cannot state its acceptance as commands is not ready.
 
 ## Conventions
 
-- **Branch:** `cb-<id>-<slug>` (e.g. `cb-42-sha256-kat`).
-- **Commit:** `CB-<id>: <imperative summary>`.
-- **PR:** title `CB-<id>: <summary>`; body contains the acceptance evidence.
+- **Branch:** `cb-<id>-<slug>` (e.g. `cb-42-sha256-kat`), where `<id>` is the
+  issue number.
+- **Commit:** `#<id>: <imperative summary>` — GitHub links `#<id>` automatically.
+- **PR:** title `#<id>: <summary>`; body contains the acceptance evidence and
+  `Closes #<id>` so the issue closes on merge.
 - **Upstream changes:** any Briev stdlib work is a *separate* upstream PR in the
-  Briev repo, linked from the ticket and labelled `needs-upstream`.
+  Briev repo, linked from the issue and labelled `needs-upstream`.
 - **Definition of done:** see `AGENTS.md` (compiles on the pin, has a test that
   fails before and passes after, contracts present, `scripts/test.sh` green,
   stdlib gap recorded).
@@ -67,38 +69,49 @@ A ticket that cannot state its acceptance as commands is not ready.
 
 - The verifier works from a **clean checkout** at the pinned toolchain.
 - Acceptance is re-run, not read. Output is captured.
-- A failing verification returns the ticket to In Progress with a reason — never
+- A failing verification returns the issue to In Progress with a reason — never
   silently fixed by the verifier.
 - Because Track B (crypto/TLS) is verified against known-answer vectors and
   interop, its evidence is vectors and cross-implementation checks, not just
   "it ran."
 
-## Tracker: Linear (free plan)
+## Tracker: GitHub Issues
 
-Linear Free is $0 with unlimited members, 2 teams, 250 active issues (excluding
-archive), and includes the API, webhooks, MCP access, and the agent platform.
+GitHub Issues is free for public and private repositories and has no issue cap.
+Everything lives next to the code; there is no external service.
 
 **Setup**
 
-- **Workspace:** Codebender.
-- **Team:** one team, `Codebender` (the free plan allows two; keep the second in
-  reserve). Split work with **projects**: `Track A — Harness Core`,
-  `Track B — Briev Toolchain`, `Meta`.
-- **Cycles:** use for short sprints; one cycle per work batch.
-- **Labels:** `track:a`, `track:b`, `area:crypto`, `area:net`, `area:model`,
-  `area:loop`, `area:tools`, `area:context`, `area:safety`, `type:feature`,
-  `type:bug`, `type:spike`, `needs-upstream`.
-- **Workflow states:** Linear defaults (Backlog, Todo, In Progress, In Review,
-  Done, Canceled) plus `Blocked`.
-- **Archive discipline:** the 250 cap counts every non-archived issue, including
-  Done. Archive closed tickets routinely so the cap never becomes the wall.
+- **Repo:** `codebender` (public or private; Issues work on both). A GitHub
+  remote must exist for issues and PRs.
+- **Workflow states via a Projects (v2) board** with a `Status` field: `Backlog`,
+  `Todo`, `In Progress`, `In Review`, `Done`, `Blocked`. GitHub Issues themselves
+  are only open/closed; the board carries the states.
+- **Labels:** `track:a`, `track:b`, `meta`, `area:crypto`, `area:net`,
+  `area:model`, `area:loop`, `area:tools`, `area:context`, `area:safety`,
+  `type:feature`, `type:bug`, `type:spike`, `needs-upstream`, `blocked`.
+- **Milestones** for phases (`Phase 1 — Crypto core`, and so on).
+- **Issue form:** `.github/ISSUE_TEMPLATE/ticket.yml` enforces the ticket
+  template, so every issue arrives with context, deliverable, acceptance
+  criteria, and evidence requirements.
+
+**Process files are not harness code.** Everything under `.github/` and `docs/`
+is project configuration and documentation — YAML and Markdown, not Briev. The
+"Briev only" rule governs the harness under `src/`.
 
 **Agent access**
 
-- Agents read and update tickets through Linear's **MCP server** (included on
-  Free). The project's `AGENTS.md` defines which transitions an agent may make.
-- The **GitHub integration** links branches, commits (magic words like `CB-42`),
-  and PRs back to issues automatically, so state moves without manual edits.
+- Agents use the **GitHub CLI** (`gh issue view/create/edit`, `gh pr create`) or
+  the **GitHub MCP server** — both free.
+- Work links to issues by referencing `#<id>` in the branch name, commits, and PR
+  body; `Closes #<id>` closes the issue on merge.
+- The `Status` field is updated by the agent (via `gh project` or the Projects
+  API); GitHub's built-in automations can move cards on open/close/merge.
+
+**Notes**
+
+- No issue cap, so no archive discipline is needed.
+- The repo is the system of record for both code and work.
 
 ## Guardrails
 

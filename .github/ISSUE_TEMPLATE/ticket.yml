@@ -1,0 +1,76 @@
+name: Ticket
+description: A unit of work for Codebender. Acceptance criteria must be checkable commands.
+title: "<area>: <short summary>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One ticket = one deliverable, verifiable in a single session. If you
+        cannot state the acceptance criteria as commands, the ticket is not ready.
+        See `docs/workflow.md` and `AGENTS.md`.
+
+  - type: dropdown
+    id: track
+    attributes:
+      label: Track
+      options:
+        - "A — accuracy core"
+        - "B — Briev exercise stack"
+        - "meta"
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Why this exists. Link the design doc, decision (D#), or issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: deliverable
+    attributes:
+      label: Deliverable
+      description: One sentence. What exists when this is done.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Checkable statements — each is a command or an observation.
+      placeholder: |
+        - [ ] `scripts/test.sh tests/tier1/sha256.bv` passes with the NIST vectors
+        - [ ] `scripts/build.sh` succeeds with no new errors
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Required evidence
+      description: What the implementer must attach before requesting review.
+      placeholder: |
+        - exact commands run
+        - their output
+        - the test that fails before and passes after
+    validations:
+      required: true
+
+  - type: input
+    id: depends
+    attributes:
+      label: Depends on
+      description: Issue numbers this is blocked by, if any.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: flags
+    attributes:
+      label: Flags
+      options:
+        - label: needs-upstream (requires a Briev stdlib change)
+        - label: spike (time-boxed investigation, may be thrown away)
