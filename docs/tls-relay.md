@@ -73,12 +73,20 @@ The script (`scripts/relay.sh`, once written) should:
 
 ## Trust and verification
 
-- Certificate validation is the relay's job (`verify=1` for socat; stunnel
-  verifies by default with `verifyChain`). We do not build a trust store.
+- Certificate validation is the relay's job (`verify=1` for socat; for stunnel
+  `verifyChain = yes` plus a CA store and `checkHost`). **`verifyChain` defaults
+  to `no`** — without it stunnel forwards the connection unverified and warns
+  `needs authentication to prevent MITM attacks`. We do not build a trust store;
+  we point stunnel at the system CA bundle. See `scripts/relay.conf.example`.
+- The relay is a **transparent TCP/TLS pipe**: it does not rewrite HTTP headers.
+  Cloudflare-fronted providers (OpenRouter, OpenAI, …) answer **403** when the
+  `Host` header is the loopback address, so the harness must send the provider's
+  own `Host` (e.g. `Host: openrouter.ai`) while connecting to the loopback port.
 - The relay is a **development and single-user** convenience, not a security
   boundary for untrusted input. It listens on loopback only.
 - Smoke test: `curl -s http://127.0.0.1:8443/v1/models -H "Authorization: Bearer $KEY"`
-  should return the provider's model list.
+  should return the provider's model list. Send the provider's `Host` too; note
+  OpenRouter's base is `/api/v1`, not `/v1`.
 
 ## Limits
 
