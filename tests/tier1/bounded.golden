@@ -7,3 +7,5 @@ timeout timed_out=true exit=-1 captured=[]
 oversize truncated=true len=96 tail=[
 [codebender: output truncated]
 ] marker_ok=true
+bypass timed_out=true exit=-1 marker_exists=false
+exactcap truncated=false captured=[abcd]

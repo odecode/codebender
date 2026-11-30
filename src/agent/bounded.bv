@@ -8,7 +8,9 @@
 // stdout+stderr through a pipe, and kills the whole group with SIGKILL when the
 // deadline passes or the output cap is reached. The reason (timeout vs
 // truncation vs a normal exit) is reported explicitly — a timed-out command is
-// never reported as success.
+// never reported as success. The deadline holds after EOF too: a child that
+// closes its descriptors but keeps running is reaped with a non-blocking wait
+// and killed when the deadline passes, rather than being awaited without a bound.
 //
 // Layering: this module sits on the raw syscall interface (std/posix) plus
 // std/os/time and std/os/poll. It owns no policy; the agent loop decides which
@@ -19,7 +21,7 @@
 import { syscall } from "std/posix/syscall.bv";
 import { is_err, unwrap } from "std/result.bv";
 import { to_c_string } from "std/string_c.bv";
-import { now_ns } from "std/os/time.bv";
+import { now_ns, sleep_ms } from "std/os/time.bv";
 import { poll_new, poll_set, poll_wait, poll_free } from "std/os/poll.bv";
 
 // ── Linux x86_64 syscall numbers / flags used here ─────────────────────────
@@ -31,8 +33,14 @@ const SYS_WAIT4:  Int = 61;
 const SYS_KILL:   Int = 62;
 const SYS_SETPGID: Int = 109;
 const SIGKILL:  Int = 9;
+// wait4(2) option: return immediately when no child has exited yet.
+const WNOHANG:  Int = 1;
 // poll(2) event mask: data may be read without blocking.
 const POLL_IN:  Int = 1;
+// Slice between non-blocking reaps of a child that has stopped producing
+// output. Short enough to bound deadline overshoot and reap latency, long
+// enough not to spin.
+const REAP_SLICE_MS: Int = 10;
 // The single explicit marker appended when output is capped. Greppable by
 // design: a reader can find every truncation without parsing the record.
 const TRUNCATION_MARKER: String = "\n[codebender: output truncated]\n";
@@ -54,6 +62,12 @@ obj Drain {
     total: Int;
     timed: Bool;
     trunc: Bool;
+};
+
+// WaitResult — raw wait4 status plus whether the deadline forced the kill.
+obj WaitResult {
+    status: Int;
+    killed: Bool;
 };
 
 // truncation_marker — the exact marker appended to capped output.
@@ -99,6 +113,10 @@ defn decode_status(status: Int) -> Int [true][term >= -1] {
 
 // pump — one drain step. Returns the accumulated state. Recursive so every
 // pass either consumes pipe data, observes EOF, or trips a bound.
+//
+// The read asks for one byte beyond the remaining cap: reaching the cap exactly
+// then reads a byte past it, so only genuine overflow sets `trunc` and output
+// equal to the cap is not flagged as truncated.
 defn pump(rd: Int, pid: Int, buf: Int, max_out: Int, total: Int, start: Int,
           timeout_ms: Int, ps: PollSet)
     [true][term.total >= 0] -> Drain {
@@ -119,18 +137,52 @@ defn pump(rd: Int, pid: Int, buf: Int, max_out: Int, total: Int, start: Int,
         };
         term Drain { total: total, timed: false, trunc: false };
     };
-    let r: Int = syscall(0, rd, buf + 8 + total, max_out - total);
+    let r: Int = syscall(0, rd, buf + 8 + total, max_out - total + 1);
     when r > 0 {
         let t: Int = total + r;
-        when t >= max_out {
-            // Output cap reached: stop reading and tear the group down.
+        when t > max_out {
+            // A byte beyond the cap was produced: keep the first `max_out`
+            // bytes and drop the rest. Stop reading and tear the group down.
             syscall(SYS_KILL, 0 - pid, SIGKILL);
-            term Drain { total: t, timed: false, trunc: true };
+            term Drain { total: max_out, timed: false, trunc: true };
         };
         term pump(rd, pid, buf, max_out, t, start, timeout_ms, ps);
     };
     // r == 0 is EOF; r < 0 is a read error. Either way we are done draining.
     term Drain { total: total, timed: false, trunc: false };
+};
+
+// wait_bounded — reap `pid` under the same deadline as the drain. A child that
+// closes its stdout/stderr and keeps running is not reaped by `pump` (it sees
+// EOF), so a blocking `wait4(..., 0)` would hang for the command's full runtime
+// and report success. This loop notices the still-running child with WNOHANG
+// and SIGKILLs its process group once the deadline passes. Returns the raw wait
+// status and whether the deadline forced the kill.
+defn wait_bounded(pid: Int, st: Int, start: Int, timeout_ms: Int)
+    [timeout_ms > 0][term.killed == true || term.killed == false]
+    -> WaitResult {
+    let rem: Int = timeout_ms - ms_between(start, now_ns());
+    when rem <= 0 {
+        syscall(SYS_KILL, 0 - pid, SIGKILL);
+        syscall(SYS_WAIT4, pid, st, 0);
+        term WaitResult { status: Load#(st, 4), killed: true };
+    };
+    let r: Int = syscall(SYS_WAIT4, pid, st, WNOHANG);
+    when r == pid {
+        term WaitResult { status: Load#(st, 4), killed: false };
+    };
+    when r < 0 {
+        when r == 0 - 4 {
+            // -EINTR: a signal interrupted the reap; retry without a slice.
+            term wait_bounded(pid, st, start, timeout_ms);
+        };
+        // ECHILD (already reaped) or another terminal error: stop waiting.
+        term WaitResult { status: 0 - 1, killed: false };
+    };
+    // r == 0: the child is still running. Wait a short slice and re-check the
+    // deadline — this is what kills a child that closed its pipe and kept going.
+    sleep_ms(REAP_SLICE_MS);
+    term wait_bounded(pid, st, start, timeout_ms);
 };
 
 // empty_outcome — the value returned when setup fails before a child exists.
@@ -182,7 +234,9 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
 
     // Parent owns the read end; close the write end so EOF is observable.
     syscall(3, wr);
-    let buf: Int = Malloc#(8 + max_output) as Int;
+    // One extra byte past the cap lets `pump` tell "exactly the cap" from
+    // "one byte dropped" (see pump).
+    let buf: Int = Malloc#(8 + max_output + 1) as Int;
 
     let psr: Result<PollSet, Int> = poll_new(1);
     when is_err(psr) {
@@ -198,9 +252,12 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     let d: Drain = pump(rd, pid, buf, max_output, 0, start, timeout_ms, ps);
     poll_free(ps);
 
+    // Reap under the deadline too: `pump` returns on EOF even if the child is
+    // still running (it may have closed its descriptors), so a blocking wait
+    // here would let such a child outlive the bound and report success.
     let st: Int = Malloc#(8) as Int;
-    syscall(SYS_WAIT4, pid, st, 0);
-    let status: Int = Load#(st, 4);
+    let w: WaitResult = wait_bounded(pid, st, start, timeout_ms);
+    let status: Int = w.status;
     let duration: Int = ms_between(start, now_ns());
 
     // Wrap the raw capture as an owned String, then release the scratch.
@@ -218,7 +275,7 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     Free#(cmdc as Ptr);
     Free#(st as Ptr);
 
-    when d.timed {
+    when d.timed || w.killed {
         term ExecOutcome { captured: shown, exit_code: 0 - 1, timed_out: true, truncated: false, duration_ms: duration };
     };
     term ExecOutcome { captured: shown, exit_code: code, timed_out: false, truncated: d.trunc, duration_ms: duration };

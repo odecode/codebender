@@ -4,6 +4,7 @@
 // reported as `timeout` (not success), and oversized output is truncated with an
 // explicit marker. Output is deterministic: no timings are printed.
 import "../../src/agent/bounded.bv";
+import { file_exists, remove_file } from "std/os/fs";
 
 node main [beginprogram][true] {
     // Pure truncation helper + explicit marker.
@@ -31,6 +32,24 @@ node main [beginprogram][true] {
         + " len=" + (n as String)
         + " tail=[" + tail + "]"
         + " marker_ok=" + (tail == truncation_marker()) as String);
+
+    // Regression (issue #10): a child that closes stdout/stderr and keeps
+    // running must still be killed at the deadline and reported as `timeout`,
+    // not success. The marker is written at t=1s, well past the 400 ms
+    // deadline; if the bound holds, the kill lands first and it never appears.
+    let marker: String = "/tmp/codebender-bounded-bypass.marker";
+    remove_file(marker);
+    let bp: ExecOutcome = run_with_timeout(
+        "exec 1>&- 2>&-; sleep 1; touch /tmp/codebender-bounded-bypass.marker; sleep 2; true",
+        400, 4096);
+    println!("bypass timed_out=" + (bp.timed_out as String)
+        + " exit=" + (bp.exit_code as String)
+        + " marker_exists=" + (file_exists(marker) as String));
+
+    // Exact-cap output is not truncated: nothing was dropped.
+    let ex: ExecOutcome = run_with_timeout("printf 'abcd'", 5000, 4);
+    println!("exactcap truncated=" + (ex.truncated as String)
+        + " captured=[" + ex.captured + "]");
 
     endprogram 0;
 };
