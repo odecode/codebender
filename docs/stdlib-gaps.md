@@ -1,26 +1,24 @@
 # Stdlib gaps the harness needs
 
-Each row is something codebender needs that Briev's stdlib does not yet
-provide. The rule: **fix it upstream**, never carry a private copy. Work lands
-in a Briev worktree, is upstreamed, and reaches the harness through the pin in
+Each row is something codebender needs that Briev's stdlib does not yet provide.
+The rule: **fix it upstream**, never carry a private copy. Work lands in a Briev
+worktree, is upstreamed, and reaches the harness through the pin in
 `toolchain.toml`.
 
-Status legend: ☐ not started · ◐ in progress · ☑ upstreamed
+Status legend: ☐ not started · ◐ in progress · ☑ upstreamed · ✗ descoped
 
 | # | Need | Proposed stdlib path | Status | Notes |
 |---|---|---|---|---|
-| 1 | CSPRNG | `std/os/rand.bv` (extend) | ☐ | `getrandom(2)` syscall 318; `std/os/rand.bv` is currently deterministic splitmix64 only. |
-| 2 | SHA-256 | `std/crypto/sha256.bv` | ☐ | Only SHA-1 exists today (`std/net/sha1.bv`). |
-| 3 | HMAC | `std/crypto/hmac.bv` | ☐ | |
-| 4 | HKDF | `std/crypto/hkdf.bv` | ☐ | TLS 1.3 key schedule. |
-| 5 | AES-GCM | `std/crypto/aes_gcm.bv` | ☐ | AES-128/256 + GHASH. |
-| 6 | X25519 | `std/crypto/x25519.bv` | ☐ | RFC 7748. |
-| 7 | Ed25519 | `std/crypto/ed25519.bv` | ☐ | Certificate signature verification (phase 3, later). |
-| 8 | DNS resolver | `std/net/dns.bv` | ☐ | `/etc/resolv.conf` + UDP A-record query. |
-| 9 | TCP client helper | `std/net/socket.bv` (exists) | ☑ | `sock_connect` already present. |
-| 10 | HTTP client | `std/net/http_client.bv` | ☐ | Server exists; client does not. Chunked + Content-Length. |
-| 11 | TLS 1.3 client | `std/net/tls.bv` | ☐ | The large one. |
-| 12 | ASN.1 / X.509 | `std/crypto/asn1.bv`, `std/crypto/x509.bv` | ☐ | DER parse, chain verification. |
+| 1 | HTTP client | `std/net/http_client.bv` | ☐ | Server exists; client does not. Request writer + response parser (Content-Length, chunked), redirects. |
+| 2 | SSE framing | `std/net/sse.bv` | ☐ | Incremental `data:`/`event:`/`[DONE]` parsing. |
+| 3 | DNS resolver | `std/net/dns.bv` | ☐ | `/etc/resolv.conf` + UDP A-record query. **Optional** while the relay resolves names. |
+| 4 | TCP client helper | `std/net/socket.bv` | ☑ | `sock_connect` already present. |
+| 5 | JSON extensions | `std/json.bv` (extend) | ☐ | Only if streaming parse or object iteration proves too weak. |
+| 6 | CSPRNG | `std/os/rand.bv` (extend) | ✗ | Descoped with TLS (D7). `std/os/rand.bv` is deterministic splitmix64; sufficient for jitter. |
+| 7 | SHA-256 / HMAC / HKDF / AES-GCM / X25519 | `std/crypto/*` | ✗ | Descoped with TLS (D7). |
+| 8 | ASN.1 / X.509 | `std/crypto/asn1.bv`, `x509.bv` | ✗ | Descoped with TLS (D7). |
+| 9 | TLS 1.3 client | `std/net/tls.bv` | ✗ | Descoped. Handled by an external relay; see [tls-relay.md](tls-relay.md). |
 
 When a gap is closed upstream, replace its row status and record the upstream
-commit here.
+commit here. When a gap is descoped, keep the row (with ✗) so the decision is
+visible.

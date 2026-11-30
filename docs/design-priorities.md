@@ -12,13 +12,18 @@ OpenHands, Aider, Mini-SWE-Agent, Hermes, Pi, OpenCode, OpenClaw).
 
 **Decided (2026-11-29):**
 - **D1 — Purpose priority: co-equal.** Harness quality and Briev stress-testing
-  are both first-class. The transport stack (crypto, DNS, TLS, HTTP) is on the
-  critical path, not deferred.
+  are both first-class. Track B (the transport stack) is on the critical path,
+  not deferred.
 - **D2 — What we want: minimal and fast, with OpenCode-like UX and sensible
   defaults.** Small memory footprint and efficient execution are first-order
   design constraints, not optimizations to add later.
 - **D3 — Measurement: deferred.** Build the eval suite once there is a loop to
   measure. Until then, design for measurement but do not build it.
+- **D7 — TLS is external (2026-11-30).** We do **not** handroll TLS 1.3. A local
+  TLS relay (`stunnel`/`socat`) terminates TLS; Briev speaks plain HTTP/1.1 to
+  `127.0.0.1`. This drops the TLS crypto (SHA-256, HMAC, HKDF, AES-GCM, X25519,
+  X.509/ASN.1) from the roadmap entirely. See
+  [docs/tls-relay.md](tls-relay.md).
 
 ---
 
@@ -36,9 +41,10 @@ capability.
 
 Codebender has a conflict the paper does not: two of our three purposes
 (stress-test Briev, learn agentic SE) push us to build layers the paper says are
-**not** accuracy levers. We have chosen to build them anyway (D1), consciously,
-and to keep the two goals separable so the accuracy core can still be reasoned
-about and measured on its own.
+**not** accuracy levers. We have chosen to build them anyway (D1), consciously —
+with one exception, TLS, which we outsource to an external relay (D7) — and to
+keep the two goals separable so the accuracy core can still be reasoned about and
+measured on its own.
 
 ## 2. The levers that actually move code accuracy
 
@@ -115,22 +121,27 @@ sequence. They share the interface (JSONL events) and the model layer.
 **Track B — the Briev exercise stack** (our goal; also a dependency of A1):
 | # | Priority | Notes |
 |---|---|---|
-| B1 | Crypto: SHA-256, HMAC, HKDF, AES-GCM, X25519, CSPRNG | Pure Briev, known-answer tested. |
-| B2 | DNS resolver | `/etc/resolv.conf` + UDP. |
-| B3 | HTTP/1.1 client | Chunked + Content-Length. |
-| B4 | TLS 1.3 client | The high-risk item. Certificate validation, ALPN. |
+| B1 | HTTP/1.1 client | Chunked + Content-Length. Briev owns request framing and SSE. |
+| B2 | SSE parser | Incremental; the model stream. |
+| B3 | DNS resolver (optional) | `/etc/resolv.conf` + UDP. Not needed when a relay resolves. |
 
-A1 depends on B1–B4 for hosted providers. That dependency is the price of D1 and
-is accepted. Track B is **not** an accuracy lever; it is measured against Briev's
-capability, not against edit-apply rate.
+**Track B is not** a TLS stack. TLS is an external relay (D7); the TLS crypto
+(SHA-256, HMAC, HKDF, AES-GCM, X25519, X.509/ASN.1) is descoped. See
+[docs/tls-relay.md](tls-relay.md).
+
+A1 depends on B1–B2 for hosted providers (through the relay). Track B is **not**
+an accuracy lever; it is measured against Briev's capability, not against
+edit-apply rate.
 
 ## 6. Tradeoffs we are making
 
 1. **Briev-only over time-to-working.** Slower start, higher risk, building
-   TLS/DNS/HTTP ourselves. We gain ownership, a ~1000× smaller footprint, and a
-   real language stress test.
-2. **Own the transport over shelling out to `curl`/`openssl`.** More Briev
-   exercised; no external runtime dependency; TLS 1.3 is the highest-risk item.
+   DNS/HTTP ourselves. We gain ownership, a ~1000× smaller footprint, and a real
+   language stress test.
+2. **Outsource TLS, own the rest.** We do not handroll TLS 1.3 (D7): a local
+   `stunnel`/`socat` relay terminates it, and Briev speaks plain HTTP/1.1 to
+   loopback. This is our single external runtime dependency. We keep Briev's
+   HTTP client and SSE so streaming and the networking exercise survive.
 3. **Provider-neutral over vendor-coupled.** OpenCode's position: a
    provider-neutral core with a per-model conditioning table.
 4. **Minimal and fast over feature-rich.** Fewer tools, fewer abstractions,

@@ -17,15 +17,15 @@ Three purposes, in tension, resolved deliberately:
 
 | Constraint | Consequence |
 |---|---|
-| Briev only | Every layer is ours: JSON, HTTP, TLS, the model client, the loop. |
-| Native binary | No interpreter, no runtime deps. `brievc` → `clang`-free link. |
+| Briev only | Every layer is ours: JSON, HTTP/1.1, SSE, the model client, the loop. TLS is the one exception (D7). |
+| Native binary | No interpreter, no runtime deps beyond the TLS relay. `brievc` → `clang`-free link. |
 | Contracts everywhere | Every `defn`/`node` carries `[pre][post]`. The compiler is a proof partner. |
 | Pinned toolchain | `toolchain.toml` names the exact compiler commit. Stdlib gaps are fixed **upstream**, not patched locally. |
 | Headless first | The binary speaks a JSONL protocol. A TUI, if we want one, is a separate client later. |
 
-The stdlib today has: TCP, HTTP/1.1 **server**, JSON, filesystem, process
-spawn, and a SHA-1. It does **not** have: DNS, a CSPRNG, TLS, an HTTP client,
-or a model client. We build those, in that order.
+The stdlib today has: TCP, HTTP/1.1 **server**, JSON, filesystem, and process
+spawn. It does **not** have: an HTTP client, SSE framing, DNS, or a model client.
+We build those. TLS is outsourced to a local relay (D7), so no crypto is needed.
 
 ## 2. Shape
 
@@ -91,10 +91,10 @@ Strictly bottom-up; each layer is independently testable.
 L6  interface     cli.bv, protocol.bv (JSONL), sessions on disk
 L5  agent         loop.bv, session.bv, prompt.bv, tools/*.bv
 L4  model         openai.bv (chat completions), sse.bv (streaming), usage.bv
-L3  transport     dns.bv, tcp_client.bv, http_client.bv, tls.bv, sse framing
-L2  crypto        sha256.bv, hmac.bv, hkdf.bv, aes_gcm.bv, x25519.bv, rand_csprng.bv
-L1  encoding      json (extend std), base64.bv, hex.bv, bytes.bv, bigint.bv
-L0  platform      syscalls (std/posix), fs, dir, time, process, net/socket
+L3  transport     http_client.bv, sse framing, dns.bv (optional)
+L2  encoding      json (extend std), base64.bv, hex.bv, bytes.bv, bigint.bv
+L1  platform      syscalls (std/posix), fs, dir, time, process, net/socket
+L0  external      TLS relay (stunnel/socat) — the only runtime dependency (D7)
 ```
 
 ## 5. Data model
@@ -118,28 +118,20 @@ JSON handling leans on `std/json.bv` (`JsonValue`, `json_parse`,
 `json_stringify`). Where it is too weak (no streaming parse, object iteration
 limits), we extend it upstream.
 
-## 6. TLS 1.3 — the hard part
+## 6. TLS — outsourced (D7)
 
-Hosted providers are HTTPS. We implement TLS 1.3 (RFC 8446) client-side,
-targeting the common case:
+Hosted providers are HTTPS, but we do **not** handroll TLS 1.3. A local relay
+(`stunnel` or `socat`) terminates TLS; the harness speaks plain HTTP/1.1 to
+`127.0.0.1:<port>`. Full detail in [docs/tls-relay.md](docs/tls-relay.md).
 
-- **Key exchange:** X25519 (primary), with the structure to add P-256 later.
-- **Cipher suite:** `TLS_AES_128_GCM_SHA256` first, then `TLS_AES_256_GCM_SHA384`.
-- **Signature verification:** Ed25519 first (small, simple), then ECDSA-P256.
-  Skip RSA-PSS initially; fall back to a different provider if a server insists.
-- **Extensions:** SNI, ALPN (`http/1.1`), supported_versions,
-  key_share, signature_algorithms. Skip session resumption, 0-RTT, and PSK.
-- **Certificate validation:** parse the chain, verify signatures up the chain,
-  check the hostname, and trust the system CA bundle (`/etc/ssl/certs`). No
-  custom trust store.
+What this buys: the highest-risk subsystem, and its entire crypto dependency
+(SHA-256, HMAC, HKDF, AES-GCM, X25519, X.509/ASN.1), leave the project. What it
+costs: one external runtime dependency, and a relay that must be running.
 
-Non-negotiables: the transcript hash feeds the key schedule exactly as
-specified; every record's nonce is derived from the sequence number; the AEAD
-tag is always checked; `close_notify` is honoured. These are the failure modes
-that are invisible until they are catastrophic.
-
-Interop test: our client against `openssl s_server`, and against a real host
-before any provider work.
+What we keep in Briev: the HTTP/1.1 client and the SSE parser, including
+incremental token streaming — so the networking exercise and the streaming UX
+both survive. Local model servers need no relay at all (they are already plain
+HTTP on loopback).
 
 ## 7. Verification strategy
 
@@ -147,12 +139,11 @@ Contracts are the first line. On top of them:
 
 | Layer | How it is checked |
 |---|---|
-| crypto | Known-answer tests: FIPS/RFC vectors for SHA-256, HMAC, HKDF; NIST GCM vectors; RFC 7748 X25519 vectors. |
 | encoding | Round-trip and golden tests. |
-| transport | Interop: our HTTP client against our HTTP server; our TLS client against `openssl s_server`. |
+| transport | Interop: our HTTP client against our own server (`std/net/http_server.bv`); chunked and SSE framing against scripted streams. |
 | model | A scripted local HTTP server replays canned SSE streams. |
 | agent | Golden transcripts: scripted model → deterministic tool run → expected event stream. |
-| e2e | A real OpenRouter call, gated behind `BAGENT_E2E=1` and an API key. |
+| e2e | A real OpenRouter call through the relay, gated behind an env flag and an API key. |
 
 Every test is a `.bv` file with a `.golden` stdout pin, run by `scripts/test.sh`.
 
@@ -171,5 +162,6 @@ The harness never carries a private copy of a stdlib module.
   `SysCall#`? Determines how much is proof vs. test.
 - **JSON performance.** `json_stringify` via string concatenation may be too
   slow for large transcripts. May need a `StringBuilder` path or an arena.
-- **Certificate parsing.** X.509 DER is fiddly. Decide early whether to parse
-  ASN.1 in Briev or to lean on a narrower trust check.
+- **Relay lifecycle.** Who starts and supervises the TLS relay — a systemd user
+  unit, a wrapper script, or the harness itself? Leaning: a wrapper script for
+  now; never the harness (it must not manage a security component).

@@ -6,8 +6,9 @@ No Rust, no TypeScript, no Python in the harness. Bash is build plumbing only.
 The harness is a native binary compiled by `brievc`.
 
 This is a deliberate stress test of the Briev language and a vehicle for
-learning agentic software engineering: every layer — JSON, HTTP, TLS, the model
-client, the tool loop — is ours, in Briev.
+learning agentic software engineering: every layer — JSON, HTTP/1.1, SSE, the
+model client, the tool loop — is ours, in Briev. The one exception is TLS, which
+an external local relay terminates ([docs/tls-relay.md](docs/tls-relay.md)).
 
 ## Status
 
@@ -37,8 +38,7 @@ src/            harness source (Briev)
   codebender.bv   entry point / CLI dispatch
   agent/          turn loop, session, prompt, protocol
   model/          model client, SSE, streaming assembly
-  net/            dns, tcp, http client, tls
-  crypto/         sha256, hmac, hkdf, aes-gcm, x25519, ...
+  net/            http client, sse framing, dns (optional)
   tools/          read, write, edit, bash, glob, grep
   util/           bytes, hex, base64, bigint
 tests/          *.bv tests with .golden stdout pins

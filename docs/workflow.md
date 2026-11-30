@@ -54,7 +54,7 @@ A ticket that cannot state its acceptance as commands is not ready.
 
 ## Conventions
 
-- **Branch:** `cb-<id>-<slug>` (e.g. `cb-42-sha256-kat`), where `<id>` is the
+- **Branch:** `cb-<id>-<slug>` (e.g. `cb-42-http-client`), where `<id>` is the
   issue number.
 - **Commit:** `#<id>: <imperative summary>` — GitHub links `#<id>` automatically.
 - **PR:** title `#<id>: <summary>`; body contains the acceptance evidence and

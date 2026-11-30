@@ -1,0 +1,77 @@
+# TLS relay
+
+**Decision D7 (2026-11-30):** Codebender does **not** handroll TLS 1.3. A local
+TLS relay terminates TLS; the harness speaks plain HTTP/1.1 to loopback.
+
+## Why
+
+TLS 1.3 done by hand is the one subsystem where a subtle error is silent until it
+is catastrophic (nonce reuse, a mis-fed transcript hash, an unchecked tag), and it
+drags in SHA-256, HMAC, HKDF, AES-GCM, X25519, and X.509/ASN.1. Outsourcing it:
+
+- removes the highest-risk work in the project, and its entire crypto dependency;
+- puts certificate validation in a mature stack (OpenSSL) instead of ours;
+- keeps what is safe and useful in Briev: the HTTP/1.1 client and the SSE parser,
+  including **incremental token streaming**.
+
+The cost is one external runtime dependency. That is the only one.
+
+## Shape
+
+```
+  Briev harness ──plain HTTP/1.1──▶ 127.0.0.1:8443
+                                       │  (relay: stunnel / socat)
+                                       ▼
+                              TLS 1.3 ──▶ provider:443
+```
+
+## Setup — stunnel
+
+Install once: `sudo apt-get install stunnel4`.
+
+`~/.config/codebender/relay.conf`:
+
+```
+foreground = yes
+
+[openrouter]
+client  = yes
+accept  = 127.0.0.1:8443
+connect = openrouter.ai:443
+sni     = openrouter.ai
+```
+
+Run: `stunnel ~/.config/codebender/relay.conf`
+
+One relay stanza per provider host; use a distinct `accept` port each. The
+harness's base URL becomes `http://127.0.0.1:8443` in place of
+`https://openrouter.ai`.
+
+## Setup — socat (no install beyond socat)
+
+```
+socat TCP-LISTEN:8443,fork,reuseaddr OPENSSL:openrouter.ai:443,verify=1,snihost=openrouter.ai
+```
+
+## Local models
+
+A local server (llama.cpp, VITRIUL, any OpenAI-compatible endpoint on localhost)
+is already plain HTTP. It needs **no relay** — point the harness straight at it.
+
+## Trust and verification
+
+- Certificate validation is the relay's job (`verify=1` for socat; stunnel
+  verifies by default with `verifyChain`). We do not build a trust store.
+- The relay is a **development and single-user** convenience, not a security
+  boundary for untrusted input. It listens on loopback only.
+- Smoke test: `curl -s http://127.0.0.1:8443/v1/models -H "Authorization: Bearer $KEY"`
+  should return the provider's model list.
+
+## Limits
+
+- The relay must be running; the harness should fail with a clear message when
+  the port is closed.
+- One stanza per host. A provider that redirects across hosts (CDN) needs a
+  matching stanza.
+- If we ever want to remove the dependency, the fallbacks are: shell out to
+  `curl` for the TLS hop, or revisit a native client. Neither is planned.

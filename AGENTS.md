@@ -11,9 +11,11 @@ upstream.
 ## Design context (read before designing anything)
 
 - `docs/design-priorities.md` — what we optimize for, the two co-equal tracks,
-  and the tradeoffs. **Decisions D1–D3 are settled; D4–D6 are open.**
+  and the tradeoffs. **Decisions D1–D3 and D7 are settled; D4–D6 are open.**
 - `docs/borrowed-concepts.md` — what we take, adapt, defer, or skip from the
   eleven studied harnesses, with the evidence.
+- `docs/tls-relay.md` — TLS is external (D7). Never add TLS crypto to the
+  roadmap; the relay is the only runtime dependency.
 - `DESIGN.md` — the architecture. `ROADMAP.md` — the phases.
 
 Do not relitigate settled decisions in a ticket. If you think one is wrong, open
