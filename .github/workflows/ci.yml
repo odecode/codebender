@@ -1,0 +1,114 @@
+# CI — build the pinned Briev toolchain and run the codebender suite.
+#
+# Process config, not harness code: YAML under .github/ is allowed by AGENTS.md
+# hard rule 1. The harness under src/ stays Briev-only.
+#
+# On every push and pull request:
+#   1. checks out codebender and fetches the Briev compiler at the exact commit
+#      named in toolchain.toml;
+#   2. builds `brievc` (release) against the host LLVM/clang tools, cached;
+#   3. verifies the checkout against the pin (scripts/pin-check.sh);
+#   4. builds codebender (scripts/build.sh) and runs the suite (scripts/test.sh).
+#
+# The default suite is offline. Network-dependent tests must stay gated behind an
+# env flag (DESIGN.md §7) so they never run here.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-test:
+    name: build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # The local scripts resolve the toolchain through these overrides.
+      BRIEV_ROOT: ${{ github.workspace }}/briev
+      BRIEVC: ${{ github.workspace }}/briev/target/release/brievc
+      BRIEV_STDLIB_PATH: ${{ github.workspace }}/briev/lib
+    steps:
+      - name: Check out codebender
+        uses: actions/checkout@v4
+
+      - name: Read the pinned Briev commit
+        id: pin
+        run: |
+          set -euo pipefail
+          # Read only the [briev] section so the [harness] version is ignored.
+          briev_section="$(awk '/^\[briev\]/{f=1} /^\[harness\]/{f=0} f' toolchain.toml)"
+          commit="$(sed -n 's/^commit[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' <<<"$briev_section")"
+          if [[ -z "$commit" ]]; then
+            echo "error: no [briev] commit found in toolchain.toml" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "pinned Briev commit: $commit"
+
+      # Cache the checkout and the Cargo build directory together, keyed by the
+      # pinned commit. On a hit the fetched source and the built `target/` are
+      # both restored, so `cargo build` is a no-op. The key is exact: restoring a
+      # different commit's tree would defeat the pin.
+      - name: Restore the Briev checkout and build cache
+        id: briev-cache
+        uses: actions/cache@v4
+        with:
+          path: briev
+          key: briev-v1-${{ runner.os }}-${{ steps.pin.outputs.commit }}
+
+      - name: Fetch the pinned Briev checkout
+        if: steps.briev-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init briev
+          git -C briev remote add origin https://github.com/Randozart/briev-lang.git
+          git -C briev fetch --depth 1 origin "${{ steps.pin.outputs.commit }}"
+          git -C briev checkout --detach FETCH_HEAD
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native build tools
+        # brievc lowers to LLVM and links with clang/ld; z3 backs contract
+        # discharge. Mirrors the upstream compiler CI tool set.
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm build-essential z3
+
+      - name: Restore the Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('briev/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Build brievc at the pinned commit
+        working-directory: briev
+        run: cargo build --release --bin brievc
+
+      - name: Verify the checkout matches the pin
+        run: scripts/pin-check.sh
+
+      - name: Build codebender
+        run: scripts/build.sh
+
+      - name: Smoke test the binary
+        run: ./build/codebender version
+
+      - name: Run the test suite
+        run: scripts/test.sh
