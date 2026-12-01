@@ -88,6 +88,29 @@ The script (`scripts/relay.sh`, once written) should:
   should return the provider's model list. Send the provider's `Host` too; note
   OpenRouter's base is `/api/v1`, not `/v1`.
 
+## Briev smoke test
+
+`tests/tier1/relay_smoke.bv` checks the client half of the diagram. It is
+**gated** so the default `scripts/test.sh` stays offline: the default run
+asserts only the relay-down path — a GET to a reserved, closed loopback port —
+and pins the result in `relay_smoke.golden`
+(`relay_down err=true msg=[connect_failed]`). The live path is enabled with
+`CODEBENDER_RELAY_SMOKE=1` and needs the relay up. `CODEBENDER_OPENROUTER_KEY`
+adds an `Authorization: Bearer` header when set; OpenRouter's `/api/v1/models`
+is public, so the relay path can be proven without a key.
+
+```
+scripts/relay.sh start
+brievc build tests/tier1/relay_smoke.bv \
+    --stdlib-path "$BRIEV_STDLIB_PATH" --out /tmp/relay-smoke
+CODEBENDER_RELAY_SMOKE=1 /tmp/relay-smoke/relay_smoke
+scripts/relay.sh stop
+```
+
+2026-12-01 (#5): through the relay the client reported
+`relay_up ok=true status=200 bytes=917167 json=true`; `curl` returned 200 with
+the same 917167-byte model list.
+
 ## Limits
 
 - The relay must be running; the harness should fail with a clear message when
