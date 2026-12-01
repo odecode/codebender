@@ -79,8 +79,9 @@ The script (`scripts/relay.sh`, once written) should:
   `needs authentication to prevent MITM attacks`. We do not build a trust store;
   we point stunnel at the system CA bundle. See `scripts/relay.conf.example`.
 - The relay is a **transparent TCP/TLS pipe**: it does not rewrite HTTP headers.
-  Cloudflare-fronted providers (OpenRouter, OpenAI, …) answer **403** when the
-  `Host` header is the loopback address, so the harness must send the provider's
+  Cloudflare-fronted providers (OpenRouter, OpenAI, …) reject the request when
+  the `Host` header is the loopback address — observed as **421 Misdirected
+  Request** today, **403** in earlier notes; either way the harness must send the provider's
   own `Host` (e.g. `Host: openrouter.ai`) while connecting to the loopback port.
 - The relay is a **development and single-user** convenience, not a security
   boundary for untrusted input. It listens on loopback only.
