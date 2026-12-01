@@ -79,14 +79,38 @@ The script (`scripts/relay.sh`, once written) should:
   `needs authentication to prevent MITM attacks`. We do not build a trust store;
   we point stunnel at the system CA bundle. See `scripts/relay.conf.example`.
 - The relay is a **transparent TCP/TLS pipe**: it does not rewrite HTTP headers.
-  Cloudflare-fronted providers (OpenRouter, OpenAI, …) answer **403** when the
-  `Host` header is the loopback address, so the harness must send the provider's
+  Cloudflare-fronted providers (OpenRouter, OpenAI, …) reject the request when
+  the `Host` header is the loopback address — observed as **421 Misdirected
+  Request** today, **403** in earlier notes; either way the harness must send the provider's
   own `Host` (e.g. `Host: openrouter.ai`) while connecting to the loopback port.
 - The relay is a **development and single-user** convenience, not a security
   boundary for untrusted input. It listens on loopback only.
 - Smoke test: `curl -s http://127.0.0.1:8443/v1/models -H "Authorization: Bearer $KEY"`
   should return the provider's model list. Send the provider's `Host` too; note
   OpenRouter's base is `/api/v1`, not `/v1`.
+
+## Briev smoke test
+
+`tests/tier1/relay_smoke.bv` checks the client half of the diagram. It is
+**gated** so the default `scripts/test.sh` stays offline: the default run
+asserts only the relay-down path — a GET to a reserved, closed loopback port —
+and pins the result in `relay_smoke.golden`
+(`relay_down err=true msg=[connect_failed]`). The live path is enabled with
+`CODEBENDER_RELAY_SMOKE=1` and needs the relay up. `CODEBENDER_OPENROUTER_KEY`
+adds an `Authorization: Bearer` header when set; OpenRouter's `/api/v1/models`
+is public, so the relay path can be proven without a key.
+
+```
+scripts/relay.sh start
+brievc build tests/tier1/relay_smoke.bv \
+    --stdlib-path "$BRIEV_STDLIB_PATH" --out /tmp/relay-smoke
+CODEBENDER_RELAY_SMOKE=1 /tmp/relay-smoke/relay_smoke
+scripts/relay.sh stop
+```
+
+2026-12-01 (#5): through the relay the client reported
+`relay_up ok=true status=200 bytes=917167 json=true`; `curl` returned 200 with
+the same 917167-byte model list.
 
 ## Limits
 
