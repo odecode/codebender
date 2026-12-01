@@ -1,0 +1,119 @@
+// edit_logic — interpreter-pinned checks of the str_replace matcher logic
+// (SPEC §8.11 `test {}` blocks, run by the reference interpreter).
+//
+// These pin the pipeline semantics. `brievc test` runs the blocks through the
+// reference interpreter AND builds the file natively as a program, so the file
+// also carries a trivial entry node (any test program does; without one the
+// backend emits a bootstrap `_start` that collides with the C runtime's at
+// link time). The native byte-fidelity path is pinned end-to-end by the
+// sibling fixture tests/tier1/edit.bv.
+import "../../src/tools/edit.bv";
+
+// ── stage 1: exact ───────────────────────────────────────────────────────
+
+test exact_unique_replaces_only_the_span {
+    let req: EditRequest = make_request("f.txt", "beta", "BETA", false);
+    let o: EditOutcome = apply_default("alpha\nbeta\ngamma\n", req);
+    expect o.ok == true;
+    expect o.count == 1;
+    expect o.stage == "exact";
+    expect o.content == "alpha\nBETA\ngamma\n";
+};
+
+test exact_unique_preserves_multibyte_utf8 {
+    // Byte fidelity: the é (2 bytes) and ö (2 bytes) outside the match survive.
+    let req: EditRequest = make_request("f.txt", "wörld", "Briev", false);
+    let o: EditOutcome = apply_default("héllo wörld", req);
+    expect o.ok == true;
+    expect o.content == "héllo Briev";
+};
+
+test replace_all_replaces_every_occurrence {
+    let req: EditRequest = make_request("f.txt", "x", "yy", true);
+    let o: EditOutcome = apply_default("x x x", req);
+    expect o.ok == true;
+    expect o.count == 3;
+    expect o.content == "yy yy yy";
+};
+
+// ── fail-fast: non-unique ────────────────────────────────────────────────
+
+test non_unique_fails_without_silent_pick {
+    let req: EditRequest = make_request("f.txt", "foo", "bar", false);
+    let o: EditOutcome = apply_default("foo\nfoo\n", req);
+    expect o.ok == false;
+    expect o.stage == "exact";
+    expect o.content == "foo\nfoo\n";
+};
+
+test non_unique_error_names_candidates {
+    let req: EditRequest = make_request("f.txt", "foo", "bar", false);
+    let o: EditOutcome = apply_default("foo\nfoo\n", req);
+    expect o.error == "conflict: old_string matches 2 times in f.txt; pass replace_all=true or add more surrounding context\ncandidates:\n  line 1: foo\n  line 2: foo";
+};
+
+// ── fail-fast: missing ───────────────────────────────────────────────────
+
+test missing_match_fails_and_preserves_bytes {
+    let req: EditRequest = make_request("f.txt", "nope", "z", false);
+    let o: EditOutcome = apply_default("alpha\nbeta\n", req);
+    expect o.ok == false;
+    expect o.content == "alpha\nbeta\n";
+};
+
+test missing_error_lists_nearest_regions {
+    let req: EditRequest = make_request("f.txt", "fn edit_tool() {\n    aaply();\n}\n", "x", false);
+    let o: EditOutcome = apply_default("fn edit_tool() {\n    apply();\n}\n", req);
+    expect o.ok == false;
+    expect o.error == "not found: old_string does not appear in f.txt\nnearest regions:\n  line 1: fn edit_tool() {";
+};
+
+test missing_with_no_similar_line_says_so {
+    let req: EditRequest = make_request("f.txt", "zzzzzzzz", "z", false);
+    let o: EditOutcome = apply_default("abc\ndef\n", req);
+    expect o.ok == false;
+    expect o.error == "not found: old_string does not appear in f.txt\nnearest regions: none found";
+};
+
+// ── stage 2: canonicalize ────────────────────────────────────────────────
+
+test canonical_stage_matches_crlf_file {
+    let req: EditRequest = make_request("f.txt", "beta\n", "BETA\n", false);
+    let o: EditOutcome = apply_default("alpha\r\nbeta\r\ngamma\r\n", req);
+    expect o.ok == true;
+    expect o.stage == "canonical";
+    expect o.content == "alpha\r\nBETA\r\ngamma\r\n";
+};
+
+test canonical_stage_ignores_trailing_whitespace {
+    let req: EditRequest = make_request("f.txt", "line one\n", "LINE ONE\n", false);
+    let o: EditOutcome = apply_default("line one   \nline two\n", req);
+    expect o.ok == true;
+    expect o.stage == "canonical";
+    expect o.content == "LINE ONE\nline two\n";
+};
+
+test exact_only_depth_does_not_reach_canonical {
+    let req: EditRequest = make_request("f.txt", "beta\n", "BETA\n", false);
+    let o: EditOutcome = apply_cascade("alpha\r\nbeta\r\ngamma\r\n", req, DEPTH_EXACT);
+    expect o.ok == false;
+};
+
+// ── stages 3–5: present, off by default ──────────────────────────────────
+
+test fuzzy_stages_are_present_and_off {
+    expect fuzzy_enabled() == false;
+    let req: EditRequest = make_request("f.txt", "hello world\n", "hi\n", false);
+    let stub: EditOutcome = stage_fuzzy("hello wrld\n", req);
+    expect stub.ok == false;
+    // A near-miss is NOT fuzzy-applied even at the deepest cascade setting.
+    let o: EditOutcome = apply_cascade("hello wrld\n", req, DEPTH_LLM);
+    expect o.ok == false;
+};
+
+// Entry node: `brievc test` builds and runs the file natively after the blocks
+// above. It exists only so the native build links; the assertions are the
+// `test { }` blocks. Nothing is printed, so no `.golden` is needed.
+node main [beginprogram][true] {
+    endprogram 0;
+};

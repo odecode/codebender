@@ -1,0 +1,695 @@
+// src/tools/edit.bv — the str_replace edit tool (D4; docs/edit-contract.md).
+//
+// Design decision D4: implement `str_replace` with exact match +
+// canonicalization and FAIL-FAST for cloud models. The matcher is an ordered
+// pipeline of increasing tolerance; a later stage is reached only if every
+// earlier stage misses.
+//
+//   Stage 1  exact          find the unique occurrence; error if absent or
+//                           non-unique (unless replace_all).     ALWAYS ON.
+//   Stage 2  canonicalize   normalize line endings + trailing whitespace,
+//                           match, and apply back to the ORIGINAL bytes.
+//                                                               ON by default.
+//   Stage 3  indentation    Aider RelativeIndenter.               STUB (off).
+//   Stage 4  fuzzy          block/Levenshtein similarity.         STUB (off).
+//   Stage 5  LLM fixer      ask a model to repair the pair.       STUB (off).
+//
+// Byte-fidelity overlay: whatever stage matches, only the matched span of the
+// ORIGINAL content is replaced. Every other byte — line endings, trailing
+// whitespace, multi-byte UTF-8 — is preserved exactly. The tool never
+// reconstructs the whole file and is never line-number based.
+//
+// Layer: L5 agent (src/tools/*). Depends only on std/os/fs.bv (file I/O),
+// std/result.bv (error values) and std/string_builder.bv (linear assembly).
+
+import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import "std/os/fs.bv";
+
+// ── cascade depth ────────────────────────────────────────────────────────
+// Per-model `edit_cascade` (docs/edit-contract.md §"Per-model selection")
+// selects how deep the pipeline runs. Stages 3–5 are present but OFF.
+const DEPTH_EXACT: Int = 1;
+const DEPTH_CANON: Int = 2;
+const DEPTH_INDENT: Int = 3;
+const DEPTH_FUZZY: Int = 4;
+const DEPTH_LLM: Int = 5;
+const DEFAULT_DEPTH: Int = 2;
+
+// Global switch for the fuzzy half of the cascade. Off by design (D4): a
+// silently wrong edit is worse than a clean failure for a capable model.
+const FUZZY_ENABLED: Bool = false;
+
+// Diagnostic limits.
+const MAX_CANDIDATES: Int = 3;
+const SNIPPET_MAX: Int = 80;
+
+// ── value types ──────────────────────────────────────────────────────────
+
+// EditRequest — the `str_replace` dialect arguments.
+struct EditRequest {
+    path: String;
+    old_string: String;
+    new_string: String;
+    replace_all: Bool;
+};
+
+// EditOutcome — the tool result. On failure `content` is the ORIGINAL,
+// unmodified content (so a caller can retry) and `error` is the diagnostic.
+struct EditOutcome {
+    ok: Bool;
+    count: Int;
+    content: String;
+    error: String;
+    stage: String;
+};
+
+// One canonicalized line: where it began in the canonical text and where its
+// first content byte sat in the original. End offsets are the next line's
+// start (or the buffer length for the last line).
+struct CanonLine {
+    orig_start: Int;
+    canon_start: Int;
+};
+
+// CanonText — the canonical rendering plus the line map back to the original.
+struct CanonText {
+    text: String;
+    lines: List<CanonLine>;
+};
+
+// ── small numeric helpers ────────────────────────────────────────────────
+
+defn imin(a: Int, b: Int) [true][term == a || term == b] -> Int {
+    when a <= b { term a; };
+    term b;
+};
+
+defn imax(a: Int, b: Int) [true][term == a || term == b] -> Int {
+    when a >= b { term a; };
+    term b;
+};
+
+// is_nl — is this byte a line feed?
+defn is_nl(b: Int) [true][term == true || term == false] -> Bool {
+    term b == 10;
+};
+
+// ── raw byte search (not line based) ─────────────────────────────────────
+
+// find_all — every non-overlapping start offset of `needle` in `h`. An empty
+// needle has no occurrences. Results are ascending. Not line based.
+defn find_all(h: String, needle: String) [true][term.Count#() >= 0] -> List<Int> {
+    let acc: List<Int> = [];
+    when needle::Length == 0 { term acc; };
+    term find_all_loop(h, needle, 0, acc);
+};
+
+defn find_all_loop(h: String, needle: String, i: Int, acc: List<Int>)
+    [true][term.Count#() >= 0] -> List<Int>
+{
+    when i + needle::Length > h::Length { term acc; };
+    when h[i:i+needle::Length] == needle {
+        acc <- i;
+        term find_all_loop(h, needle, i + needle::Length, acc);
+    };
+    term find_all_loop(h, needle, i + 1, acc);
+};
+
+// contains_seq — does `s` contain `needle` at least once?
+defn contains_seq(s: String, needle: String) [true][term == true || term == false] -> Bool {
+    term find_all(s, needle).Count#() > 0;
+};
+
+// ── line geometry (1-based line numbers for diagnostics) ─────────────────
+
+// line_number_of — the 1-based line number containing byte `off`.
+defn line_number_of(content: String, off: Int) [true][term >= 1] -> Int {
+    term line_number_loop(content, off, 0, 0);
+};
+
+defn line_number_loop(content: String, off: Int, i: Int, n: Int)
+    [true][term >= 1] -> Int
+{
+    when i >= off { term n + 1; };
+    when byte_at(content, i) == 10 { term line_number_loop(content, off, i + 1, n + 1); };
+    term line_number_loop(content, off, i + 1, n);
+};
+
+// line_start_of — byte offset just after the previous newline (or 0).
+defn line_start_of(content: String, off: Int) [true][term >= 0] -> Int {
+    when off <= 0 { term 0; };
+    when byte_at(content, off - 1) == 10 { term off; };
+    term line_start_of(content, off - 1);
+};
+
+// line_end_of — byte offset of the newline ending this line (or length).
+defn line_end_of(content: String, off: Int) [true][term >= 0] -> Int {
+    when off >= content::Length { term content::Length; };
+    when byte_at(content, off) == 10 { term off; };
+    term line_end_of(content, off + 1);
+};
+
+// line_at — the full text of the line containing `off` (terminator excluded).
+defn line_at(content: String, off: Int) [true][term::Length >= 0] -> String {
+    term content[line_start_of(content, off):line_end_of(content, off)];
+};
+
+// ── text normalization for diagnostics and canonical matching ────────────
+
+// is_ws_byte — space, tab, or carriage return (ASCII).
+defn is_ws_byte(b: Int) [true][term == true || term == false] -> Bool {
+    term b == 32 || b == 9 || b == 13;
+};
+
+// strip_trailing_ws — drop trailing spaces/tabs/CR (line endings untouched).
+defn strip_trailing_ws(s: String) [true][term::Length <= s::Length] -> String {
+    term s[0:strip_trailing_ws_idx(s, s::Length)];
+};
+
+defn strip_trailing_ws_idx(s: String, e: Int) [true][term >= 0] -> Int {
+    when e <= 0 { term 0; };
+    when is_ws_byte(byte_at(s, e - 1)) { term strip_trailing_ws_idx(s, e - 1); };
+    term e;
+};
+
+// trim_left — drop leading spaces/tabs.
+defn trim_left(s: String) [true][term::Length <= s::Length] -> String {
+    term s[trim_left_idx(s, 0):s::Length];
+};
+
+defn trim_left_idx(s: String, i: Int) [true][term >= 0] -> Int {
+    when i >= s::Length { term i; };
+    when byte_at(s, i) == 32 || byte_at(s, i) == 9 { term trim_left_idx(s, i + 1); };
+    term i;
+};
+
+// normalize_line — trim for comparison/display.
+defn normalize_line(s: String) [true][term::Length <= s::Length] -> String {
+    term trim_left(strip_trailing_ws(s));
+};
+
+// truncate_visible — cap a snippet for an error message.
+defn truncate_visible(s: String, max_len: Int) [max_len >= 3][term::Length <= max_len] -> String {
+    when s::Length <= max_len { term s; };
+    term s[0:max_len - 3] + "...";
+};
+
+// ── similarity (used only for the missing-match hint) ────────────────────
+
+// common_prefix_len — matching leading bytes.
+defn common_prefix_len(a: String, b: String) [true][term >= 0] -> Int {
+    term common_prefix_loop(a, b, 0, imin(a::Length, b::Length));
+};
+
+defn common_prefix_loop(a: String, b: String, i: Int, lim: Int)
+    [true][term >= 0] -> Int
+{
+    when i >= lim { term i; };
+    when a[i:i+1] != b[i:i+1] { term i; };
+    term common_prefix_loop(a, b, i + 1, lim);
+};
+
+// common_suffix_len — matching trailing bytes.
+defn common_suffix_len(a: String, b: String) [true][term >= 0] -> Int {
+    term common_suffix_loop(a, b, 0, imin(a::Length, b::Length));
+};
+
+defn common_suffix_loop(a: String, b: String, i: Int, lim: Int)
+    [true][term >= 0] -> Int
+{
+    when i >= lim { term i; };
+    when a[a::Length - 1 - i:a::Length - i] != b[b::Length - 1 - i:b::Length - i] {
+        term i;
+    };
+    term common_suffix_loop(a, b, i + 1, lim);
+};
+
+// similarity — 0..(longest length); prefix + suffix agreement. Deterministic
+// and cheap; a hint for the retry, not a matcher (fuzzy is a stub).
+defn similarity(a: String, b: String) [true][term >= 0] -> Int {
+    term common_prefix_len(a, b) + common_suffix_len(a, b);
+};
+
+// ── plain line split (diagnostics) ───────────────────────────────────────
+
+// split_lines_plain — content split on '\n', terminators dropped. A trailing
+// newline produces no empty tail line; an empty file yields no lines.
+defn split_lines_plain(content: String) [true][term.Count#() >= 0] -> List<String> {
+    let acc: List<String> = [];
+    term split_plain_loop(content, acc, 0, 0);
+};
+
+defn split_plain_loop(content: String, acc: List<String>, line_start: Int, cursor: Int)
+    [true][term.Count#() >= 0] -> List<String>
+{
+    when cursor >= content::Length {
+        when line_start < content::Length {
+            acc <- content[line_start:content::Length];
+        };
+        term acc;
+    };
+    when byte_at(content, cursor) == 10 {
+        acc <- content[line_start:cursor];
+        term split_plain_loop(content, acc, cursor + 1, cursor + 1);
+    };
+    term split_plain_loop(content, acc, line_start, cursor + 1);
+};
+
+// ── nearest-region selection (top-k by similarity) ───────────────────────
+
+defn contains_int(list: List<Int>, x: Int) [true][term == true || term == false] -> Bool {
+    term contains_int_loop(list, x, 0);
+};
+
+defn contains_int_loop(list: List<Int>, x: Int, i: Int)
+    [true][term == true || term == false] -> Bool
+{
+    when i >= list.Count#() { term false; };
+    when list[i] == x { term true; };
+    term contains_int_loop(list, x, i + 1);
+};
+
+// best_line — index of the unused line most similar to `needle` (first max).
+defn best_line(lines: List<String>, needle: String, used: List<Int>, n: Int)
+    [true][term >= -1] -> Int
+{
+    term best_line_loop(lines, needle, used, n, 0, -1, 0);
+};
+
+defn best_line_loop(lines: List<String>, needle: String, used: List<Int>, n: Int, i: Int, best: Int, best_score: Int)
+    [true][term >= -1] -> Int
+{
+    when i >= n { term best; };
+    when contains_int(used, i) {
+        term best_line_loop(lines, needle, used, n, i + 1, best, best_score);
+    };
+    let sc: Int = similarity(normalize_line(lines[i]), needle);
+    when sc > best_score {
+        term best_line_loop(lines, needle, used, n, i + 1, i, sc);
+    };
+    term best_line_loop(lines, needle, used, n, i + 1, best, best_score);
+};
+
+defn top_lines(lines: List<String>, needle: String, k: Int) [true][term.Count#() >= 0] -> List<Int> {
+    let acc: List<Int> = [];
+    term top_lines_loop(lines, needle, k, acc, lines.Count#(), 0);
+};
+
+defn top_lines_loop(lines: List<String>, needle: String, k: Int, used: List<Int>, n: Int, t: Int)
+    [true][term.Count#() >= 0] -> List<Int>
+{
+    when t >= k { term used; };
+    let best: Int = best_line(lines, needle, used, n);
+    when best < 0 { term used; };
+    when similarity(normalize_line(lines[best]), needle) == 0 { term used; };
+    used <- best;
+    term top_lines_loop(lines, needle, k, used, n, t + 1);
+};
+
+// ── error diagnostics ────────────────────────────────────────────────────
+
+// first_line_of — the text before the first newline.
+defn first_line_of(s: String) [true][term::Length >= 0] -> String {
+    term first_line_loop(s, 0);
+};
+
+defn first_line_loop(s: String, i: Int) [true][term::Length >= 0] -> String {
+    when i >= s::Length { term s; };
+    when byte_at(s, i) == 10 { term s[0:i]; };
+    term first_line_loop(s, i + 1);
+};
+
+// not_found_message — fail-fast diagnostic with the nearest candidate regions
+// so a capable model can retry informed.
+defn not_found_message(content: String, req: EditRequest) [true][term::Length >= 0] -> String {
+    let needle: String = normalize_line(first_line_of(req.old_string));
+    let lines: List<String> = split_lines_plain(content);
+    let top: List<Int> = top_lines(lines, needle, MAX_CANDIDATES);
+    let sb = new_builder();
+    sb = append_str(sb, "not found: old_string does not appear in " + req.path);
+    when top.Count#() == 0 {
+        sb = append_str(sb, "\nnearest regions: none found");
+        term sb.buffer;
+    };
+    sb = append_str(sb, "\nnearest regions:");
+    term nearest_lines_loop(lines, top, sb, 0);
+};
+
+defn nearest_lines_loop(lines: List<String>, top: List<Int>, sb: StringBuilder, i: Int)
+    [true][term::Length >= 0] -> String
+{
+    when i >= top.Count#() { term sb.buffer; };
+    let li: Int = top[i];
+    let snippet: String = truncate_visible(normalize_line(lines[li]), SNIPPET_MAX);
+    sb = append_str(sb, "\n  line " + ((li + 1) as String) + ": " + snippet);
+    term nearest_lines_loop(lines, top, sb, i + 1);
+};
+
+// non_unique_message — no silent pick: name the candidate lines.
+defn non_unique_message(content: String, req: EditRequest, offs: List<Int>)
+    [true][term::Length >= 0] -> String
+{
+    let n: Int = offs.Count#();
+    let sb = new_builder();
+    sb = append_str(sb, "conflict: old_string matches " + (n as String) + " times in " + req.path
+        + "; pass replace_all=true or add more surrounding context");
+    sb = append_str(sb, "\ncandidates:");
+    term non_unique_loop(content, offs, n, sb, 0);
+};
+
+defn non_unique_loop(content: String, offs: List<Int>, n: Int, sb: StringBuilder, i: Int)
+    [true][term::Length >= 0] -> String
+{
+    when i >= n { term sb.buffer; };
+    when i >= MAX_CANDIDATES {
+        sb = append_str(sb, "\n  ... (" + ((n - MAX_CANDIDATES) as String) + " more)");
+        term sb.buffer;
+    };
+    let off: Int = offs[i];
+    let snippet: String = truncate_visible(normalize_line(line_at(content, off)), SNIPPET_MAX);
+    sb = append_str(sb, "\n  line " + (line_number_of(content, off) as String) + ": " + snippet);
+    term non_unique_loop(content, offs, n, sb, i + 1);
+};
+
+// ── outcomes ─────────────────────────────────────────────────────────────
+
+defn ok_outcome(content: String, count: Int, stage: String) [count >= 0][term.count == count] -> EditOutcome {
+    term EditOutcome { ok: true, count: count, content: content, error: "", stage: stage };
+};
+
+defn fail_outcome(original: String, stage: String, msg: String)
+    [true][term.ok == false && term.count == 0]
+    -> EditOutcome
+{
+    term EditOutcome { ok: false, count: 0, content: original, error: msg, stage: stage };
+};
+
+// ── span application (byte-fidelity overlay) ─────────────────────────────
+
+// apply_mapped — replace original[start_i:end_i) with `new` for every i.
+defn apply_mapped(content: String, starts: List<Int>, ends: List<Int>, new: String)
+    [true][term::Length >= 0]
+    -> String
+{
+    let sb = new_builder();
+    term apply_mapped_loop(content, starts, ends, new, sb, 0, 0);
+};
+
+defn apply_mapped_loop(content: String, starts: List<Int>, ends: List<Int>, new: String, sb: StringBuilder, prev: Int, i: Int)
+    [true][term::Length >= 0]
+    -> String
+{
+    when i >= starts.Count#() {
+        sb = append_str(sb, content[prev:content::Length]);
+        term sb.buffer;
+    };
+    sb = append_str(sb, content[prev:starts[i]]);
+    sb = append_str(sb, new);
+    term apply_mapped_loop(content, starts, ends, new, sb, ends[i], i + 1);
+};
+
+// offsets_to_ends — starts + old_len, as a list.
+defn offsets_to_ends(starts: List<Int>, old_len: Int) [true][term.Count#() == starts.Count#()] -> List<Int> {
+    let acc: List<Int> = [];
+    term offsets_to_ends_loop(starts, old_len, acc, 0);
+};
+
+defn offsets_to_ends_loop(starts: List<Int>, old_len: Int, acc: List<Int>, i: Int)
+    [true][term.Count#() == starts.Count#()]
+    -> List<Int>
+{
+    when i >= starts.Count#() { term acc; };
+    acc <- starts[i] + old_len;
+    term offsets_to_ends_loop(starts, old_len, acc, i + 1);
+};
+
+// ── newline adaptation for the canonical stage ───────────────────────────
+
+// to_lf — normalize all line endings to '\n'.
+defn to_lf(s: String) [true][term::Length >= 0] -> String {
+    term to_lf_loop(s, new_builder(), 0);
+};
+
+defn to_lf_loop(s: String, sb: StringBuilder, i: Int) [true][term::Length >= 0] -> String {
+    when i >= s::Length { term sb.buffer; };
+    let b: Int = byte_at(s, i);
+    when b == 13 {
+        when i + 1 < s::Length && byte_at(s, i + 1) == 10 {
+            sb = append_str(sb, "\n");
+            term to_lf_loop(s, sb, i + 2);
+        };
+        sb = append_str(sb, "\n");
+        term to_lf_loop(s, sb, i + 1);
+    };
+    sb = append_str(sb, s[i:i + 1]);
+    term to_lf_loop(s, sb, i + 1);
+};
+
+// crlf_from_lf — turn every '\n' into '\r\n' (input already LF-normalized).
+defn crlf_from_lf(s: String) [true][term::Length >= 0] -> String {
+    term crlf_from_lf_loop(s, new_builder(), 0);
+};
+
+defn crlf_from_lf_loop(s: String, sb: StringBuilder, i: Int) [true][term::Length >= 0] -> String {
+    when i >= s::Length { term sb.buffer; };
+    when byte_at(s, i) == 10 {
+        sb = append_str(sb, "\r\n");
+        term crlf_from_lf_loop(s, sb, i + 1);
+    };
+    sb = append_str(sb, s[i:i + 1]);
+    term crlf_from_lf_loop(s, sb, i + 1);
+};
+
+// adapt_newlines — align `s` to the file's dominant style.
+defn adapt_newlines(s: String, crlf: Bool) [true][term::Length >= 0] -> String {
+    let lf: String = to_lf(s);
+    when crlf { term crlf_from_lf(lf); };
+    term lf;
+};
+
+// ── canonicalization ─────────────────────────────────────────────────────
+
+// canonicalize — normalize line endings to '\n' and strip trailing
+// spaces/tabs/CR per line, recording the line map back to the original so the
+// edit can be applied to the original bytes. Unicode normalization is NOT
+// done (a documented later stage; see docs/edit-contract.md).
+defn canonicalize(content: String) [true][term.text::Length >= 0] -> CanonText {
+    let sb = new_builder();
+    let lines: List<CanonLine> = [];
+    term canon_loop(content, sb, lines, 0, 0);
+};
+
+defn canon_loop(content: String, sb: StringBuilder, lines: List<CanonLine>, line_start: Int, cursor: Int)
+    [true][term.text::Length >= 0]
+    -> CanonText
+{
+    when cursor >= content::Length {
+        when line_start < content::Length {
+            lines <- CanonLine { orig_start: line_start, canon_start: sb.buffer::Length };
+            sb = append_str(sb, strip_trailing_ws(content[line_start:content::Length]));
+        };
+        term CanonText { text: sb.buffer, lines: lines };
+    };
+    when byte_at(content, cursor) == 10 {
+        lines <- CanonLine { orig_start: line_start, canon_start: sb.buffer::Length };
+        sb = append_str(sb, strip_trailing_ws(content[line_start:cursor]));
+        sb = append_str(sb, "\n");
+        term canon_loop(content, sb, lines, cursor + 1, cursor + 1);
+    };
+    term canon_loop(content, sb, lines, line_start, cursor + 1);
+};
+
+// canon_line_for — index of the line whose canonical range contains `x`
+// (or the last line when x is at/after the end).
+defn canon_line_for(lines: List<CanonLine>, x: Int) [true][term >= 0] -> Int {
+    term canon_line_for_loop(lines, x, 0, 0);
+};
+
+defn canon_line_for_loop(lines: List<CanonLine>, x: Int, i: Int, best: Int)
+    [true][term >= 0] -> Int
+{
+    when i >= lines.Count#() { term best; };
+    when lines[i].canon_start <= x { term canon_line_for_loop(lines, x, i + 1, i); };
+    term canon_line_for_loop(lines, x, i + 1, best);
+};
+
+// canon_to_orig — map a canonical offset back to an original byte offset.
+defn canon_to_orig(content_len: Int, canon: CanonText, x: Int) [true][term >= 0] -> Int {
+    when x >= canon.text::Length { term content_len; };
+    let li: Int = canon_line_for(canon.lines, x);
+    term canon.lines[li].orig_start + (x - canon.lines[li].canon_start);
+};
+
+// ── stages ───────────────────────────────────────────────────────────────
+
+// stage_exact — stage 1: unique occurrence, or all when replace_all. Fail-fast
+// otherwise (no silent pick).
+defn stage_exact(content: String, req: EditRequest) [true][term.ok == true || term.ok == false] -> EditOutcome {
+    when req.old_string::Length == 0 {
+        term fail_outcome(content, "exact", "invalid: old_string is empty");
+    };
+    let offs: List<Int> = find_all(content, req.old_string);
+    let n: Int = offs.Count#();
+    when n == 0 {
+        term fail_outcome(content, "exact", not_found_message(content, req));
+    };
+    when n > 1 && req.replace_all == false {
+        term fail_outcome(content, "exact", non_unique_message(content, req, offs));
+    };
+    let ends: List<Int> = offsets_to_ends(offs, req.old_string::Length);
+    term ok_outcome(apply_mapped(content, offs, ends, req.new_string), n, "exact");
+};
+
+// stage_canonical — stage 2: match in canonical space, apply to original bytes.
+defn stage_canonical(content: String, req: EditRequest) [true][term.ok == true || term.ok == false] -> EditOutcome {
+    when req.old_string::Length == 0 {
+        term fail_outcome(content, "canonical", "invalid: old_string is empty");
+    };
+    let canon: CanonText = canonicalize(content);
+    let canon_old: String = canonicalize(req.old_string).text;
+    when canon_old::Length == 0 {
+        term fail_outcome(content, "canonical", not_found_message(content, req));
+    };
+    let c_offs: List<Int> = find_all(canon.text, canon_old);
+    let n: Int = c_offs.Count#();
+    when n == 0 {
+        term fail_outcome(content, "canonical", not_found_message(content, req));
+    };
+    // Map canonical spans back to original byte spans.
+    let starts: List<Int> = canon_starts(canon, content::Length, c_offs, canon_old::Length);
+    when n > 1 && req.replace_all == false {
+        term fail_outcome(content, "canonical", non_unique_message(content, req, starts));
+    };
+    let ends: List<Int> = canon_ends(canon, content::Length, c_offs, canon_old::Length);
+    let adapted: String = adapt_newlines(req.new_string, contains_seq(content, "\r\n"));
+    term ok_outcome(apply_mapped(content, starts, ends, adapted), n, "canonical");
+};
+
+// canon_starts — original start offset for each canonical match.
+defn canon_starts(canon: CanonText, content_len: Int, c_offs: List<Int>, old_len: Int)
+    [true][term.Count#() == c_offs.Count#()]
+    -> List<Int>
+{
+    let acc: List<Int> = [];
+    term canon_starts_loop(canon, content_len, c_offs, old_len, acc, 0);
+};
+
+defn canon_starts_loop(canon: CanonText, content_len: Int, c_offs: List<Int>, old_len: Int, acc: List<Int>, i: Int)
+    [true][term.Count#() == c_offs.Count#()]
+    -> List<Int>
+{
+    when i >= c_offs.Count#() { term acc; };
+    acc <- canon_to_orig(content_len, canon, c_offs[i]);
+    term canon_starts_loop(canon, content_len, c_offs, old_len, acc, i + 1);
+};
+
+// canon_ends — original end offset for each canonical match.
+defn canon_ends(canon: CanonText, content_len: Int, c_offs: List<Int>, old_len: Int)
+    [true][term.Count#() == c_offs.Count#()]
+    -> List<Int>
+{
+    let acc: List<Int> = [];
+    term canon_ends_loop(canon, content_len, c_offs, old_len, acc, 0);
+};
+
+defn canon_ends_loop(canon: CanonText, content_len: Int, c_offs: List<Int>, old_len: Int, acc: List<Int>, i: Int)
+    [true][term.Count#() == c_offs.Count#()]
+    -> List<Int>
+{
+    when i >= c_offs.Count#() { term acc; };
+    acc <- canon_to_orig(content_len, canon, c_offs[i] + old_len);
+    term canon_ends_loop(canon, content_len, c_offs, old_len, acc, i + 1);
+};
+
+// ── stub stages 3–5 (present, off by default) ────────────────────────────
+//
+// These exist so enabling the cascade later is incremental, not a rewrite
+// (docs/edit-contract.md §"What we build first"). Each returns a clean
+// "disabled" failure; none ever guesses.
+
+defn fuzzy_enabled() [true][term == true || term == false] -> Bool {
+    term FUZZY_ENABLED;
+};
+
+defn stage_indentation_relative(content: String, req: EditRequest) [true][term.ok == false] -> EditOutcome {
+    term fail_outcome(content, "indentation-relative",
+        "stage disabled: indentation-relative matching is not implemented (fuzzy cascade off)");
+};
+
+defn stage_fuzzy(content: String, req: EditRequest) [true][term.ok == false] -> EditOutcome {
+    term fail_outcome(content, "fuzzy",
+        "stage disabled: fuzzy (block/Levenshtein) matching is not implemented (fuzzy cascade off)");
+};
+
+defn stage_llm_fixer(content: String, req: EditRequest) [true][term.ok == false] -> EditOutcome {
+    term fail_outcome(content, "llm-fixer",
+        "stage disabled: the LLM edit-fixer is not implemented");
+};
+
+// ── pipeline ─────────────────────────────────────────────────────────────
+
+// apply_cascade — run the ordered matcher pipeline to `depth`. Fail-fast:
+// only stages 1–2 run by default; 3–5 require FUZZY_ENABLED.
+defn apply_cascade(content: String, req: EditRequest, depth: Int) [true][term.ok == true || term.ok == false] -> EditOutcome {
+    let r1: EditOutcome = stage_exact(content, req);
+    when r1.ok { term r1; };
+    when depth < DEPTH_CANON { term r1; };
+    let r2: EditOutcome = stage_canonical(content, req);
+    when r2.ok { term r2; };
+    when depth < DEPTH_INDENT || FUZZY_ENABLED == false { term r1; };
+    let r3: EditOutcome = stage_indentation_relative(content, req);
+    when r3.ok { term r3; };
+    let r4: EditOutcome = stage_fuzzy(content, req);
+    when r4.ok { term r4; };
+    let r5: EditOutcome = stage_llm_fixer(content, req);
+    when r5.ok { term r5; };
+    term r1;
+};
+
+// apply_default — the cloud default: exact + canonicalize, fail-fast.
+defn apply_default(content: String, req: EditRequest) [true][term.ok == true || term.ok == false] -> EditOutcome {
+    term apply_cascade(content, req, DEFAULT_DEPTH);
+};
+
+// ── public API ───────────────────────────────────────────────────────────
+
+// make_request — build a str_replace request (replace_all defaults to false).
+defn make_request(path: String, old_string: String, new_string: String, replace_all: Bool)
+    [true][term.path == path]
+    -> EditRequest
+{
+    term EditRequest { path: path, old_string: old_string, new_string: new_string, replace_all: replace_all };
+};
+
+// resolve_path — absolute paths pass through; relative resolve against cwd.
+defn resolve_path(path: String, cwd: String) [true][term::Length >= 0] -> String {
+    when path::Length > 0 && path[0:1] == "/" { term path; };
+    term cwd + "/" + path;
+};
+
+// str_replace — the tool entry: read `req.path` (relative to cwd), apply the
+// default cascade, and write the result back with byte fidelity.
+defn str_replace(req: EditRequest, cwd: String) [true][term.ok == true || term.ok == false] -> EditOutcome {
+    let full: String = resolve_path(req.path, cwd);
+    let rd: Result<String, Int> = read_file(full);
+    when is_err(rd) {
+        term fail_outcome("", "io", "cannot read " + full + ": errno " + (unwrap_err(rd) as String));
+    };
+    let content: String = unwrap(rd);
+    let outcome: EditOutcome = apply_default(content, req);
+    when outcome.ok == false { term outcome; };
+    let wr: Result<Int, Int> = write_file(full, outcome.content);
+    when is_err(wr) {
+        term fail_outcome(content, "io", "cannot write " + full + ": errno " + (unwrap_err(wr) as String));
+    };
+    term outcome;
+};
+
+// render_outcome — a one-line human/agent-readable summary.
+defn render_outcome(o: EditOutcome) [true][term::Length >= 0] -> String {
+    when o.ok {
+        term "ok: replaced " + (o.count as String) + " occurrence(s) via " + o.stage;
+    };
+    term "error: " + o.error;
+};
