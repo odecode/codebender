@@ -1,0 +1,18 @@
+// protocol — golden test for the JSONL event protocol (DESIGN.md §2).
+//
+// Emits one of every event, with a string that exercises quoting, newlines,
+// tabs, backslashes and non-ASCII UTF-8. The sibling protocol.golden pins the
+// exact bytes on stdout.
+import "../../src/agent/protocol.bv";
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    emit_event(AssistantDelta("He said \"hi\"\n\ttab\\slash café ☃ 🚀"));
+    emit_event(ToolCall("call_1", "read", "{\"path\":\"src/codebender.bv\"}"));
+    emit_event(ToolResult("call_1", true, "line1\nline2 \"quoted\""));
+    emit_event(TurnEnd("stop", 1234, 56));
+    emit_event(ErrorEvent("bad \"thing\""));
+    done = true;
+    term;
+};

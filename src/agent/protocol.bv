@@ -1,0 +1,91 @@
+// protocol.bv — the JSONL event protocol (DESIGN.md §2).
+//
+// This is the contract between the harness core and every front end: a TUI, a
+// test runner, or a script all consume the same stream. One event is one JSON
+// object on one line — no pretty-printing, no blank lines, no wrapping.
+//
+// The five events and their stable field names:
+//
+//   {"type":"assistant_delta","text":"..."}
+//   {"type":"tool_call","id":"call_1","name":"read","args":{"path":"..."}}
+//   {"type":"tool_result","id":"call_1","ok":true,"output":"..."}
+//   {"type":"turn_end","reason":"stop","tokens":{"in":1234,"out":56}}
+//   {"type":"error","message":"..."}
+//
+// `tool_call.args` is the raw JSON the model emitted; it is already
+// serialized, so it is embedded verbatim rather than re-encoded (re-encoding
+// would reorder keys and coerce numbers). Every other string is escaped as a
+// JSON string literal. The escaping reuses the stdlib encoder
+// (`std/json.bv`), so quotes, backslashes, control bytes and non-ASCII UTF-8
+// are handled the same way as every other JSON document the harness writes.
+
+import "std/json.bv";
+import "std/result.bv";
+
+// Event — the closed set of protocol events. The variant name is not the wire
+// name; `event_type` below is the single mapping from constructor to `type`.
+enum Event {
+    AssistantDelta(String),            // text
+    ToolCall(String, String, String),  // id, name, args (raw JSON)
+    ToolResult(String, Bool, String),  // id, ok, output
+    TurnEnd(String, Int, Int),         // reason, tokens_in, tokens_out
+    ErrorEvent(String),                // message
+};
+
+// event_type — the wire value of the `type` field for `e`.
+defn event_type(e: Event) [true][term::Length >= 1] -> String {
+    term match e {
+        AssistantDelta(_) => "assistant_delta",
+        ToolCall(_, _, _) => "tool_call",
+        ToolResult(_, _, _) => "tool_result",
+        TurnEnd(_, _, _) => "turn_end",
+        ErrorEvent(_) => "error",
+    };
+};
+
+// json_quote — a JSON string literal for `s`, quotes included. Reuses the
+// stdlib encoder so escaping is identical to the rest of the harness. The
+// only failure the encoder reports is invalid UTF-8, which is a transcript
+// integrity bug; `unwrap` makes it loud rather than silently corrupt.
+defn json_quote(s: String) [true][term::Length >= 2] -> String {
+    term unwrap(json_stringify(StrVal(s)));
+};
+
+// bool_json — the JSON literal for a Bool.
+defn bool_json(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b {
+        term "true";
+    };
+    term "false";
+};
+
+// event_to_json — one event as a single JSON object, no trailing newline.
+defn event_to_json(e: Event) [true][term::Length >= 2] -> String {
+    term match e {
+        AssistantDelta(text) => "{\"type\":\"assistant_delta\",\"text\":" + json_quote(text) + "}",
+        ToolCall(id, name, args) => "{\"type\":\"tool_call\",\"id\":" + json_quote(id)
+            + ",\"name\":" + json_quote(name)
+            + ",\"args\":" + args + "}",
+        ToolResult(id, ok, body) => "{\"type\":\"tool_result\",\"id\":" + json_quote(id)
+            + ",\"ok\":" + bool_json(ok)
+            + ",\"output\":" + json_quote(body) + "}",
+        TurnEnd(reason, tokens_in, tokens_out) => "{\"type\":\"turn_end\",\"reason\":" + json_quote(reason)
+            + ",\"tokens\":{\"in\":" + (tokens_in as String)
+            + ",\"out\":" + (tokens_out as String) + "}}",
+        ErrorEvent(message) => "{\"type\":\"error\",\"message\":" + json_quote(message) + "}",
+    };
+};
+
+// event_line — one event as a JSONL record: the object plus the line terminator.
+defn event_line(e: Event) [true][term::Length >= 3] -> String {
+    term event_to_json(e) + "\n";
+};
+
+// emit_event — write one event to stdout as a JSONL record.
+// No contract: the only effect is a stdout write, which the prover cannot
+// observe, so a `[true][true]` pair would assert nothing (the compiler rejects
+// it as indistinguishable from an omitted contract).
+defn emit_event(e: Event) -> Void {
+    print!(event_line(e));
+    term;
+};

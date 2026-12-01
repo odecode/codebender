@@ -1,0 +1,5 @@
+{"type":"assistant_delta","text":"He said \"hi\"\u000a\u0009tab\\slash café ☃ 🚀"}
+{"type":"tool_call","id":"call_1","name":"read","args":{"path":"src/codebender.bv"}}
+{"type":"tool_result","id":"call_1","ok":true,"output":"line1\u000aline2 \"quoted\""}
+{"type":"turn_end","reason":"stop","tokens":{"in":1234,"out":56}}
+{"type":"error","message":"bad \"thing\""}
