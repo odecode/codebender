@@ -1,0 +1,288 @@
+// openai — acceptance for issue #8: the OpenAI-compatible chat client.
+//
+// The module under test is src/model/openai.bv (L4). This test proves the four
+// ticket criteria that are checkable offline, against a scripted local HTTP
+// server, plus the pure builder/parser through interpreter `test` blocks:
+//
+//   1. a text reply is parsed correctly;
+//   2. a tool call is parsed into {id, name, args} with `args` intact as raw
+//      JSON — awkward key order and whitespace must survive verbatim;
+//   3. usage tokens are extracted;
+//   4. the request envelope is assembled as specified.
+//
+// The server is a forked CHILD running a scripted accept/respond loop over
+// 127.0.0.1, the same pattern as tests/tier1/http_client.bv: the stdlib has no
+// threads, and std/net/http_server.bv only routes (it never writes a socket),
+// so it cannot emit these canned JSON bodies. Three exchanges, one per
+// connection (the client sends `Connection: close`):
+//
+//   1. /chat/completions -> a text reply whose `content` is the length of the
+//      request body the server received. The parent compares that against its
+//      own request length, so a match proves the envelope arrived intact.
+//   2. -> a tool-call reply with `content: null` and `function.arguments`
+//      carrying deliberately awkward-but-valid JSON (`{"z": 1, "a":"two"}`).
+//   3. -> a usage-only reply (`content: null`), to pin the token extraction.
+//
+// GATING (DESIGN.md §7). A live OpenRouter call is network-dependent, so it is
+// OFF by default and the default `scripts/test.sh` stays offline and
+// deterministic. Enable it with CODEBENDER_OPENAI_LIVE=1 and
+// CODEBENDER_OPENROUTER_KEY=<key>, with the relay up (scripts/relay.sh start).
+// That path is run manually; its output is NOT pinned (network output is not
+// deterministic):
+//
+//     scripts/relay.sh start
+//     brievc build tests/tier1/openai.bv \
+//         --stdlib-path "$BRIEV_STDLIB_PATH" --out /tmp/openai-live
+//     CODEBENDER_OPENAI_LIVE=1 CODEBENDER_OPENROUTER_KEY="$KEY" /tmp/openai-live/openai
+//     scripts/relay.sh stop
+//
+// The child exits with a raw exit(2), so no buffered output is flushed twice
+// and the parent's stdout is the only observable.
+import "std/net/socket.bv";
+import "std/net/bytes.bv";
+import "std/net/http.bv";
+import "std/net/evented.bv";
+import "std/result.bv";
+import "std/env.bv";
+import "../../src/model/openai.bv";
+
+// TEST_PORT — high and uncommon; distinct from the other tier1 suites so they
+// never collide. SO_REUSEADDR (set inside sock_bind_listen) covers a TIME_WAIT
+// rebind after a prior run.
+const TEST_PORT: Int = 39602;
+
+// ── scripted server plumbing ─────────────────────────────────────────────
+
+// send_text — send a String's payload bytes raw (MSG_NOSIGNAL). This is the
+// test server's writer; the production send path is exercised by chat itself.
+defn send_text(conn: Socket, text: String)
+    [conn.fd >= -4096]
+    [term >= -4096]
+    -> Int
+{
+    let count: Int = text::Length;
+    let data: Int = ((text as Data) as Int) + 8;
+    term SysCall#(44, conn.fd, data, count, 16384, 0, 0);
+};
+
+// read_request — read one complete request off `conn` (headers + the
+// Content-Length body) with the stdlib's chunked reader.
+defn read_request(conn: Socket)
+    [conn.fd >= -4096]
+    [term.status == HTTP_NEED_MORE || term.status == HTTP_COMPLETE]
+    -> HttpParse
+{
+    let buf: ByteBuf = buf_new(8192);
+    term fill_request(conn, buf, 0, 0);
+};
+
+// respond — write a 200 with a JSON body and a correct Content-Length.
+defn respond(conn: Socket, body: String)
+    [conn.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let head: String = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+        + (body::Length as String) + "\r\n\r\n";
+    term send_text(conn, head + body);
+};
+
+// ── the three scripted exchanges ─────────────────────────────────────────
+
+// server_text — accept one connection, drain its request, and reply with a
+// text message whose content is the received request-body length.
+defn server_text(listener: Socket)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let closed: Int = sock_close(conn);
+        term 0;
+    };
+    let n: Int = parsed.request.body::Length;
+    let body: String = "{\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"req_bytes="
+        + (n as String)
+        + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}";
+    let sent: Int = respond(conn, body);
+    let closed: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// server_tool — accept one connection, drain its request, and reply with a
+// tool call whose `arguments` is awkward-but-valid JSON. `json_quote` (the
+// module's own encoder) embeds it as the wire JSON string literal, so the test
+// does not hand-escape it; the assertion then proves it round-trips verbatim.
+defn server_tool(listener: Socket)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let closed: Int = sock_close(conn);
+        term 0;
+    };
+    let args: String = "{\"z\": 1, \"a\":\"two\"}";
+    let body: String = "{\"id\":\"chatcmpl-2\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":"
+        + json_quote(args)
+        + "}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"total_tokens\":16}}";
+    let sent: Int = respond(conn, body);
+    let closed: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// server_usage — accept one connection, drain its request, and reply with a
+// contentless message carrying usage tokens.
+defn server_usage(listener: Socket)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let closed: Int = sock_close(conn);
+        term 0;
+    };
+    let body: String = "{\"id\":\"chatcmpl-3\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":123,\"completion_tokens\":45,\"total_tokens\":168}}";
+    let sent: Int = respond(conn, body);
+    let closed: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// ── Pure builder/parser assertions (run by the interpreter) ──────────────
+
+// 4: the request envelope is exactly as specified.
+test build_request_envelope {
+    let got: String = build_chat_request("openai/gpt-4o", "[{\"role\":\"user\",\"content\":\"hi\"}]", "[]");
+    expect got == "{\"model\":\"openai/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"auto\",\"stream\":false}";
+};
+
+// 1+3: a text reply and its usage parse.
+test parse_text_and_usage {
+    let body: String = "{\"id\":\"x\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hi there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}";
+    let rep: ChatReply = unwrap(parse_chat_reply(body));
+    expect rep.text == "Hi there";
+    expect rep.tool_calls.Count#() == 0;
+    expect rep.usage_in == 10;
+    expect rep.usage_out == 5;
+};
+
+// 2: a tool call parses, and `args` is the raw JSON verbatim — key order and
+// whitespace preserved, not re-encoded.
+test parse_tool_args_verbatim {
+    let args: String = "{\"z\": 1, \"a\":\"two\"}";
+    let body: String = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":"
+        + json_quote(args)
+        + "}}]},\"finish_reason\":\"tool_calls\"}]}";
+    let rep: ChatReply = unwrap(parse_chat_reply(body));
+    expect rep.text == "";
+    expect rep.tool_calls.Count#() == 1;
+    expect rep.tool_calls[0].id == "call_1";
+    expect rep.tool_calls[0].name == "read";
+    expect rep.tool_calls[0].args == args;
+};
+
+// a reply with no `usage` is not an error: tokens default to 0.
+test missing_usage_is_zero {
+    let body: String = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
+    let rep: ChatReply = unwrap(parse_chat_reply(body));
+    expect rep.usage_in == 0;
+    expect rep.usage_out == 0;
+};
+
+// a body that is not a chat completion is an explicit Err, never a silent
+// empty reply.
+test bad_body_is_err {
+    expect is_err(parse_chat_reply("not json"));
+    expect is_err(parse_chat_reply("{\"id\":\"x\"}"));
+};
+
+// ── Pinned stdout (openai.golden) ────────────────────────────────────────
+
+node main [beginprogram][true] {
+    let listener: Socket = sock_tcp();
+    let bound: Int = sock_bind_listen(listener, TEST_PORT, 8);
+    when bound != 0 {
+        endprogram 1;
+    };
+
+    // Fork the scripted server; the child runs the three canned exchanges and
+    // exits with a raw exit(2), never a reactor unwind.
+    let pid: Int = SysCall#(57, 0, 0, 0, 0, 0, 0);
+    when pid == 0 {
+        let ok_text: Int = server_text(listener);
+        let ok_tool: Int = server_tool(listener);
+        let ok_usage: Int = server_usage(listener);
+        let code: Int = (ok_text + ok_tool + ok_usage) - 3;
+        SysCall#(60, code, 0, 0, 0, 0, 0);
+    };
+
+    let ep: ChatEndpoint = local_endpoint("127.0.0.1", TEST_PORT, "/v1/chat/completions");
+    let messages: String = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+
+    // 1. text reply; `req_match` proves the envelope the server received has
+    //    the same length as the one chat assembled.
+    let r1: Result<ChatExchange, String> = chat(ep, "", "openai/test-model", messages, "[]");
+    when is_ok(r1) {
+        let ex: ChatExchange = unwrap(r1);
+        let rep: ChatReply = ex.reply;
+        let want: String = "req_bytes=" + (ex.request::Length as String);
+        println!("text ok=true reply=[" + rep.text + "] req_match="
+            + ((rep.text == want) as String)
+            + " calls=" + (rep.tool_calls.Count#() as String)
+            + " in=" + (rep.usage_in as String)
+            + " out=" + (rep.usage_out as String));
+    };
+    when is_err(r1) {
+        println!("text ok=false msg=[" + unwrap_err(r1) + "]");
+    };
+
+    // 2. tool call: null content and verbatim awkward args.
+    let r2: Result<ChatExchange, String> = chat(ep, "", "openai/test-model", messages, "[]");
+    when is_ok(r2) {
+        let ex: ChatExchange = unwrap(r2);
+        let rep: ChatReply = ex.reply;
+        println!("tool ok=true text=[" + rep.text + "] calls=" + (rep.tool_calls.Count#() as String));
+        println!("tool call0 id=[" + rep.tool_calls[0].id + "] name=[" + rep.tool_calls[0].name
+            + "] args=[" + rep.tool_calls[0].args + "]");
+    };
+    when is_err(r2) {
+        println!("tool ok=false msg=[" + unwrap_err(r2) + "]");
+    };
+
+    // 3. usage tokens.
+    let r3: Result<ChatExchange, String> = chat(ep, "", "openai/test-model", messages, "[]");
+    when is_ok(r3) {
+        let ex: ChatExchange = unwrap(r3);
+        let rep: ChatReply = ex.reply;
+        println!("usage ok=true in=" + (rep.usage_in as String) + " out=" + (rep.usage_out as String));
+    };
+    when is_err(r3) {
+        println!("usage ok=false msg=[" + unwrap_err(r3) + "]");
+    };
+
+    // 4. gated live OpenRouter call (off by default; see the header).
+    let live: String = get_env("CODEBENDER_OPENAI_LIVE");
+    when live == "1" {
+        let key: String = get_env("CODEBENDER_OPENROUTER_KEY");
+        let lep: ChatEndpoint = openrouter_endpoint(8443);
+        let lr: Result<ChatExchange, String> = chat(lep, key, "openai/gpt-4o-mini", messages, "[]");
+        when is_ok(lr) {
+            let ex: ChatExchange = unwrap(lr);
+            let rep: ChatReply = ex.reply;
+            println!("live ok=true text=[" + rep.text + "] in=" + (rep.usage_in as String)
+                + " out=" + (rep.usage_out as String));
+        };
+        when is_err(lr) {
+            println!("live ok=false msg=[" + unwrap_err(lr) + "]");
+        };
+    };
+
+    let waited: Int = SysCall#(61, pid, 0, 0, 0, 0, 0);
+    endprogram 0;
+};

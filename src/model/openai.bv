@@ -1,0 +1,359 @@
+// openai.bv — the OpenAI-compatible chat-completions client (L4 model).
+//
+// Issue #8. Non-streaming only: one POST to /chat/completions, one JSON
+// response parsed into a `ChatReply`. Streaming (SSE) is a later module
+// (`sse.bv`); this one establishes the wire shape, the request envelope, and
+// the verbatim-args contract the loop depends on.
+//
+// Wire shapes (OpenAI and every OpenAI-compatible provider):
+//
+//   request   POST <path>
+//             Authorization: Bearer <key>
+//             Content-Type: application/json
+//             {"model":"<id>","messages":[...],"tools":[...],
+//              "tool_choice":"auto","stream":false}
+//
+//   response  {"id":"...","choices":[{"index":0,
+//                "message":{"role":"assistant","content":"Hi there",
+//                           "tool_calls":[{"id":"call_1","type":"function",
+//                             "function":{"name":"read",
+//                               "arguments":"{\"path\":\"src/codebender.bv\"}"}}]},
+//                "finish_reason":"stop"}],
+//              "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+//
+// The two rules this module exists to enforce:
+//
+//   1. `function.arguments` is a JSON STRING on the wire. It is kept VERBATIM
+//      as `ToolCall.args` — the parsed string content, never re-encoded. Re-
+//      encoding would reorder keys and coerce numbers, and the tool layer
+//      (and the audit log) must see exactly what the model emitted. This
+//      mirrors protocol.bv, whose ToolCall also carries `args` as raw JSON.
+//
+//   2. Every model call is logged verbatim (D3 groundwork): `chat` returns the
+//      exact request body it sent and the exact response body it received in
+//      a `ChatExchange`, so a caller can persist the wire without re-plumbing.
+//      The Authorization header is deliberately NOT part of the surfaced
+//      request — the body carries no secret and is safe to log.
+//
+// Model id is a caller input (model_table.bv keys per-model metadata by it);
+// `messages` and `tools` are raw JSON fragments supplied by the caller, so the
+// envelope is assembled without this module ever knowing the transcript shape.
+//
+// `ChatReply` and `ChatExchange` are `obj` (reference) aggregates, not
+// `struct`: they are returned inside a `Result`, and that is the codebase's
+// established idiom for a Result payload (std/net/http_client.bv returns
+// `Result<HttpResponse, String>` with `HttpResponse` an `obj`). A `struct`
+// payload in a function-returned `Result` currently miscompiles — the generic
+// `unwrap` instantiation returns i64 where the caller expects the struct
+// representation; filed upstream as
+// <https://github.com/Randozart/briev-lang/issues/188>. `ToolCall` stays a
+// `struct`, as DESIGN.md §5 specifies — it travels inside a List, not directly
+// as a Result payload.
+//
+// Layering (DESIGN.md §4): L4 model, on L3 transport (std/net/http_client.bv),
+// L2 encoding (std/json.bv) and std/result.bv. It owns no policy — the caller
+// chooses the endpoint, the key, and the transcript fragments.
+
+import "std/net/http_client.bv";
+import "std/result.bv";
+import "std/json.bv";
+
+// ── Value types ──────────────────────────────────────────────────────────
+
+// ToolCall — one assistant-emitted tool call. `args` is the RAW JSON text of
+// `function.arguments` (DESIGN.md §5): verbatim, never re-encoded.
+struct ToolCall {
+    id: String;
+    name: String;
+    args: String;
+};
+
+// ChatReply — a parsed assistant turn. `text` is `message.content` ("" when
+// absent or null, which is the normal shape for a tool-call-only reply);
+// `tool_calls` is the (possibly empty) list; `usage_in`/`usage_out` are the
+// prompt and completion token counts (0 when the provider omits `usage`).
+obj ChatReply {
+    text: String;
+    tool_calls: List<ToolCall>;
+    usage_in: Int;
+    usage_out: Int;
+};
+
+// ChatEndpoint — where to connect and what to say. `connect_host` is the TCP
+// target (a local model, or the loopback TLS relay, D7); `host_header` is the
+// Host the provider expects (the relay is a transparent pipe and does not
+// rewrite headers, so a Cloudflare-fronted provider needs its own host here);
+// `path` is the request target (OpenRouter's base is /api/v1, OpenAI's is /v1).
+struct ChatEndpoint {
+    connect_host: String;
+    port: Int;
+    host_header: String;
+    path: String;
+};
+
+// ChatExchange — the verbatim wire plus the parsed reply (D3 groundwork).
+// `request` is the JSON body sent (no auth header; safe to log verbatim);
+// `response` is the raw response body received; `reply` is its parse.
+obj ChatExchange {
+    request: String;
+    response: String;
+    reply: ChatReply;
+};
+
+// ── Small JSON helpers ───────────────────────────────────────────────────
+//
+// std/json.bv exposes json_parse / json_get_value / json_get / json_get_by_index
+// / json_is_array / json_length / json_stringify. That is enough for this
+// module's read-only, path-based extraction; nothing here needs object
+// iteration, so no stdlib gap is opened.
+
+// json_quote — a JSON string literal for `s`, quotes included. Reuses the
+// stdlib encoder so escaping matches the rest of the harness.
+defn json_quote(s: String)
+    [true]
+    [term::Length >= 2]
+    -> String
+{
+    term unwrap(json_stringify(StrVal(s)));
+};
+
+// field_value — the value of object field `key` in `v`, or Null when `v` is
+// not an object or the field is absent.
+defn field_value(v: JsonValue, key: String)
+    [true]
+    [term::Length >= 0]
+    -> JsonValue
+{
+    let r: Result<JsonValue, String> = json_get_value(v, key);
+    when is_ok(r) {
+        term unwrap(r);
+    };
+    term Null();
+};
+
+// field_str — the string value of object field `key` in `v`, or "" when the
+// field is absent, null, or not a string.
+defn field_str(v: JsonValue, key: String)
+    [true]
+    [term::Length >= 0]
+    -> String
+{
+    let r: Result<String, String> = json_get(v, key);
+    when is_ok(r) {
+        term unwrap(r);
+    };
+    term "";
+};
+
+// field_int — the integer value of object field `key` in `v`, or Err when the
+// field is absent or not an integer. Kept a Result so the caller chooses the
+// default (a missing `usage` is not an error, but a malformed one is visible).
+defn field_int(v: JsonValue, key: String)
+    [true]
+    [is_ok(term) || is_err(term)]
+    -> Result<Int, String>
+{
+    let r: Result<JsonValue, String> = json_get_value(v, key);
+    when is_err(r) {
+        term Err("field_missing");
+    };
+    term match unwrap(r) {
+        IntVal(n) => Ok(n),
+        _ => Err("field_not_int"),
+    };
+};
+
+// ── Response parsing ─────────────────────────────────────────────────────
+
+// parse_tool_call — one `tool_calls[i]` entry to a ToolCall. `args` is the
+// parsed string content of `function.arguments`, i.e. the raw JSON verbatim.
+defn parse_tool_call(call: JsonValue)
+    [true]
+    [term.id::Length >= 0]
+    -> ToolCall
+{
+    let fn: JsonValue = field_value(call, "function");
+    term ToolCall {
+        id: field_str(call, "id"),
+        name: field_str(fn, "name"),
+        args: field_str(fn, "arguments")
+    };
+};
+
+// parse_tool_calls_at — fold `calls[i..n)` into `acc`. An entry that cannot be
+// indexed is skipped rather than aborting the whole reply; a well-formed
+// provider never produces one.
+defn parse_tool_calls_at(calls: JsonValue, i: Int, n: Int, acc: List<ToolCall>)
+    [i >= 0]
+    [term.Count#() >= acc.Count#()]
+    -> List<ToolCall>
+{
+    when i >= n {
+        term acc;
+    };
+    let entry: Result<JsonValue, String> = json_get_by_index(calls, i);
+    when is_err(entry) {
+        term parse_tool_calls_at(calls, i + 1, n, acc);
+    };
+    acc <- parse_tool_call(unwrap(entry));
+    term parse_tool_calls_at(calls, i + 1, n, acc);
+};
+
+// parse_tool_calls — the tool calls of an assistant `message` object, in wire
+// order; empty when the field is absent or not an array.
+defn parse_tool_calls(message: JsonValue)
+    [true]
+    [term.Count#() >= 0]
+    -> List<ToolCall>
+{
+    let calls: JsonValue = field_value(message, "tool_calls");
+    when json_is_array(calls) == false {
+        term [];
+    };
+    term parse_tool_calls_at(calls, 0, json_length(calls), []);
+};
+
+// parse_chat_reply — parse a non-streaming chat-completions body into a
+// ChatReply. The first choice is the reply (index 0; this client never asks
+// for n>1). A body that is not JSON, has no `choices` array, or has an empty
+// one is an Err with a stable message; a missing `content` or `usage` is not.
+defn parse_chat_reply(body: String)
+    [true]
+    [is_ok(term) || is_err(term)]
+    -> Result<ChatReply, String>
+{
+    let parsed: Result<JsonValue, String> = json_parse(body);
+    when is_err(parsed) {
+        term Err("malformed_json: " + unwrap_err(parsed));
+    };
+    let root: JsonValue = unwrap(parsed);
+    let choices: JsonValue = field_value(root, "choices");
+    when json_is_array(choices) == false {
+        term Err("no_choices");
+    };
+    let first: Result<JsonValue, String> = json_get_by_index(choices, 0);
+    when is_err(first) {
+        term Err("empty_choices");
+    };
+    let choice: JsonValue = unwrap(first);
+    let message: JsonValue = field_value(choice, "message");
+    let usage: JsonValue = field_value(root, "usage");
+    let in_r: Result<Int, String> = field_int(usage, "prompt_tokens");
+    let out_r: Result<Int, String> = field_int(usage, "completion_tokens");
+    let usage_in: Int = 0;
+    when is_ok(in_r) {
+        usage_in = unwrap(in_r);
+    };
+    let usage_out: Int = 0;
+    when is_ok(out_r) {
+        usage_out = unwrap(out_r);
+    };
+    term Ok(ChatReply {
+        text: field_str(message, "content"),
+        tool_calls: parse_tool_calls(message),
+        usage_in: usage_in,
+        usage_out: usage_out
+    });
+};
+
+// ── Request building ─────────────────────────────────────────────────────
+
+// build_chat_request — assemble the non-streaming request envelope from the
+// model id and the caller's raw `messages`/`tools` JSON fragments. Pure, so it
+// is unit-testable without a socket; `tools` may be "[]" for a tool-free turn.
+defn build_chat_request(model: String, messages_json: String, tools_json: String)
+    [true]
+    [term::Length >= model::Length]
+    -> String
+{
+    term "{\"model\":" + json_quote(model)
+        + ",\"messages\":" + messages_json
+        + ",\"tools\":" + tools_json
+        + ",\"tool_choice\":\"auto\""
+        + ",\"stream\":false}";
+};
+
+// ── Endpoint constructors ────────────────────────────────────────────────
+
+// openrouter_endpoint — OpenRouter through the local relay (D7/D9) on
+// `relay_port`. The relay is a transparent pipe, so the request carries
+// OpenRouter's own Host and its /api/v1 base; the connect goes to loopback.
+defn openrouter_endpoint(relay_port: Int)
+    [relay_port >= 1 && relay_port <= 65535]
+    [term.host_header == "openrouter.ai"]
+    -> ChatEndpoint
+{
+    term ChatEndpoint {
+        connect_host: "127.0.0.1",
+        port: relay_port,
+        host_header: "openrouter.ai",
+        path: "/api/v1/chat/completions"
+    };
+};
+
+// openai_endpoint — api.openai.com through the local relay on `relay_port`.
+defn openai_endpoint(relay_port: Int)
+    [relay_port >= 1 && relay_port <= 65535]
+    [term.host_header == "api.openai.com"]
+    -> ChatEndpoint
+{
+    term ChatEndpoint {
+        connect_host: "127.0.0.1",
+        port: relay_port,
+        host_header: "api.openai.com",
+        path: "/v1/chat/completions"
+    };
+};
+
+// local_endpoint — a plain-HTTP OpenAI-compatible server (llama.cpp, VITRIUL,
+// any localhost endpoint): no relay, Host is the connect host itself.
+defn local_endpoint(host: String, port: Int, path: String)
+    [host != "" && port >= 1 && port <= 65535 && path != ""]
+    [term.connect_host == host && term.host_header == host]
+    -> ChatEndpoint
+{
+    term ChatEndpoint {
+        connect_host: host,
+        port: port,
+        host_header: host,
+        path: path
+    };
+};
+
+// ── The call ─────────────────────────────────────────────────────────────
+
+// chat — POST `ep` with the assembled envelope, and parse the reply. `key` is
+// sent as `Authorization: Bearer <key>` when non-empty (a local server needs
+// none). On success the raw request body, the raw response body, and the parse
+// are returned together (D3 groundwork). Err covers a transport failure, a
+// non-200 status (with the provider's body for diagnosis), or an unparseable
+// body.
+defn chat(ep: ChatEndpoint, key: String, model: String, messages_json: String, tools_json: String)
+    [true]
+    [is_ok(term) || is_err(term)]
+    -> Result<ChatExchange, String>
+{
+    let body: String = build_chat_request(model, messages_json, tools_json);
+    let headers: String = "Content-Type: application/json";
+    when key::Length > 0 {
+        headers = headers + "\r\nAuthorization: Bearer " + key;
+    };
+    let request: GrowBuf = http_request("POST", ep.path, ep.host_header, headers, body);
+    let sent: Result<HttpResponse, String> = http_round_trip(ep.connect_host, ep.port, request);
+    when is_err(sent) {
+        term Err(unwrap_err(sent));
+    };
+    let response: HttpResponse = unwrap(sent);
+    when response.status != 200 {
+        term Err("http_" + (response.status as String) + ": " + response.body);
+    };
+    let reply: Result<ChatReply, String> = parse_chat_reply(response.body);
+    when is_err(reply) {
+        term Err(unwrap_err(reply));
+    };
+    term Ok(ChatExchange {
+        request: body,
+        response: response.body,
+        reply: unwrap(reply)
+    });
+};
