@@ -1,0 +1,15 @@
+-- scripted stream --
+0|message|hello||-1
+0|delta|world\nsecond|42|1500
+1|message|[DONE]|42|1500
+-- chunk boundary mid-line --
+0|message|partial\ntwo\nthree||-1
+-- [DONE] --
+1|message|[DONE]||-1
+-- crlf split --
+0|x|y||-1
+-- id nul / bad retry --
+0|message|e|good|-1
+0|message|f|good|-1
+0|message|g|good|-1
+0|message|h|good|250
