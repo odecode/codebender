@@ -20,14 +20,14 @@
 //                       bytes and closes; the client MUST report Err, never a
 //                       truncated success
 //   4. GET  /chunked -> the server answers Transfer-Encoding: chunked; the
-//                       client frames only by Content-Length, so it MUST Err
-//                       rather than leak the chunk sizes as a payload
+//                       client must decode the chunked framing and reassemble
+//                       the body ("hello") exactly
 //
 // Golden (four lines):
 //   get ok=true status=200 x-test=[yes] body=[hello]
 //   post ok=true body_round_trips=true
 //   short_read err=true
-//   chunked err=true
+//   chunked ok=true body=[hello]
 //
 // The child exits with a raw exit(2), so no buffered output is flushed twice
 // and the parent's stdout is the only observable.
@@ -124,8 +124,8 @@ defn server_short(listener: Socket)
 };
 
 // server_chunked — accept one connection, drain its request, answer with a
-// chunked body. The client frames only by Content-Length, so this MUST be an
-// explicit Err rather than the raw chunk sizes leaking through as a payload.
+// chunked body ("hello": one data chunk, the zero chunk, an empty trailer).
+// The client must decode the framing and reassemble the body exactly.
 defn server_chunked(listener: Socket)
     [listener.fd >= -4096]
     [term >= 0]
@@ -190,9 +190,16 @@ node main [beginprogram][true] {
     let short: Result<HttpResponse, String> = http_get("127.0.0.1", TEST_PORT, "/short");
     println!("short_read err=" + (is_err(short) as String));
 
-    // 4. Chunked: unsupported framing must be an explicit Err.
+    // 4. Chunked: the client must decode Transfer-Encoding: chunked and
+    // reassemble the body exactly.
     let chunked: Result<HttpResponse, String> = http_get("127.0.0.1", TEST_PORT, "/chunked");
-    println!("chunked err=" + (is_err(chunked) as String));
+    when is_ok(chunked) {
+        let response: HttpResponse = unwrap(chunked);
+        println!("chunked ok=true body=[" + response.body + "]");
+    };
+    when is_err(chunked) {
+        println!("chunked ok=false");
+    };
 
     let waited: Int = SysCall#(61, pid, 0, 0, 0, 0, 0);
     endprogram 0;

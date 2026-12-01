@@ -17,13 +17,13 @@
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
 branch  = "codebender"
-commit  = "d52fcf5fdbae1bfce355bbf521c48c7ecc33a0f5"
+commit  = "094977dac1c4c6de8d8def4e9a6f68d9d077f57d"
 version = "1.0.0"
 
 # sha256 of target/release/brievc built from `commit` on this host.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "5ef720d048e9c822"
+binary_sha256_prefix = "d7d698be324bd7cf"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
