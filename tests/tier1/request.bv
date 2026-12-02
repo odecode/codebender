@@ -1,0 +1,34 @@
+// request — acceptance for the OpenAI request serializers (issue #32).
+//
+// Pins the exact `messages` and `tools` arrays the loop sends, independent of
+// the turn loop (which is blocked upstream at the pin: see
+// docs/2026-12-02-turn-loop-blocked.md). Deterministic: no cwd, no AGENTS.md,
+// no timings.
+import "../../src/agent/request.bv";
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // A full transcript: system, user, assistant-with-tool-calls (text "",
+    // verbatim args with awkward spacing), tool result, text-only assistant.
+    let calls: List<ToolCall> = [
+        make_tool_call("call_1", "edit",
+            "{\"path\":\"src/x.bv\",\"old_string\":\"a\",\"new_string\":\"b\"}")
+    ];
+    let ms: List<Message> = [
+        system_msg("sys \"quoted\"\nline"),
+        user_msg("do it"),
+        assistant_calls("", calls),
+        tool_msg("ok: replaced 1 occurrence(s) via exact", "call_1"),
+        assistant_msg("Done.")
+    ];
+    println!("== messages ==");
+    println!(messages_to_openai_json(ms));
+
+    // The six registered tools, with the real request-struct argument names.
+    println!("== tools ==");
+    println!(tools_to_openai_json(registered_tools));
+
+    done = true;
+    term;
+};
