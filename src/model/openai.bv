@@ -39,16 +39,11 @@
 // `messages` and `tools` are raw JSON fragments supplied by the caller, so the
 // envelope is assembled without this module ever knowing the transcript shape.
 //
-// `ChatReply` and `ChatExchange` are `obj` (reference) aggregates, not
-// `struct`: they are returned inside a `Result`, and that is the codebase's
-// established idiom for a Result payload (std/net/http_client.bv returns
-// `Result<HttpResponse, String>` with `HttpResponse` an `obj`). A `struct`
-// payload in a function-returned `Result` currently miscompiles — the generic
-// `unwrap` instantiation returns i64 where the caller expects the struct
-// representation; filed upstream as
-// <https://github.com/Randozart/briev-lang/issues/188>. `ToolCall` stays a
-// `struct`, as DESIGN.md §5 specifies — it travels inside a List, not directly
-// as a Result payload.
+// `ChatReply` and `ChatExchange` are value `struct`s (DESIGN.md §5 models the
+// transcript with structs), so a reply is copied, never aliased. They are
+// returned inside a `Result`; the `struct`-in-`Result` codegen defect that
+// previously forced an `obj` here was fixed upstream (briev-lang#188) and is
+// consumed through the pin. `ToolCall` and `ChatEndpoint` are `struct`s too.
 //
 // Layering (DESIGN.md §4): L4 model, on L3 transport (std/net/http_client.bv),
 // L2 encoding (std/json.bv) and std/result.bv. It owns no policy — the caller
@@ -72,7 +67,7 @@ struct ToolCall {
 // absent or null, which is the normal shape for a tool-call-only reply);
 // `tool_calls` is the (possibly empty) list; `usage_in`/`usage_out` are the
 // prompt and completion token counts (0 when the provider omits `usage`).
-obj ChatReply {
+struct ChatReply {
     text: String;
     tool_calls: List<ToolCall>;
     usage_in: Int;
@@ -94,7 +89,7 @@ struct ChatEndpoint {
 // ChatExchange — the verbatim wire plus the parsed reply (D3 groundwork).
 // `request` is the JSON body sent (no auth header; safe to log verbatim);
 // `response` is the raw response body received; `reply` is its parse.
-obj ChatExchange {
+struct ChatExchange {
     request: String;
     response: String;
     reply: ChatReply;
