@@ -1,0 +1,189 @@
+// src/tools/glob.bv — path-pattern match under a root (issue #27, A3).
+//
+// Deterministic retrieval: given a root directory and a pattern, return the
+// matching files in sorted order. The walk rules (root-relative results,
+// sorted, dot-directories skipped) live in `./tree.bv`, so glob and grep agree.
+//
+// Pattern grammar — deliberately small, relative, '/'-separated:
+//
+//   *        matches any run of bytes that does not contain '/'
+//   ?        matches exactly one byte that is not '/'
+//   **       matches any run of bytes including '/'
+//   **/      as a whole segment, matches zero or more complete path segments
+//            (so `**/*.md` matches both `a.md` and `sub/deep/a.md`)
+//   other    literal byte
+//
+// No brace/character-class expansion, no escapes, no negation — add them only
+// against an observed need.
+//
+// Layer: L5 agent (src/tools/*). Depends on ./tree.bv (walk + sort),
+// std/string_builder.bv, std/result.bv.
+
+import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import { resolve_path, walk_files, errno_name } from "./tree.bv";
+
+// Default cap on returned matches; a request may lower it. Bounded output
+// keeps a runaway glob from blowing the loop's context.
+const DEFAULT_MAX_MATCHES: Int = 200;
+
+// Appended as a final line when the cap was reached. Greppable by design.
+const GLOB_TRUNCATION_MARKER: String = "[codebender: glob output truncated]";
+
+// GlobRequest — one glob call.
+struct GlobRequest {
+    pattern: String;
+    root: String;
+    max_matches: Int;
+};
+
+// GlobResult — on success `matches` are paths relative to `root`, sorted
+// ascending. On failure `error` is a clear human/agent-readable message.
+struct GlobResult {
+    ok: Bool;
+    matches: List<String>;
+    error: String;
+    truncated: Bool;
+};
+
+// ── pattern matcher ──────────────────────────────────────────────────────
+//
+// Paths and patterns are split on '/', then matched segment-wise. `**` is the
+// only construct that spans segments; within a segment `*` and `?` never cross
+// a '/'. Backtracking is plain recursion — the inputs are short.
+
+// split_segs — split on '/'. Callers pass normalized paths, so there are no
+// empty segments and an empty input yields an empty list.
+defn split_segs(s: String) [true][term.Count#() >= 0] -> List<String> {
+    let acc: List<String> = [];
+    term split_segs_loop(s, acc, 0, 0);
+};
+
+defn split_segs_loop(s: String, acc: List<String>, last: Int, i: Int)
+    [i >= 0 && last >= 0][i >= last] -> List<String> {
+    when i >= s::Length {
+        when last < i { acc <- s[last:i]; };
+        term acc;
+    };
+    when byte_at(s, i) == 47 {
+        acc <- s[last:i];
+        term split_segs_loop(s, acc, i + 1, i + 1);
+    };
+    term split_segs_loop(s, acc, last, i + 1);
+};
+
+// match_seg_at — match one pattern segment against one path segment:
+// `*` is any run (including empty), `?` is exactly one byte.
+defn match_seg_at(pat: String, p: Int, seg: String, si: Int)
+    [p >= 0 && si >= 0][term == true || term == false] -> Bool {
+    when p >= pat::Length { term si >= seg::Length; };
+    let c: Int = byte_at(pat, p);
+    when c == 42 {
+        when match_seg_at(pat, p + 1, seg, si) { term true; };
+        when si < seg::Length { term match_seg_at(pat, p, seg, si + 1); };
+        term false;
+    };
+    when c == 63 {
+        when si < seg::Length { term match_seg_at(pat, p + 1, seg, si + 1); };
+        term false;
+    };
+    when si < seg::Length && byte_at(seg, si) == c {
+        term match_seg_at(pat, p + 1, seg, si + 1);
+    };
+    term false;
+};
+
+// match_segs — match pattern segments `pats[pi..]` against path segments
+// `segs[si..]`.
+defn match_segs(pats: List<String>, pi: Int, segs: List<String>, si: Int)
+    [pi >= 0 && si >= 0][term == true || term == false] -> Bool {
+    when pi >= pats.Count#() { term si >= segs.Count#(); };
+    when pats[pi] == "**" { term match_segs_star(pats, pi + 1, segs, si); };
+    when si >= segs.Count#() { term false; };
+    when match_seg_at(pats[pi], 0, segs[si], 0) {
+        term match_segs(pats, pi + 1, segs, si + 1);
+    };
+    term false;
+};
+
+// match_segs_star — `**` consumed zero or more segments; try every split from
+// `k` upward. The base case fails only once every position has been tried.
+defn match_segs_star(pats: List<String>, pi: Int, segs: List<String>, k: Int)
+    [pi >= 0 && k >= 0][term == true || term == false] -> Bool {
+    when k > segs.Count#() { term false; };
+    when match_segs(pats, pi, segs, k) { term true; };
+    term match_segs_star(pats, pi, segs, k + 1);
+};
+
+// glob_match — does `s` (a root-relative path) match `pat`?
+export defn glob_match(pat: String, s: String) [true][term == true || term == false] -> Bool {
+    term match_segs(split_segs(pat), 0, split_segs(s), 0);
+};
+
+// ── public API ───────────────────────────────────────────────────────────
+
+// make_glob_request — a request with the default match cap.
+export defn make_glob_request(pattern: String, root: String)
+    [true][term.pattern == pattern && term.root == root] -> GlobRequest {
+    term GlobRequest { pattern: pattern, root: root, max_matches: DEFAULT_MAX_MATCHES };
+};
+
+defn glob_error(msg: String) [true][term.ok == false] -> GlobResult {
+    term GlobResult { ok: false, matches: [], error: msg, truncated: false };
+};
+
+defn glob_ok(matches: List<String>, truncated: Bool) [true][term.ok == true] -> GlobResult {
+    term GlobResult { ok: true, matches: matches, error: "", truncated: truncated };
+};
+
+// glob — match `req.pattern` against every file under `req.root` (resolved
+// against `cwd`). Pure: it only reads the filesystem.
+export defn glob(req: GlobRequest, cwd: String) [true][term.ok == true || term.ok == false] -> GlobResult {
+    when req.pattern::Length == 0 {
+        term glob_error("glob: invalid pattern (empty)");
+    };
+    when req.max_matches < 0 {
+        term glob_error("glob: invalid max_matches (negative)");
+    };
+    let root_abs: String = resolve_path(req.root, cwd);
+    let r: Result<List<String>, Int> = walk_files(root_abs);
+    when is_err(r) {
+        term glob_error("glob: cannot read root '" + req.root + "': " + errno_name(unwrap_err(r)));
+    };
+    let files: List<String> = unwrap(r);
+    term glob_collect(files, req, [], 0);
+};
+
+// glob_collect — append matching files in walk order (already sorted), stopping
+// at the cap and flagging truncation.
+defn glob_collect(files: List<String>, req: GlobRequest, acc: List<String>, i: Int)
+    [i >= 0][term.ok == true || term.ok == false] -> GlobResult {
+    when i >= files.Count#() { term glob_ok(acc, false); };
+    when glob_match(req.pattern, files[i]) {
+        when acc.Count#() >= req.max_matches { term glob_ok(acc, true); };
+        acc <- files[i];
+    };
+    term glob_collect(files, req, acc, i + 1);
+};
+
+// render_glob — one match per line; a final marker line when the cap was hit.
+// An error renders as a single `error: ...` line.
+export defn render_glob(r: GlobResult) [true][term::Length >= 0] -> String {
+    when r.ok == false { term "error: " + r.error; };
+    let sb = new_builder();
+    term render_glob_loop(r, sb, 0);
+};
+
+defn render_glob_loop(r: GlobResult, sb: StringBuilder, i: Int)
+    [i >= 0][term::Length >= 0] -> String {
+    when i >= r.matches.Count#() {
+        when r.truncated {
+            when i > 0 { sb = append_str(sb, "\n"); };
+            sb = append_str(sb, GLOB_TRUNCATION_MARKER);
+        };
+        term sb.buffer;
+    };
+    when i > 0 { sb = append_str(sb, "\n"); };
+    sb = append_str(sb, r.matches[i]);
+    term render_glob_loop(r, sb, i + 1);
+};

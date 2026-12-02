@@ -1,0 +1,57 @@
+== glob ==
+glob top-md: ok=true n=2 trunc=false
+a.md
+b.md
+glob any-md: ok=true n=3 trunc=false
+a.md
+b.md
+sub/d.md
+glob any-txt: ok=true n=4 trunc=false
+big.txt
+notes.txt
+sub/c.txt
+sub/deep/e.txt
+glob sub-star: ok=true n=2 trunc=false
+sub/c.txt
+sub/d.md
+glob sub-any: ok=true n=3 trunc=false
+sub/c.txt
+sub/d.md
+sub/deep/e.txt
+glob qmark: ok=true n=1 trunc=false
+sub/c.txt
+glob nomatch: ok=true n=0 trunc=false
+glob dotdir-secret: ok=true n=0 trunc=false
+glob capped: ok=true n=3 trunc=true
+a.md
+b.md
+big.txt
+[codebender: glob output truncated]
+glob empty-pattern: ok=false n=0 trunc=false
+  error: glob: invalid pattern (empty)
+glob bad-root: ok=false
+  error: glob: cannot read root 'no/such/dir': ENOENT (no such file or directory)
+== grep ==
+grep beta: ok=true n=11 trunc=false
+a.md:2: beta two
+b.md:2: beta five
+big.txt:1: beta one
+big.txt:2: beta two
+big.txt:3: beta three
+big.txt:4: beta four
+big.txt:5: beta five
+notes.txt:1: beta six
+sub/c.txt:1: beta eight
+sub/d.md:1: beta ten
+sub/deep/e.txt:1: beta eleven
+grep no-match: ok=true n=0 trunc=false
+grep binary-only: ok=true n=0 trunc=false
+grep capped: ok=true n=3 trunc=true
+a.md:2: beta two
+b.md:2: beta five
+big.txt:1: beta one
+[codebender: grep output truncated]
+grep empty-pattern: ok=false n=0 trunc=false
+  error: grep: invalid pattern (empty)
+grep bad-root: ok=false
+  error: grep: cannot read root 'no/such/dir': ENOENT (no such file or directory)

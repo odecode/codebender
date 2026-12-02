@@ -1,0 +1,94 @@
+// tools_glob_grep — acceptance for issue #27: glob + grep over a fixed fixture
+// tree, pinned by tools_glob_grep.golden (mirrors tests/tier1/edit.bv).
+//
+// Fixture: tests/fixtures/gg/ (committed)
+//   a.md  b.md  notes.txt  big.txt  bin.dat
+//   sub/c.txt  sub/d.md  sub/deep/e.txt
+//   .cache/secret.txt          (dot-directory: NOT descended into)
+//   bin.dat                     (binary: contains NUL; grep skips it)
+//
+// The test binary runs from the repository root (scripts/test.sh and CI both
+// invoke from there), so the fixture root is addressed repo-relative.
+
+import "../../src/tools/glob.bv";
+import "../../src/tools/grep.bv";
+
+const FIXTURE: String = "tests/fixtures/gg";
+
+// bstr — Bool → "true"/"false".
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// glob_case — run glob against the fixture root; print a summary plus the
+// rendered matches. Effect-only (stdout), so no contract brackets.
+defn glob_case(label: String, pattern: String, max: Int) -> Void {
+    let req: GlobRequest = GlobRequest { pattern: pattern, root: FIXTURE, max_matches: max };
+    let r: GlobResult = glob(req, ".");
+    println!("glob " + label + ": ok=" + bstr(r.ok)
+        + " n=" + (r.matches.Count#() as String)
+        + " trunc=" + bstr(r.truncated));
+    when r.ok == false { println!("  " + render_glob(r)); };
+    when r.ok && r.matches.Count#() > 0 { println!(render_glob(r)); };
+    term;
+};
+
+// glob_badroot — run glob against an explicit (bad) root.
+defn glob_badroot(label: String, pattern: String, root: String) -> Void {
+    let req: GlobRequest = GlobRequest { pattern: pattern, root: root, max_matches: 200 };
+    let r: GlobResult = glob(req, ".");
+    println!("glob " + label + ": ok=" + bstr(r.ok));
+    when r.ok == false { println!("  " + render_glob(r)); };
+    term;
+};
+
+// grep_case — run grep against the fixture root; print a summary plus the
+// rendered hits.
+defn grep_case(label: String, pattern: String, max: Int) -> Void {
+    let req: GrepRequest = GrepRequest { pattern: pattern, root: FIXTURE, max_matches: max };
+    let r: GrepResult = grep(req, ".");
+    println!("grep " + label + ": ok=" + bstr(r.ok)
+        + " n=" + (r.hits.Count#() as String)
+        + " trunc=" + bstr(r.truncated));
+    when r.ok == false { println!("  " + render_grep(r)); };
+    when r.ok && r.hits.Count#() > 0 { println!(render_grep(r)); };
+    term;
+};
+
+// grep_badroot — run grep against an explicit (bad) root.
+defn grep_badroot(label: String, pattern: String, root: String) -> Void {
+    let req: GrepRequest = GrepRequest { pattern: pattern, root: root, max_matches: 200 };
+    let r: GrepResult = grep(req, ".");
+    println!("grep " + label + ": ok=" + bstr(r.ok));
+    when r.ok == false { println!("  " + render_grep(r)); };
+    term;
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    println!("== glob ==");
+    glob_case("top-md", "*.md", 200);
+    glob_case("any-md", "**/*.md", 200);
+    glob_case("any-txt", "**/*.txt", 200);
+    glob_case("sub-star", "sub/*", 200);
+    glob_case("sub-any", "sub/**", 200);
+    glob_case("qmark", "s?b/*.txt", 200);
+    glob_case("nomatch", "*.nomatch", 200);
+    glob_case("dotdir-secret", "**/secret.txt", 200);
+    glob_case("capped", "**/*", 3);
+    glob_case("empty-pattern", "", 200);
+    glob_badroot("bad-root", "*.md", "no/such/dir");
+
+    println!("== grep ==");
+    grep_case("beta", "beta", 200);
+    grep_case("no-match", "no_such_token", 200);
+    grep_case("binary-only", "head", 200);
+    grep_case("capped", "beta", 3);
+    grep_case("empty-pattern", "", 200);
+    grep_badroot("bad-root", "beta", "no/such/dir");
+
+    done = true;
+    term;
+};
