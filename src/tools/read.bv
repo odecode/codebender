@@ -64,11 +64,12 @@ defn read_effective_cap(max_bytes: Int) [true][term > 0] -> Int {
 
 // read_window_len — the number of bytes the window returns: min(cap, total -
 // start), floored at 0. Scalar return, and a shape the word model discharges
-// (`term >= 0`, `term <= total`), so `read_bytes` can `check` the bounds and
-// the entry's postcondition is backed by a proven helper.
+// (`term >= 0`, `term <= total`, `term <= cap`), so `read_bytes` can `check`
+// every bound of the invariant and the entry's postcondition is backed by a
+// proven helper.
 defn read_window_len(total: Int, start: Int, cap: Int)
     [total >= 0 && start >= 0 && start <= total && cap > 0]
-    [term >= 0 && term <= total]
+    [term >= 0 && term <= total && term <= cap]
     -> Int
 {
     let e: Int = total;
@@ -142,9 +143,11 @@ defn read_bytes(req: ReadRequest, cwd: String)
     let cap: Int = read_effective_cap(req.max_bytes);
     check cap > 0;
     let len: Int = read_window_len(total, start, cap);
-    // The bounded-read invariant, proven here (not just stated above).
+    // The bounded-read invariant, proven here (not just stated above): the
+    // window never exceeds the file or the cap.
     check len >= 0;
     check len <= total;
+    check len <= cap;
     term read_ok(data[start:start + len], total, start + len < total);
 };
 
