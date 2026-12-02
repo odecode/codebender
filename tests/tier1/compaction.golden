@@ -1,0 +1,47 @@
+reserve200k=30000
+threshold200k=170000
+reserve100k=16000
+threshold100k=84000
+reserve128k=19200
+threshold128k=108800
+threshold16k=0
+unknown_window=200000
+default_keep=15000
+summary_floor=32000
+sig_170001_200k=true
+sig_170000_200k=false
+sig_108801_128k=true
+sig_108800_128k=false
+sig_1_16k=true
+sig_0_16k=false
+used_positive=true
+below_triggers=false
+above_triggers=true
+below_unchanged=true
+needed=true
+prefix_count=1
+summarize_count=4
+tail_count=2
+tail_verbatim=true
+merge_in_prompt=true
+prompt_has_prev_block=true
+---compacted---
+{"role":"system","text":"SYS-PROMPT"}
+{"role":"user","text":"[compaction summary]\u000aSCRIPTED-SUMMARY"}
+{"role":"user","text":"u2: now edit it"}
+{"role":"assistant","text":"a3: done","tool_calls":[]}
+---end---
+aligned_tail_head=assistant
+aligned_summarize_count=1
+shrink_share=85,70,50,35
+shrink_keep200k=170000,140000,100000,70000
+shrink_exhausted3=false shrink_exhausted4=true
+shrink_plan0=34/4/2
+shrink_plan1=28/4/2
+shrink_plan2=20/5/1
+shrink_plan3=14/5/1
+clip_shorter=true
+clip_marker=true
+drop_has_stub=true
+user_only_user=true user_only_assistant=false
+omit_empty=true
