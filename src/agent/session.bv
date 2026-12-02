@@ -1,0 +1,565 @@
+// session.bv — the transcript as durable state: append typed messages to a
+// session file as JSONL, load the file back into the same transcript (DESIGN
+// §3 "the transcript is the state", §5 the `Role`/`Message` data model).
+//
+// One message is one JSON object on one line — compact, no pretty-printing,
+// no blank lines. This is a *different* JSONL shape from `protocol.bv`'s
+// event stream (events are the wire to a front end; messages are the durable
+// session), but it reuses that module's JSON string escaping so quotes,
+// backslashes, control bytes and non-ASCII UTF-8 are encoded identically
+// across the harness.
+//
+// Wire shape (stable field names; role-specific extras):
+//
+//   {"role":"system","text":"..."}
+//   {"role":"user","text":"..."}
+//   {"role":"assistant","text":"...","tool_calls":[{"id":"...","name":"...","args":<raw>},...]}
+//   {"role":"tool","text":"...","tool_call_id":"..."}
+//
+// `args` is embedded **verbatim**: it is already JSON (DESIGN §5: "args = raw
+// JSON"), so it is spliced in rather than re-encoded. Re-encoding would reorder
+// keys and coerce numbers, and the transcript must replay exactly. On load,
+// `args` is recovered by scanning the raw line for the value (not by
+// parse-and-restringify), so an argument string round-trips byte-for-byte even
+// when it is not in a canonical form.
+//
+// Malformed-line policy: **fail the whole load**. `load_session` returns
+// `Err(<diagnostic>)` naming the 1-based line number; it never returns a
+// silently truncated transcript. A blank line, unparseable JSON, a missing or
+// unknown `role`, a non-array `tool_calls`, or an `id`/`name` that is not a
+// string is an explicit error. This is deliberate: a partial/corrupt session
+// must be visible, not quietly dropped (cf. the fail-fast rule, D4).
+//
+// Layering (DESIGN §4): L5 agent, on std/json.bv, std/os/fs.bv and
+// std/result.bv. `agent/protocol.bv` is imported only for its `json_quote`
+// escaping helper; it is a dependency leaf (std/json + std/result), so this
+// adds no cycle.
+//
+// Note on types: `Role`, `Message` and `ToolCall` are the DESIGN §5 transcript
+// model. openai.bv (L4) declares its own `ToolCall` with the same shape;
+// reconciling the two behind a shared `message.bv` is a later integration step.
+// This module owns the transcript-side types the loop persists, and a caller
+// that needs both modules renames at the seam.
+//
+// Verified on the pinned toolchain: see tests/tier1/session.bv (+ .golden).
+
+import "std/json.bv";
+import "std/result.bv";
+import "std/os/fs.bv";
+import "std/string_c.bv";
+import "./protocol.bv";
+
+// ── Data model (DESIGN.md §5) ────────────────────────────────────────────
+
+// Role — who produced a transcript message. The constructor is not the wire
+// name; `sess_role_wire` is the single mapping to the lowercase string.
+enum Role {
+    System,
+    User,
+    Assistant,
+    Tool
+};
+
+// ToolCall — one assistant-emitted tool call. `args` is the raw JSON the model
+// emitted, kept verbatim (never re-encoded) so the transcript replays exactly.
+struct ToolCall {
+    id: String;
+    name: String;
+    args: String;
+};
+
+// Message — one entry in the ordered transcript. `text` is the content
+// (system/user/assistant/tool); `tool_calls` is non-empty only for an
+// assistant turn; `tool_call_id` correlates a tool result with its call.
+struct Message {
+    role: Role;
+    text: String;
+    tool_calls: List<ToolCall>;
+    tool_call_id: String;
+};
+
+// ── Roles on the wire ────────────────────────────────────────────────────
+
+// sess_role_wire — the lowercase wire value of `r`.
+defn sess_role_wire(r: Role) [true][term::Length >= 1] -> String {
+    term match r {
+        Role.System => "system",
+        Role.User => "user",
+        Role.Assistant => "assistant",
+        Role.Tool => "tool",
+    };
+};
+
+// sess_role_from_wire — parse a wire role. An unknown spelling is an Err
+// carrying the offending value, so a corrupt line is named, never defaulted.
+defn sess_role_from_wire(s: String) [true][is_ok(term) || is_err(term)] -> Result<Role, String> {
+    when s == "system" { term Ok(Role.System); };
+    when s == "user" { term Ok(Role.User); };
+    when s == "assistant" { term Ok(Role.Assistant); };
+    when s == "tool" { term Ok(Role.Tool); };
+    term Err(s);
+};
+
+// ── Constructors ─────────────────────────────────────────────────────────
+
+// make_tool_call — an assistant tool call with verbatim `args`.
+defn make_tool_call(id: String, name: String, args: String)
+    [true][term.id == id && term.name == name && term.args == args]
+    -> ToolCall
+{
+    term ToolCall { id: id, name: name, args: args };
+};
+
+// system_msg — a system message.
+defn system_msg(text: String) [true][term.text == text] -> Message {
+    term Message { role: Role.System, text: text, tool_calls: [], tool_call_id: "" };
+};
+
+// user_msg — a user message.
+defn user_msg(text: String) [true][term.text == text] -> Message {
+    term Message { role: Role.User, text: text, tool_calls: [], tool_call_id: "" };
+};
+
+// assistant_msg — a text-only assistant message (no tool calls).
+defn assistant_msg(text: String) [true][term.text == text] -> Message {
+    term Message { role: Role.Assistant, text: text, tool_calls: [], tool_call_id: "" };
+};
+
+// assistant_calls — an assistant message carrying tool calls (text may be "").
+defn assistant_calls(text: String, calls: List<ToolCall>)
+    [true][term.text == text && term.tool_calls.Count#() == calls.Count#()]
+    -> Message
+{
+    term Message { role: Role.Assistant, text: text, tool_calls: calls, tool_call_id: "" };
+};
+
+// tool_msg — a tool result correlated to `call_id`.
+defn tool_msg(text: String, call_id: String)
+    [true][term.text == text && term.tool_call_id == call_id]
+    -> Message
+{
+    term Message { role: Role.Tool, text: text, tool_calls: [], tool_call_id: call_id };
+};
+
+// ── Encoding (message -> one JSON object) ────────────────────────────────
+
+// sess_tool_calls_json_at — fold `calls[i..n)` into `acc`, each as a compact
+// object with `id`/`name` escaped and `args` spliced verbatim.
+defn sess_tool_calls_json_at(calls: List<ToolCall>, i: Int, acc: String)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= calls.Count#() {
+        term acc + "]";
+    };
+    let sep: String = "";
+    when i > 0 {
+        sep = ",";
+    };
+    let c: ToolCall = calls[i];
+    term sess_tool_calls_json_at(calls, i + 1,
+        acc + sep + "{\"id\":" + json_quote(c.id)
+            + ",\"name\":" + json_quote(c.name)
+            + ",\"args\":" + c.args + "}");
+};
+
+// sess_tool_calls_json — the `tool_calls` array for a message (`[]` when empty).
+defn sess_tool_calls_json(calls: List<ToolCall>) [true][term::Length >= 2] -> String {
+    term sess_tool_calls_json_at(calls, 0, "[");
+};
+
+// message_line — one message as a single JSON object, no trailing newline.
+// The role-specific field is included so the shape is stable per role.
+defn message_line(m: Message) [true][term::Length >= 2] -> String {
+    let base: String = "{\"role\":" + json_quote(sess_role_wire(m.role))
+        + ",\"text\":" + json_quote(m.text);
+    term match m.role {
+        Role.System => base + "}",
+        Role.User => base + "}",
+        Role.Assistant => base + ",\"tool_calls\":" + sess_tool_calls_json(m.tool_calls) + "}",
+        Role.Tool => base + ",\"tool_call_id\":" + json_quote(m.tool_call_id) + "}",
+    };
+};
+
+// messages_to_jsonl_at — fold `ms[i..n)` into `acc`, one `message_line` and a
+// line terminator per message.
+defn messages_to_jsonl_at(ms: List<Message>, i: Int, acc: String)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= ms.Count#() {
+        term acc;
+    };
+    term messages_to_jsonl_at(ms, i + 1, acc + message_line(ms[i]) + "\n");
+};
+
+// messages_to_jsonl — the whole transcript as JSONL bytes (each message on its
+// own line, trailing newline). This is exactly what `append_messages` writes.
+defn messages_to_jsonl(ms: List<Message>) [true][term::Length >= 0] -> String {
+    term messages_to_jsonl_at(ms, 0, "");
+};
+
+// ── Append ───────────────────────────────────────────────────────────────
+
+// open(2) flags/mode for an append (O_APPEND is not declared in fs.bv).
+const SESS_O_WRONLY: Int = 1;
+const SESS_O_CREAT:  Int = 64;
+const SESS_O_APPEND: Int = 1024;
+const SESS_MODE_0644: Int = 420;
+
+// sess_write_all — short-write loop over a String's data area (base + 8).
+// Returns the byte count, or -1 on the first write error.
+defn sess_write_all(fd: Int, s: String, done: Int) [done >= 0][term >= -1] -> Int {
+    when done >= s::Length {
+        term done;
+    };
+    let n: Int = fs_write(fd, (s as Data) as Int + 8 + done, s::Length - done);
+    when n <= 0 {
+        term 0 - 1;
+    };
+    term sess_write_all(fd, s, done + n);
+};
+
+// append_line — append one line (a trailing `\n` is added) to `path`,
+// creating it if absent. Idempotent append, O_APPEND, single writer.
+defn append_line(path: String, line: String) [path != ""][term == true || term == false] -> Bool {
+    let cpath: Int = to_c_string(path);
+    let fd: Int = fs_open(cpath, SESS_O_WRONLY + SESS_O_CREAT + SESS_O_APPEND, SESS_MODE_0644);
+    Free#(cpath as Ptr);
+    when fd < 0 {
+        term false;
+    };
+    let w: Int = sess_write_all(fd, line + "\n", 0);
+    fs_close(fd);
+    term w >= 0;
+};
+
+// append_message — append one message as a JSONL record. True iff it landed.
+defn append_message(path: String, m: Message) [path != ""][term == true || term == false] -> Bool {
+    term append_line(path, message_line(m));
+};
+
+// append_messages_at — append `ms[i..n)` in order, stopping at the first
+// write failure.
+defn append_messages_at(path: String, ms: List<Message>, i: Int)
+    [path != "" && i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= ms.Count#() {
+        term true;
+    };
+    when append_line(path, message_line(ms[i])) == false {
+        term false;
+    };
+    term append_messages_at(path, ms, i + 1);
+};
+
+// append_messages — append a whole transcript in order. True iff every record
+// landed.
+defn append_messages(path: String, ms: List<Message>) [path != ""][term == true || term == false] -> Bool {
+    term append_messages_at(path, ms, 0);
+};
+
+// ── Raw-JSON scanning (recovering verbatim `args`) ───────────────────────
+//
+// The stdlib parser discards the original spelling of a value, so `args` is
+// recovered from the raw line with a small, escape- and nesting-aware scanner.
+// Only the `args` value needs this: every other field is a JSON string whose
+// encode/decode through `json_quote`/`json_parse` is exactly invertible.
+
+// sess_matches_at — does `needle` occur in `hay` at offset `at`?
+defn sess_matches_at(hay: String, needle: String, at: Int, j: Int)
+    [at >= 0 && j >= 0][term == true || term == false]
+    -> Bool
+{
+    when j >= needle::Length {
+        term true;
+    };
+    when at + j >= hay::Length {
+        term false;
+    };
+    when byte_at(hay, at + j) != byte_at(needle, j) {
+        term false;
+    };
+    term sess_matches_at(hay, needle, at, j + 1);
+};
+
+// sess_find — the first index of `needle` in `hay` at or after `from`, or -1.
+defn sess_find(hay: String, needle: String, from: Int)
+    [from >= 0 && needle::Length > 0][term >= -1 && term <= hay::Length]
+    -> Int
+{
+    when from + needle::Length > hay::Length {
+        term 0 - 1;
+    };
+    when sess_matches_at(hay, needle, from, 0) {
+        term from;
+    };
+    term sess_find(hay, needle, from + 1);
+};
+
+// sess_is_ws — a JSON insignificant whitespace byte.
+defn sess_is_ws(b: Int) [true][term == true || term == false] -> Bool {
+    term b == 32 || b == 9 || b == 10 || b == 13;
+};
+
+// sess_skip_ws — the index of the first non-whitespace byte at or after `i`.
+defn sess_skip_ws(s: String, i: Int) [i >= 0][term >= i && term <= s::Length] -> Int {
+    when i >= s::Length {
+        term i;
+    };
+    when sess_is_ws(byte_at(s, i)) {
+        term sess_skip_ws(s, i + 1);
+    };
+    term i;
+};
+
+// sess_string_end — the index one past the JSON string whose opening quote is
+// just before `i`. Escape-aware (`\X` consumes two bytes, so a `\uXXXX` run
+// advances byte by byte safely).
+defn sess_string_end(s: String, i: Int) [i >= 0][term >= i] -> Int {
+    when i >= s::Length {
+        term i;
+    };
+    let b: Int = byte_at(s, i);
+    when b == 34 {
+        term i + 1;
+    };
+    when b == 92 {
+        when i + 2 <= s::Length {
+            term sess_string_end(s, i + 2);
+        };
+        term s::Length;
+    };
+    term sess_string_end(s, i + 1);
+};
+
+// sess_nested_end — the index one past the JSON object/array whose opening
+// bracket is at `pos` (depth 0). Strings are skipped, so braces inside them do
+// not affect the nesting count.
+defn sess_nested_end(s: String, i: Int, depth: Int) [i >= 0 && depth >= 0][term >= i] -> Int {
+    when i >= s::Length {
+        term i;
+    };
+    let b: Int = byte_at(s, i);
+    when b == 34 {
+        term sess_nested_end(s, sess_string_end(s, i + 1), depth);
+    };
+    when b == 123 || b == 91 {
+        term sess_nested_end(s, i + 1, depth + 1);
+    };
+    when b == 125 || b == 93 {
+        when depth <= 1 {
+            term i + 1;
+        };
+        term sess_nested_end(s, i + 1, depth - 1);
+    };
+    term sess_nested_end(s, i + 1, depth);
+};
+
+// sess_scalar_end — the index one past a number/literal value starting at `i`
+// (runs to the next structural delimiter or whitespace).
+defn sess_scalar_end(s: String, i: Int) [i >= 0][term >= i] -> Int {
+    when i >= s::Length {
+        term i;
+    };
+    let b: Int = byte_at(s, i);
+    when b == 44 || b == 125 || b == 93 || sess_is_ws(b) {
+        term i;
+    };
+    term sess_scalar_end(s, i + 1);
+};
+
+// sess_value_end — the index one past the JSON value whose first byte is at
+// `pos`.
+defn sess_value_end(s: String, pos: Int) [pos >= 0 && pos <= s::Length][term >= pos] -> Int {
+    when pos >= s::Length {
+        term pos;
+    };
+    let b: Int = byte_at(s, pos);
+    when b == 34 {
+        term sess_string_end(s, pos + 1);
+    };
+    when b == 123 || b == 91 {
+        term sess_nested_end(s, pos, 0);
+    };
+    term sess_scalar_end(s, pos);
+};
+
+// sess_raw_args_loop — walk the `tool_calls` array starting at `i`, appending
+// each call's verbatim `args` text to `acc`. The array closes at `]`.
+defn sess_raw_args_loop(line: String, i: Int, acc: List<String>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= line::Length {
+        term acc;
+    };
+    let b: Int = byte_at(line, i);
+    when b == 93 {
+        term acc;
+    };
+    when b == 44 || b == 125 || sess_is_ws(b) {
+        term sess_raw_args_loop(line, i + 1, acc);
+    };
+    when b == 123 {
+        let a: Int = sess_find(line, "\"args\":", i + 1);
+        when a < 0 {
+            term acc;
+        };
+        let vstart: Int = sess_skip_ws(line, a + 7);
+        let vend: Int = sess_value_end(line, vstart);
+        when vend > line::Length {
+            term sess_raw_args_loop(line, line::Length, acc);
+        };
+        acc <- line[vstart:vend];
+        term sess_raw_args_loop(line, vend, acc);
+    };
+    term acc;
+};
+
+// sess_raw_args — every tool call's verbatim `args` text, in array order.
+// Empty when the line has no `tool_calls`. The marker cannot occur inside an
+// escaped string value, so the scan is unambiguous.
+defn sess_raw_args(line: String) [true][term.Count#() >= 0] -> List<String> {
+    let k: Int = sess_find(line, "\"tool_calls\":[", 0);
+    when k < 0 {
+        let empty: List<String> = [];
+        term empty;
+    };
+    term sess_raw_args_loop(line, k + 14, []);
+};
+
+// ── Parsing (one line -> Message) ────────────────────────────────────────
+
+// sess_field_value — object field `key`, or Null when absent/non-object.
+defn sess_field_value(v: JsonValue, key: String) [true][term::Length >= 0] -> JsonValue {
+    let r: Result<JsonValue, String> = json_get_value(v, key);
+    when is_ok(r) {
+        term unwrap(r);
+    };
+    term Null();
+};
+
+// sess_field_str — string field `key`, or "" when absent/null/non-string.
+defn sess_field_str(v: JsonValue, key: String) [true][term::Length >= 0] -> String {
+    let r: Result<String, String> = json_get(v, key);
+    when is_ok(r) {
+        term unwrap(r);
+    };
+    term "";
+};
+
+// sess_parse_calls_at — fold `calls[i..n)` into `acc`, taking `id`/`name` from
+// the parsed object and `args` from `raw` (same index, same order).
+defn sess_parse_calls_at(calls: JsonValue, raw: List<String>, i: Int, n: Int, acc: List<ToolCall>)
+    [i >= 0][is_ok(term) || is_err(term)]
+    -> Result<List<ToolCall>, String>
+{
+    when i >= n {
+        term Ok(acc);
+    };
+    let entry: Result<JsonValue, String> = json_get_by_index(calls, i);
+    when is_err(entry) {
+        term Err("cannot index tool_calls");
+    };
+    let call_obj: JsonValue = unwrap(entry);
+    let idr: Result<String, String> = json_get(call_obj, "id");
+    when is_err(idr) {
+        term Err("tool_call missing string id");
+    };
+    let namer: Result<String, String> = json_get(call_obj, "name");
+    when is_err(namer) {
+        term Err("tool_call missing string name");
+    };
+    acc <- ToolCall { id: unwrap(idr), name: unwrap(namer), args: raw[i] };
+    term sess_parse_calls_at(calls, raw, i + 1, n, acc);
+};
+
+// sess_parse_calls — the tool calls of an assistant line: parsed objects zipped
+// with the raw `args` texts. A non-array `tool_calls`, or a count mismatch
+// between the parsed array and the scanned args, is an explicit Err.
+defn sess_parse_calls(calls: JsonValue, raw: List<String>)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<List<ToolCall>, String>
+{
+    when json_is_array(calls) == false {
+        when raw.Count#() > 0 {
+            term Err("tool_calls is not an array");
+        };
+        let empty: List<ToolCall> = [];
+        term Ok(empty);
+    };
+    let n: Int = json_length(calls);
+    when n != raw.Count#() {
+        term Err("tool_calls/args count mismatch");
+    };
+    term sess_parse_calls_at(calls, raw, 0, n, []);
+};
+
+// sess_parse_message — parse one JSONL record into a Message. Err names the
+// reason (invalid JSON, missing/unknown role, bad tool call), which the caller
+// prefixes with the line number.
+defn sess_parse_message(line: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<Message, String>
+{
+    let parsed: Result<JsonValue, String> = json_parse(line);
+    when is_err(parsed) {
+        term Err("invalid JSON: " + unwrap_err(parsed));
+    };
+    let root: JsonValue = unwrap(parsed);
+    let role_r: Result<String, String> = json_get(root, "role");
+    when is_err(role_r) {
+        term Err("missing string field role");
+    };
+    let role: Result<Role, String> = sess_role_from_wire(unwrap(role_r));
+    when is_err(role) {
+        term Err("unknown role: " + unwrap_err(role));
+    };
+    let calls: Result<List<ToolCall>, String> = sess_parse_calls(
+        sess_field_value(root, "tool_calls"), sess_raw_args(line));
+    when is_err(calls) {
+        term Err(unwrap_err(calls));
+    };
+    term Ok(Message {
+        role: unwrap(role),
+        text: sess_field_str(root, "text"),
+        tool_calls: unwrap(calls),
+        tool_call_id: sess_field_str(root, "tool_call_id"),
+    });
+};
+
+// ── Load ─────────────────────────────────────────────────────────────────
+
+// sess_load_lines — fold `lines[i..n)` into `acc`, failing on the first blank
+// or malformed line. The error names the 1-based line number.
+defn sess_load_lines(lines: List<String>, i: Int, acc: List<Message>)
+    [i >= 0][is_ok(term) || is_err(term)]
+    -> Result<List<Message>, String>
+{
+    when i >= lines.Count#() {
+        term Ok(acc);
+    };
+    let line: String = lines[i];
+    when line::Length == 0 {
+        term Err("malformed session at line " + ((i + 1) as String) + ": blank line");
+    };
+    let m: Result<Message, String> = sess_parse_message(line);
+    when is_err(m) {
+        term Err("malformed session at line " + ((i + 1) as String) + ": " + unwrap_err(m));
+    };
+    acc <- unwrap(m);
+    term sess_load_lines(lines, i + 1, acc);
+};
+
+// load_session — read `path` back into the transcript it holds. Ok is the
+// ordered `List<Message>`; a missing/unreadable file or any malformed line is
+// an Err. Never returns a truncated transcript. An empty file is Ok([]).
+defn load_session(path: String) [true][is_ok(term) || is_err(term)] -> Result<List<Message>, String> {
+    let r: Result<List<String>, Int> = read_lines(path);
+    when is_err(r) {
+        term Err("cannot read session " + path + ": errno " + (unwrap_err(r) as String));
+    };
+    term sess_load_lines(unwrap(r), 0, []);
+};

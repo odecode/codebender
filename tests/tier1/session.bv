@@ -1,0 +1,108 @@
+// session — round-trip, golden shape, and the malformed-line policy for the
+// JSONL transcript (issue #30, DESIGN §3/§5).
+//
+// Drives the real module through the native backend: build a transcript with
+// every role (system / user / assistant-with-tool-calls / tool result /
+// text-only assistant), append it, load it back, and assert the reload equals
+// the original. Then two failure cases: an unparseable line and an unknown
+// role must both fail the load explicitly, never yield a truncated transcript.
+//
+// The `---jsonl---` block pins the exact bytes on disk (stable field names,
+// compact, `args` verbatim). Deterministic: no timings, no run id, fixed
+// `/tmp` paths.
+import "../../src/agent/session.bv";
+import "std/os/fs.bv";
+import { is_ok, is_err, unwrap, unwrap_err } from "std/result.bv";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let path: String = "/tmp/codebender-session-test.jsonl";
+    remove_file(path);
+
+    // A full turn. call_2's `args` is deliberately non-canonical (spaces,
+    // nested object, array, escaped quote, number, bool): it must survive
+    // verbatim, not be re-encoded into a canonical form.
+    let calls: List<ToolCall> = [
+        make_tool_call("call_1", "read", "{\"path\":\"src/codebender.bv\"}"),
+        make_tool_call("call_2", "grep",
+            "{\"pattern\":\"a\\\"b\",\"flags\":[\"-i\"], \"n\": 1, \"nested\":{\"x\": true}}")
+    ];
+    let ms: List<Message> = [
+        system_msg("You are a coding agent."),
+        user_msg("Read src/codebender.bv, then grep for \"fn\"."),
+        assistant_calls("I'll inspect and search.", calls),
+        tool_msg("line1\nline2", "call_1"),
+        assistant_msg("Done.")
+    ];
+
+    // 1. Append the whole transcript, then read the file as it lands on disk.
+    println!("append_ok=" + bstr(append_messages(path, ms)));
+    let raw: String = unwrap(read_file(path));
+    println!("file_exact=" + bstr(raw == messages_to_jsonl(ms)));
+
+    // 2. Load it back: same length, and re-encoding the reload equals the
+    //    original encoding (a byte-faithful round trip).
+    let loaded: Result<List<Message>, String> = load_session(path);
+    println!("load_ok=" + bstr(is_ok(loaded)));
+    let rt: List<Message> = unwrap(loaded);
+    println!("same_count=" + bstr(rt.Count#() == ms.Count#()));
+    println!("roundtrip=" + bstr(messages_to_jsonl(rt) == messages_to_jsonl(ms)));
+
+    // 3. Pin the on-disk JSONL shape.
+    println!("---jsonl---");
+    print!(raw);
+    println!("---end---");
+
+    // 4. Malformed line: unparseable JSON at line 2 fails the whole load.
+    let bad: String = "/tmp/codebender-session-bad.jsonl";
+    write_file(bad, "{\"role\":\"user\",\"text\":\"ok\"}\nnot json\n");
+    let badr: Result<List<Message>, String> = load_session(bad);
+    println!("malformed_is_err=" + bstr(is_err(badr)));
+    println!("malformed_msg=" + unwrap_err(badr));
+
+    // 5. Unknown role at line 1 fails explicitly.
+    let unk: String = "/tmp/codebender-session-unk.jsonl";
+    write_file(unk, "{\"role\":\"wizard\",\"text\":\"hi\"}\n");
+    let unkr: Result<List<Message>, String> = load_session(unk);
+    println!("unknown_role_is_err=" + bstr(is_err(unkr)));
+    println!("unknown_role_msg=" + unwrap_err(unkr));
+
+    // 6. A blank line in the middle is corruption, not an empty message.
+    let blank: String = "/tmp/codebender-session-blank.jsonl";
+    write_file(blank, "{\"role\":\"user\",\"text\":\"ok\"}\n\n{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":[]}\n");
+    let blankr: Result<List<Message>, String> = load_session(blank);
+    println!("blank_is_err=" + bstr(is_err(blankr)));
+    println!("blank_msg=" + unwrap_err(blankr));
+
+    // 7. A missing file is an Err, not an empty transcript.
+    let missing: String = "/tmp/codebender-session-none.jsonl";
+    remove_file(missing);
+    println!("missing_is_err=" + bstr(is_err(load_session(missing))));
+
+    // 8. Incremental append: `append_message` one at a time reloads the same
+    //    transcript as a batch append would.
+    let inc: String = "/tmp/codebender-session-inc.jsonl";
+    remove_file(inc);
+    append_message(inc, user_msg("first"));
+    append_message(inc, assistant_msg("second"));
+    let inc_load: Result<List<Message>, String> = load_session(inc);
+    let inc_ms: List<Message> = unwrap(inc_load);
+    println!("incremental_count=" + (inc_ms.Count#() as String)
+        + " order_ok=" + bstr(message_line(inc_ms[0]) == message_line(user_msg("first"))
+            && message_line(inc_ms[1]) == message_line(assistant_msg("second"))));
+
+    remove_file(path);
+    remove_file(bad);
+    remove_file(unk);
+    remove_file(blank);
+    remove_file(inc);
+    done = true;
+    term;
+};
