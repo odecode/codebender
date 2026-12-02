@@ -1,0 +1,4 @@
+text ok=true reply=[req_bytes=120] req_match=true calls=0 in=10 out=5
+tool ok=true text=[] calls=1
+tool call0 id=[call_1] name=[read] args=[{"z": 1, "a":"two"}]
+usage ok=true in=123 out=45
