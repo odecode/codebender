@@ -1,0 +1,248 @@
+// src/agent/prompt.bv — system prompt assembly (issue #29; DESIGN.md §3, §4 L5).
+//
+// The turn loop sends a **system prompt** that tells the model which tools
+// exist and how to call them, what the operating rules are, and what the
+// repository context is. This module assembles it from three parts:
+//
+//   (a) rules        — the fixed operating contract for the model (below);
+//   (b) tools        — a data-driven catalogue of the registered tools
+//                      (`ToolDoc`: name, one-line purpose, argument shape);
+//   (c) repo context — the nearest `AGENTS.md` walking up from cwd to the root.
+//                      A missing one is not an error: the section is omitted.
+//
+// Assembly is a pure function of `(cwd, tool set, model id)`: the same inputs
+// produce the same bytes. There are no timestamps and no absolute paths in the
+// output, so the result is golden-testable and a run is reproducible.
+//
+// The tool catalogue is the model's API contract. Each row must name the real
+// tool's real arguments — a wrong argument name is a bug the model cannot see.
+// Adding a tool is one row in `registered_tools`; `tool_catalogue` renders
+// whatever rows it is given and needs no code change.
+//
+// Layer: L5 agent (src/agent/*). Depends only on std/os/fs.bv (read the
+// discovered AGENTS.md), std/string_builder.bv (linear assembly),
+// std/result.bv (error values), and the sibling model_table.bv (per-model
+// conditioning, D4 / design-priorities.md §2.6).
+
+import { is_ok, unwrap } from "std/result.bv";
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import "std/os/fs.bv";
+import "./model_table.bv";
+
+// The walk from cwd to the filesystem root is bounded so a pathological path
+// depth can never spin the assembly. Any real checkout is far below this.
+const MAX_WALK_DEPTH: Int = 64;
+
+// ── the tool catalogue (data) ────────────────────────────────────────────
+
+// ToolDoc — one registered tool as the model sees it. `summary` is its
+// one-line purpose; `args` is the JSON argument shape its entry point accepts.
+struct ToolDoc {
+    name: String;
+    summary: String;
+    args: String;
+};
+
+// registered_tools — the six tools the harness ships (DESIGN.md §4 L5;
+// design-priorities.md §6.6: a minimal surface first). The argument names and
+// types mirror the request structs in src/tools/*.bv exactly.
+let registered_tools: List<ToolDoc> = [
+    ToolDoc {
+        name: "read",
+        summary: "Read a file's bytes (relative to cwd), bounded; page with offset.",
+        args: "{\"path\": string, \"offset\": int, \"max_bytes\": int}"
+    },
+    ToolDoc {
+        name: "write",
+        summary: "Write a file's exact bytes, creating any missing parent directories.",
+        args: "{\"path\": string, \"content\": string}"
+    },
+    ToolDoc {
+        name: "edit",
+        summary: "Replace one exact, unique old_string with new_string (str_replace).",
+        args: "{\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}"
+    },
+    ToolDoc {
+        name: "bash",
+        summary: "Run a shell command under /bin/sh, bounded by a timeout and an output cap.",
+        args: "{\"command\": string, \"timeout_ms\": int, \"max_output\": int}"
+    },
+    ToolDoc {
+        name: "glob",
+        summary: "Match file paths under a root by pattern (sorted, root-relative).",
+        args: "{\"pattern\": string, \"root\": string, \"max_matches\": int}"
+    },
+    ToolDoc {
+        name: "grep",
+        summary: "Search file contents; hits are path:line: text (substring, case-sensitive).",
+        args: "{\"pattern\": string, \"root\": string, \"max_matches\": int}"
+    }
+];
+
+// ── path helpers (kept local; no dependency on the tool modules) ─────────
+
+// prompt_is_slash — is this byte '/'?
+defn prompt_is_slash(b: Int) [true][term == true || term == false] -> Bool {
+    term b == 47;
+};
+
+// prompt_join — `dir/name`; an empty `dir` yields just `name`, and a `dir`
+// already ending in '/' is not doubled.
+defn prompt_join(dir: String, name: String) [true][term::Length >= name::Length] -> String {
+    when dir::Length == 0 { term name; };
+    when prompt_is_slash(byte_at(dir, dir::Length - 1)) { term dir + name; };
+    term dir + "/" + name;
+};
+
+// prompt_parent_dir — everything before the last '/'. Root ("/") is its own
+// parent; a bare name ("a") has no parent ("").
+defn prompt_parent_dir(path: String) [true][term::Length >= 0] -> String {
+    term prompt_parent_dir_loop(path, path::Length - 1);
+};
+
+defn prompt_parent_dir_loop(path: String, i: Int) [i >= -1][term::Length >= 0] -> String {
+    when i < 0 { term ""; };
+    when prompt_is_slash(byte_at(path, i)) {
+        when i == 0 { term "/"; };
+        term path[0:i];
+    };
+    term prompt_parent_dir_loop(path, i - 1);
+};
+
+// prompt_ends_with_nl — does `s` end in a line feed? (s must be non-empty.)
+defn prompt_ends_with_nl(s: String) [s::Length > 0][term == true || term == false] -> Bool {
+    term byte_at(s, s::Length - 1) == 10;
+};
+
+// ── AGENTS.md discovery ──────────────────────────────────────────────────
+
+// find_agents_md — the contents of the nearest `AGENTS.md` at or above `cwd`,
+// walking up to and including `ceiling` (build_system_prompt passes "/").
+// Returns "" when none is found. A missing file is not an error; an
+// unreadable candidate (e.g. a directory named AGENTS.md) is skipped. Pure:
+// it only reads.
+defn find_agents_md(cwd: String, ceiling: String) [true][term::Length >= 0] -> String {
+    term find_agents_md_loop(cwd, ceiling, 0);
+};
+
+defn find_agents_md_loop(dir: String, ceiling: String, depth: Int)
+    [depth >= 0][term::Length >= 0]
+    -> String
+{
+    when dir::Length == 0 { term ""; };
+    when depth >= MAX_WALK_DEPTH { term ""; };
+    let candidate: String = prompt_join(dir, "AGENTS.md");
+    when file_exists(candidate) {
+        let rd: Result<String, Int> = read_file(candidate);
+        when is_ok(rd) { term unwrap(rd); };
+    };
+    when dir == ceiling { term ""; };
+    when dir == "/" { term ""; };
+    term find_agents_md_loop(prompt_parent_dir(dir), ceiling, depth + 1);
+};
+
+// ── the fixed operating rules ────────────────────────────────────────────
+
+// rules_text — the fixed preamble and rules. Pure: identical bytes every run.
+// Grounded in DESIGN.md §3 (tools are the only effect; bounded everything) and
+// the edit contract (D4: exact, fail-fast). No policy beyond what the project
+// commits to.
+defn rules_text() [true][term::Length > 0] -> String {
+    let sb = new_builder();
+    sb = append_str(sb, "# codebender\n");
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, "You are codebender, a coding agent. You act on the working directory by calling tools. Text you write is shown to the user; only a tool call changes anything.\n");
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, "## Rules\n");
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, "1. Act through tools. Explain when useful, but make changes with tool calls, never by describing them.\n");
+    sb = append_str(sb, "2. Retrieve before you write. Use read, glob, and grep to see the real bytes; never guess a file's contents.\n");
+    sb = append_str(sb, "3. Edit exactly. `edit` replaces one exact, unique old_string; reproduce it byte-for-byte with enough surrounding context. If it does not match, the tool fails instead of guessing: read the error, adjust, retry. Never use line numbers.\n");
+    sb = append_str(sb, "4. Stay in scope. Paths are relative to the working directory unless absolute. Change only what the task requires.\n");
+    sb = append_str(sb, "5. Keep going until the task is done, then stop. Do not ask for confirmation when the path forward is clear.\n");
+    sb = append_str(sb, "6. Respect the bounds. Tool output and command time are capped; page large reads with offset and narrow glob/grep patterns when output is truncated.\n");
+    sb = append_str(sb, "7. Report concretely. When finished, state what changed and how you verified it.\n");
+    term sb.buffer;
+};
+
+// ── the tool catalogue renderer ──────────────────────────────────────────
+
+// tool_catalogue — the registered tools as a Markdown list: name, one-line
+// purpose, and JSON argument shape. Data-driven over `tools`.
+defn tool_catalogue(tools: List<ToolDoc>) [true][term::Length > 0] -> String {
+    let sb = new_builder();
+    sb = append_str(sb, "## Tools\n");
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, "Call one tool by name with JSON arguments matching its shape.\n");
+    sb = append_str(sb, "\n");
+    term append_tool_docs(sb, tools, 0);
+};
+
+// append_tool_docs — append one bullet per tool from index `i`; returns the
+// accumulated buffer. Recursion is the only term (one loop, no mutual
+// recursion).
+defn append_tool_docs(sb: StringBuilder, tools: List<ToolDoc>, i: Int)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= tools.Count#() { term sb.buffer; };
+    sb = append_str(sb, "- `" + tools[i].name + "` — " + tools[i].summary + "\n");
+    sb = append_str(sb, "  args: " + tools[i].args + "\n");
+    term append_tool_docs(sb, tools, i + 1);
+};
+
+// ── assembly ─────────────────────────────────────────────────────────────
+
+// append_repo_section — append the repository-context section for the
+// discovered `agents_md`, or nothing when it is empty. The content is
+// included verbatim; a final blank line is added so the next section always
+// starts cleanly whether or not the file ended with a newline.
+defn append_repo_section(sb: StringBuilder, agents_md: String)
+    [true][term.buffer::Length >= 0]
+    -> StringBuilder
+{
+    when agents_md::Length == 0 { term sb; };
+    sb = append_str(sb, "## Repository context\n");
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, "The nearest AGENTS.md at or above the working directory:\n");
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, agents_md);
+    sb = append_str(sb, "\n");
+    when prompt_ends_with_nl(agents_md) == false {
+        sb = append_str(sb, "\n");
+    };
+    term sb;
+};
+
+// assemble_system_prompt — compose rules + tool catalogue + repo context +
+// model conditioning. Pure. When `agents_md` is empty the repository section
+// is omitted entirely (no header, no stray blank lines).
+defn assemble_system_prompt(tools: List<ToolDoc>, model_id: String, agents_md: String)
+    [true][term::Length > 0]
+    -> String
+{
+    let sb = new_builder();
+    sb = append_str(sb, rules_text());
+    sb = append_str(sb, "\n");
+    sb = append_str(sb, tool_catalogue(tools));
+    sb = append_str(sb, "\n");
+    sb = append_repo_section(sb, agents_md);
+    sb = append_str(sb, "## Model conditioning\n");
+    sb = append_str(sb, "\n");
+    let meta: ModelMeta = model_meta(model_id);
+    sb = append_str(sb, "model: " + model_id + "\n");
+    sb = append_str(sb, "edit dialect: " + meta.dialect + "\n");
+    sb = append_str(sb, "edit cascade: " + meta.edit_cascade + "\n");
+    term sb.buffer;
+};
+
+// build_system_prompt — the loop's entry point: assemble the system prompt
+// for `cwd`, `tools`, and `model_id`, discovering the nearest AGENTS.md from
+// cwd up to the filesystem root. A pure function of its inputs.
+defn build_system_prompt(cwd: String, tools: List<ToolDoc>, model_id: String)
+    [true][term::Length > 0]
+    -> String
+{
+    let agents_md: String = find_agents_md(cwd, "/");
+    term assemble_system_prompt(tools, model_id, agents_md);
+};
