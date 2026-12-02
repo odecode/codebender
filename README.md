@@ -12,10 +12,17 @@ an external local relay terminates ([docs/tls-relay.md](docs/tls-relay.md)).
 
 ## Status
 
-Phase 0 complete: scaffold, toolchain pin, a compiling CLI, and a passing test.
+Phases 0–3 are complete on the pinned toolchain:
 
-See [ROADMAP.md](ROADMAP.md) for the plan and [DESIGN.md](DESIGN.md) for the
-architecture.
+- **0 — scaffold.** Toolchain pin, the `version`/`help`/`argv` CLI, and the test harness.
+- **1 — network core.** The HTTP/1.1 client and SSE framing, added upstream and consumed through the pin.
+- **2 — TLS relay.** `scripts/relay.sh` supervises an external relay; the harness speaks plain HTTP to loopback.
+- **3 — model client and event protocol.** `src/model/openai.bv` (non-streaming chat), `src/model/stream.bv` (SSE delta assembly), and the JSONL event contract `src/agent/protocol.bv`.
+
+Next is **Phase 4** — the agent loop, the tool set, and a minimal `chat`/`run`
+client. Until that lands the binary exposes only the CLI stub; the model layers
+are exercised by the test suite. See [ROADMAP.md](ROADMAP.md) for the plan and
+[DESIGN.md](DESIGN.md) for the architecture.
 
 ## Build and run
 
@@ -34,18 +41,19 @@ Toolchain paths are overridable: `BRIEVC`, `BRIEV_STDLIB_PATH`, `BRIEV_ROOT`.
 ## Layout
 
 ```
-src/            harness source (Briev)
-  codebender.bv   entry point / CLI dispatch
-  agent/          turn loop, session, prompt, protocol
-  model/          model client, SSE, streaming assembly
-  net/            http client, sse framing, dns (optional)
-  tools/          read, write, edit, bash, glob, grep
-  util/           bytes, hex, base64, bigint
-tests/          *.bv tests with .golden stdout pins
-scripts/        build / test / pin-check (bash plumbing)
-docs/           stdlib gaps and supporting notes
-toolchain.toml  pinned Briev compiler revision
+src/
+  codebender.bv     entry point / CLI dispatch
+  agent/            event protocol, audit log, bounded execution, model table
+  model/            OpenAI-compatible client, streaming (SSE) assembly
+  tools/            edit (str_replace, exact + fail-fast)
+tests/tier1/        *.bv tests with .golden stdout pins
+scripts/            build / test / pin-check / relay (bash plumbing)
+docs/               design notes, stdlib gaps, the upstream-bug process
+toolchain.toml      pinned Briev compiler revision
 ```
+
+Transport — the HTTP/1.1 client and SSE framing — is Briev **stdlib**, consumed
+through the pin, not vendored under `src/` (see Principle).
 
 ## Principle
 
