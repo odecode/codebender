@@ -1,9 +1,25 @@
 // codebender — a coding agent harness written in Briev.
 //
-// Phase 0: prove the toolchain, the CLI surface and the test harness.
-// Subcommands: version, help, argv.
+// Subcommands:
+//   version                         print the version
+//   help                            print usage
+//   argv                            echo raw argv (debug)
+//   run --prompt <text> [--raw]     one turn, events as readable text (--raw: JSONL)
+//   chat [--raw]                    one turn per stdin line
+//
+// `run` and `chat` are the minimal client (issue #33): they parse their
+// arguments (src/client.bv), drive one turn of the loop (src/agent/loop.bv)
+// against a live model or a scripted source (`--scripted <path>`), and render
+// the resulting protocol events (src/agent/render.bv). The live endpoint is
+// configured by environment (client.bv) and the relay is supervised externally
+// (D9). `serve` is out of scope.
 
 import "std/cli.bv";
+import "std/result.bv";
+import "std/os/fs.bv";
+import "./client.bv";
+import "./agent/model_source.bv";
+import "./agent/render.bv";
 
 let done: Bool = false;
 
@@ -12,6 +28,8 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
     when cmd == "version" { term true; };
     when cmd == "help" { term true; };
     when cmd == "argv" { term true; };
+    when cmd == "run" { term true; };
+    when cmd == "chat" { term true; };
     term false;
 };
 
@@ -22,6 +40,8 @@ defn print_help() -> Void {
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
+    println!("  run        one turn: run --prompt <text> [--raw] [--session <path>] [--model <id>] [--scripted <path>]");
+    println!("  chat       interactive: one turn per stdin line [--raw] [--session <path>] [--model <id>] [--scripted <path>]");
     term;
 };
 
@@ -34,6 +54,123 @@ defn print_argv_from(i: Int) [i >= 0][true] -> Void {
     print_argv_from(i + 1);
 };
 
+// collect_args_from — argv[i..arg_count) as a list.
+defn collect_args_from(i: Int, acc: List<String>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= arg_count() { term acc; };
+    acc <- arg(i);
+    term collect_args_from(i + 1, acc);
+};
+
+// collect_args — the argv tail from the subcommand onward (argv[0] is the
+// program name, so the list begins at index 1 and carries the subcommand).
+defn collect_args() [true][term.Count#() >= 0] -> List<String> {
+    term collect_args_from(1, []);
+};
+
+// emit_events — write the event stream: raw JSONL when `raw`, readable lines
+// otherwise. The one place the two renderers are chosen.
+defn emit_events(evs: List<Event>, raw: Bool) -> Void {
+    when raw {
+        print!(render_raw(evs));
+        term;
+    };
+    print!(render_events(evs));
+    term;
+};
+
+// run_command — the `run` subcommand: parse, run one turn, emit.
+defn run_command() -> Void {
+    let args: List<String> = collect_args();
+    let pr: Result<ClientRequest, String> = parse_args(args, default_client_defaults());
+    when is_err(pr) {
+        println!("error: " + unwrap_err(pr));
+        term;
+    };
+    let req: ClientRequest = unwrap(pr);
+    // The parser rejects these (they are dead in practice), but restating them
+    // as guards is how the contract checker learns the loop's preconditions.
+    when req.max_steps <= 0 {
+        println!("error: --max-steps must be positive");
+        term;
+    };
+    when req.session_path == "" {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    when req.wire_path == "" {
+        println!("error: --wire must be non-empty");
+        term;
+    };
+
+    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    when req.scripted_path::Length > 0 {
+        let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
+        when is_err(sr) {
+            println!("error: " + unwrap_err(sr));
+            term;
+        };
+        source = ModelSource.Scripted(unwrap(sr));
+    };
+
+    let tr: TurnResult = run_source(req, source);
+    emit_events(tr.events, req.raw);
+    term;
+};
+
+// chat_command — the `chat` subcommand: parse, read stdin lines, run a turn
+// per line, emit the combined stream.
+defn chat_command() -> Void {
+    let args: List<String> = collect_args();
+    let pr: Result<ClientRequest, String> = parse_args(args, default_client_defaults());
+    when is_err(pr) {
+        println!("error: " + unwrap_err(pr));
+        term;
+    };
+    let req: ClientRequest = unwrap(pr);
+    // The parser rejects these (they are dead in practice), but restating them
+    // as guards is how the contract checker learns the loop's preconditions.
+    when req.max_steps <= 0 {
+        println!("error: --max-steps must be positive");
+        term;
+    };
+    when req.session_path == "" {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    when req.wire_path == "" {
+        println!("error: --wire must be non-empty");
+        term;
+    };
+
+    // `/dev/stdin` is the stdlib's whole-stdin read: a minimal client batches
+    // the input lines, then runs a turn per line (no per-line streaming read).
+    let linesr: Result<List<String>, Int> = read_lines("/dev/stdin");
+    when is_err(linesr) {
+        println!("error: cannot read stdin (errno " + (unwrap_err(linesr) as String) + ")");
+        term;
+    };
+    let lines: List<String> = unwrap(linesr);
+
+    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let bodies: List<String> = [];
+    when req.scripted_path::Length > 0 {
+        let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
+        when is_err(sr) {
+            println!("error: " + unwrap_err(sr));
+            term;
+        };
+        bodies = unwrap(sr);
+        source = ModelSource.Scripted(bodies);
+    };
+
+    let cr: ChatResult = chat_lines(req, source, bodies, lines);
+    emit_events(cr.events, req.raw);
+    term;
+};
+
 node main [done == false][done == true] {
     let cmd: String = entry_cmd();
     when cmd == "version" {
@@ -41,6 +178,12 @@ node main [done == false][done == true] {
     };
     when cmd == "argv" {
         print_argv_from(0);
+    };
+    when cmd == "run" {
+        run_command();
+    };
+    when cmd == "chat" {
+        chat_command();
     };
     when cmd == "help" || is_known(cmd) == false {
         print_help();

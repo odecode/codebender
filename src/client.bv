@@ -1,0 +1,406 @@
+// client.bv — the minimal client core for `codebender run` / `chat` (issue #33).
+//
+// The CLI dispatch lives in src/codebender.bv; this module owns the parts that
+// are worth testing on their own and that must stay a pure function of their
+// inputs:
+//
+//   * argument parsing         parse_args / parse_run_args  (pure)
+//   * one scripted/live turn   run_source                   (calls the loop)
+//   * a chat session           chat_lines                   (a turn per line)
+//   * the offline model seam   load_scripted                (JSONL of SSE bodies)
+//
+// The turn loop (src/agent/loop.bv) returns its protocol events as a
+// `List<Event>`; it never writes to stdout. The client renders them (see
+// src/agent/render.bv). This split is what makes an offline golden possible:
+// a test drives `run_source` with a `ModelSource.Scripted(...)` and pins the
+// rendered bytes with no network, no relay and no key.
+//
+// The live source is configured by environment, never by the harness managing
+// anything (D9): `live_endpoint` reads the loopback relay target and
+// `live_key` the bearer token. The relay itself is supervised by
+// scripts/relay.sh.
+//
+// Offline seam. `run` and `chat` accept `--scripted <path>`: a JSONL file whose
+// every line is one JSON string holding a raw SSE response body, consumed one
+// body per model call. This lets the compiled binary replay a scripted turn
+// deterministically, without a network — the same seam the offline golden uses
+// in memory. `--scripted` also turns off the live endpoint entirely.
+//
+// Layering (DESIGN.md §4): L6 interface, on L5 agent (loop, protocol, prompt,
+// model_source, session) and L4 model (openai, for `ChatEndpoint`). It owns no
+// loop policy; the loop stays the only place a turn is executed.
+
+import "std/result.bv";
+import "std/env.bv";
+import "std/json.bv";
+import "std/os/fs.bv";
+import "./model/openai.bv";
+import "./agent/loop.bv";
+import "./agent/protocol.bv";
+import "./agent/prompt.bv";
+import "./agent/session.bv";
+import "./agent/model_source.bv";
+
+// ── option types ─────────────────────────────────────────────────────────
+
+// ClientDefaults — where each option falls when `--flag` is absent. `cwd` is
+// the working directory a turn acts in; the session/wire paths are fixed /tmp
+// paths (override with `--session` / `--wire`).
+struct ClientDefaults {
+    cwd: String;
+    model_id: String;
+    session_path: String;
+    wire_path: String;
+    max_steps: Int;
+};
+
+// ClientRequest — the fully parsed invocation. `scripted_path` is "" for a live
+// run; non-empty selects the offline scripted source (`load_scripted`).
+struct ClientRequest {
+    cwd: String;
+    subcommand: String;
+    prompt: String;
+    raw: Bool;
+    session_path: String;
+    wire_path: String;
+    model_id: String;
+    scripted_path: String;
+    max_steps: Int;
+};
+
+// ChatResult — a whole chat session folded to a settled state: the transcript
+// after the last line, every event produced (in order), how many turns ran, and
+// whether the session stopped early on a model/transport error.
+struct ChatResult {
+    ok: Bool;
+    messages: List<Message>;
+    events: List<Event>;
+    turns: Int;
+};
+
+// ── environment-configured live source ───────────────────────────────────
+
+// env_or — `key` from the environment, or `def` when it is unset or empty.
+defn env_or(key: String, def: String) [true][term::Length >= 0] -> String {
+    let v: String = get_env(key);
+    when v::Length == 0 { term def; };
+    term v;
+};
+
+// default_model_id — the model a turn uses when `--model` is absent.
+defn default_model_id() [true][term::Length > 0] -> String {
+    term "openrouter/deepseek/deepseek-v4.1-flash";
+};
+
+// live_port — the loopback relay port (CODEBENDER_RELAY_PORT, default 8443).
+defn live_port() [true][term >= 0] -> Int {
+    term str_to_int(env_or("CODEBENDER_RELAY_PORT", "8443"));
+};
+
+// live_connect_host — the TCP target (CODEBENDER_CONNECT_HOST, default
+// 127.0.0.1: the relay, or a local model's host).
+defn live_connect_host() [true][term::Length > 0] -> String {
+    term env_or("CODEBENDER_CONNECT_HOST", "127.0.0.1");
+};
+
+// live_host — the provider's own Host header (CODEBENDER_HOST, default
+// openrouter.ai). The relay is a transparent pipe and does not rewrite it.
+defn live_host() [true][term::Length > 0] -> String {
+    term env_or("CODEBENDER_HOST", "openrouter.ai");
+};
+
+// live_path — the chat-completions request target (CODEBENDER_PATH, default
+// OpenRouter's /api/v1/chat/completions).
+defn live_path() [true][term::Length > 0] -> String {
+    term env_or("CODEBENDER_PATH", "/api/v1/chat/completions");
+};
+
+// live_key — the bearer token (CODEBENDER_API_KEY); "" disables the
+// Authorization header, which a local model server needs none of.
+defn live_key() [true][term::Length >= 0] -> String {
+    term get_env("CODEBENDER_API_KEY");
+};
+
+// live_endpoint — the `ChatEndpoint` assembled from the environment (D7/D9).
+defn live_endpoint()
+    [true]
+    [term.host_header::Length > 0 && term.path::Length > 0 && term.port >= 0]
+    -> ChatEndpoint
+{
+    term ChatEndpoint {
+        connect_host: live_connect_host(),
+        port: live_port(),
+        host_header: live_host(),
+        path: live_path(),
+    };
+};
+
+// ── defaults ─────────────────────────────────────────────────────────────
+
+// default_client_defaults — the options for a bare `codebender run` / `chat`.
+defn default_client_defaults()
+    [true]
+    [term.max_steps > 0 && term.model_id::Length > 0
+        && term.session_path::Length > 0 && term.wire_path::Length > 0]
+    -> ClientDefaults
+{
+    term ClientDefaults {
+        cwd: ".",
+        model_id: default_model_id(),
+        session_path: "/tmp/codebender-session.jsonl",
+        wire_path: "/tmp/codebender-wire.jsonl",
+        max_steps: default_max_steps(),
+    };
+};
+
+// ── argument parsing (pure) ──────────────────────────────────────────────
+//
+// `args` is the argv tail that begins with the subcommand: `["run",
+// "--prompt", "hi", ...]`. Parsing is total and pure; every failure is an Err
+// with a message naming the offending token, never a silent default.
+
+// parse_run_args — parse `args[i..n)`, threading the recognised option values.
+// `sub` is the subcommand (args[0]). A value-taking flag at the end of argv is
+// an explicit Err, not an empty value.
+defn parse_run_args(args: List<String>, i: Int, sub: String, prompt: String,
+                    raw: Bool, session_path: String, wire_path: String,
+                    model_id: String, scripted_path: String, max_steps: Int)
+    [i >= 0]
+    [is_ok(term) || is_err(term)]
+    -> Result<ClientRequest, String>
+{
+    when i >= args.Count#() {
+        when sub == "run" && prompt::Length == 0 {
+            term Err("run requires --prompt <text>");
+        };
+        when max_steps <= 0 {
+            term Err("--max-steps must be positive");
+        };
+        when session_path::Length == 0 {
+            term Err("--session must be non-empty");
+        };
+        when wire_path::Length == 0 {
+            term Err("--wire must be non-empty");
+        };
+        term Ok(ClientRequest {
+            cwd: "",
+            subcommand: sub,
+            prompt: prompt,
+            raw: raw,
+            session_path: session_path,
+            wire_path: wire_path,
+            model_id: model_id,
+            scripted_path: scripted_path,
+            max_steps: max_steps,
+        });
+    };
+    let a: String = args[i];
+    when a == "--raw" {
+        term parse_run_args(args, i + 1, sub, prompt, true, session_path, wire_path,
+            model_id, scripted_path, max_steps);
+    };
+    when a == "--prompt" {
+        when i + 1 >= args.Count#() { term Err("--prompt requires a value"); };
+        term parse_run_args(args, i + 2, sub, args[i + 1], raw, session_path, wire_path,
+            model_id, scripted_path, max_steps);
+    };
+    when a == "--session" {
+        when i + 1 >= args.Count#() { term Err("--session requires a value"); };
+        term parse_run_args(args, i + 2, sub, prompt, raw, args[i + 1], wire_path,
+            model_id, scripted_path, max_steps);
+    };
+    when a == "--wire" {
+        when i + 1 >= args.Count#() { term Err("--wire requires a value"); };
+        term parse_run_args(args, i + 2, sub, prompt, raw, session_path, args[i + 1],
+            model_id, scripted_path, max_steps);
+    };
+    when a == "--model" {
+        when i + 1 >= args.Count#() { term Err("--model requires a value"); };
+        term parse_run_args(args, i + 2, sub, prompt, raw, session_path, wire_path,
+            args[i + 1], scripted_path, max_steps);
+    };
+    when a == "--scripted" {
+        when i + 1 >= args.Count#() { term Err("--scripted requires a value"); };
+        term parse_run_args(args, i + 2, sub, prompt, raw, session_path, wire_path,
+            model_id, args[i + 1], max_steps);
+    };
+    when a == "--max-steps" {
+        when i + 1 >= args.Count#() { term Err("--max-steps requires a value"); };
+        term parse_run_args(args, i + 2, sub, prompt, raw, session_path, wire_path,
+            model_id, scripted_path, str_to_int(args[i + 1]));
+    };
+    term Err("unknown argument: " + a);
+};
+
+// parse_args — parse a subcommand invocation against `defaults`. `args` must
+// begin with the subcommand (`run` or `chat`); anything else is an Err. `cwd`
+// is not a flag: it is taken from `defaults` (the process working directory).
+defn parse_args(args: List<String>, defaults: ClientDefaults)
+    [true]
+    [is_ok(term) || is_err(term)]
+    -> Result<ClientRequest, String>
+{
+    when args.Count#() == 0 {
+        term Err("no subcommand");
+    };
+    let sub: String = args[0];
+    when sub != "run" && sub != "chat" {
+        term Err("unknown subcommand: " + sub);
+    };
+    let pr: Result<ClientRequest, String> = parse_run_args(args, 1, sub, "", false,
+        defaults.session_path, defaults.wire_path, defaults.model_id, "",
+        defaults.max_steps);
+    when is_err(pr) { term pr; };
+    // `cwd` is a property of the invocation, not of argv, so fold it in here.
+    let r: ClientRequest = unwrap(pr);
+    term Ok(ClientRequest {
+        cwd: defaults.cwd,
+        subcommand: r.subcommand,
+        prompt: r.prompt,
+        raw: r.raw,
+        session_path: r.session_path,
+        wire_path: r.wire_path,
+        model_id: r.model_id,
+        scripted_path: r.scripted_path,
+        max_steps: r.max_steps,
+    });
+};
+
+// ── the scripted file seam ───────────────────────────────────────────────
+
+// load_scripted_at — fold `lines[i..n)` into `acc`, decoding each non-empty
+// line as one JSON string (a raw SSE body). Err names the 1-based line.
+defn load_scripted_at(lines: List<String>, i: Int, acc: List<String>)
+    [i >= 0]
+    [is_ok(term) || is_err(term)]
+    -> Result<List<String>, String>
+{
+    when i >= lines.Count#() { term Ok(acc); };
+    let line: String = lines[i];
+    when line::Length == 0 {
+        term load_scripted_at(lines, i + 1, acc);
+    };
+    let p: Result<JsonValue, String> = json_parse(line);
+    when is_err(p) {
+        term Err("scripted line " + ((i + 1) as String) + " is not JSON: " + unwrap_err(p));
+    };
+    let body: String = match unwrap(p) {
+        StrVal(s) => s,
+        _ => "",
+    };
+    when body::Length == 0 {
+        term Err("scripted line " + ((i + 1) as String) + " must be a JSON string");
+    };
+    acc <- body;
+    term load_scripted_at(lines, i + 1, acc);
+};
+
+// load_scripted — read `path` as JSONL, one JSON string per line (each an SSE
+// response body). A missing/unreadable file or a malformed line is an Err.
+defn load_scripted(path: String)
+    [path::Length > 0]
+    [is_ok(term) || is_err(term)]
+    -> Result<List<String>, String>
+{
+    let r: Result<List<String>, Int> = read_lines(path);
+    when is_err(r) {
+        term Err("cannot read scripted file " + path + ": errno " + (unwrap_err(r) as String));
+    };
+    term load_scripted_at(unwrap(r), 0, []);
+};
+
+// ── one turn ─────────────────────────────────────────────────────────────
+
+// run_source — run one turn against `source` (live or scripted) and return the
+// settled `TurnResult`. The transcript is persisted by the loop.
+defn run_source(req: ClientRequest, source: ModelSource)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.steps >= 0]
+    -> TurnResult
+{
+    let cfg: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
+        source, req.session_path, req.wire_path, req.max_steps);
+    term run_turn(cfg, [], req.prompt);
+};
+
+// ── a chat session ───────────────────────────────────────────────────────
+
+// append_events_from — append `src[i..n)` onto `dst`.
+defn append_events_from(dst: List<Event>, src: List<Event>, i: Int)
+    [i >= 0][term.Count#() >= dst.Count#()]
+    -> List<Event>
+{
+    when i >= src.Count#() { term dst; };
+    dst <- src[i];
+    term append_events_from(dst, src, i + 1);
+};
+
+// append_events — `dst` followed by every event of `src`, in order.
+defn append_events(dst: List<Event>, src: List<Event>)
+    [true][term.Count#() >= dst.Count#()]
+    -> List<Event>
+{
+    term append_events_from(dst, src, 0);
+};
+
+// slice_str_from — `xs[i..n)` as a fresh list.
+defn slice_str_from(xs: List<String>, i: Int, acc: List<String>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= xs.Count#() { term acc; };
+    acc <- xs[i];
+    term slice_str_from(xs, i + 1, acc);
+};
+
+// slice_from — the tail of `xs` from index `i`. Used to advance the scripted
+// cursor across chat turns (each turn re-indexes its `ModelSource.Scripted`
+// from 0, so the consumed prefix is dropped). An `i` past the end yields [].
+defn slice_from(xs: List<String>, i: Int)
+    [i >= 0]
+    [term.Count#() <= xs.Count#()]
+    -> List<String>
+{
+    term slice_str_from(xs, i, []);
+};
+
+// chat_lines_at — run one turn per line from `lines[i..n)`, threading the
+// transcript and accumulating every event. `consumed` is how many scripted
+// bodies earlier turns used. A failed turn stops the session with `ok=false`;
+// its events are still returned.
+defn chat_lines_at(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                   lines: List<String>, i: Int, consumed: Int,
+                   history: List<Message>, events: List<Event>)
+    [i >= 0 && consumed >= 0
+        && req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0]
+    -> ChatResult
+{
+    when i >= lines.Count#() {
+        term ChatResult { ok: true, messages: history, events: events, turns: i };
+    };
+    // The scripted cursor is per-source; a live source ignores it.
+    let turn_src: ModelSource = source;
+    when req.scripted_path != "" {
+        turn_src = ModelSource.Scripted(slice_from(bodies, consumed));
+    };
+    let cfg: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
+        turn_src, req.session_path, req.wire_path, req.max_steps);
+    let tr: TurnResult = run_turn(cfg, history, lines[i]);
+    let evs2: List<Event> = append_events(events, tr.events);
+    when tr.ok == false {
+        term ChatResult { ok: false, messages: tr.messages, events: evs2, turns: i + 1 };
+    };
+    term chat_lines_at(req, source, bodies, lines, i + 1, consumed + tr.steps,
+        tr.messages, evs2);
+};
+
+// chat_lines — run the whole stdin session: one turn per line, in order.
+defn chat_lines(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                lines: List<String>)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0]
+    -> ChatResult
+{
+    term chat_lines_at(req, source, bodies, lines, 0, 0, [], []);
+};
