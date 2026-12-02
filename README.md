@@ -12,17 +12,17 @@ an external local relay terminates ([docs/tls-relay.md](docs/tls-relay.md)).
 
 ## Status
 
-Phases 0–3 are complete on the pinned toolchain:
+Phases 0–3 are complete on the pinned toolchain; Phase 4 (the agent loop and
+the minimal client) has landed on the `cb-32-loop` / `cb-33-cli` stack:
 
 - **0 — scaffold.** Toolchain pin, the `version`/`help`/`argv` CLI, and the test harness.
 - **1 — network core.** The HTTP/1.1 client and SSE framing, added upstream and consumed through the pin.
 - **2 — TLS relay.** `scripts/relay.sh` supervises an external relay; the harness speaks plain HTTP to loopback.
 - **3 — model client and event protocol.** `src/model/openai.bv` (non-streaming chat), `src/model/stream.bv` (SSE delta assembly), and the JSONL event contract `src/agent/protocol.bv`.
+- **4 — agent loop and minimal client.** `src/agent/loop.bv` (the turn loop), the six tools, prompt assembly, session persistence, and the `run` / `chat` client (`src/client.bv`, `src/agent/render.bv`). Events render as readable text; `--raw` emits the JSONL unchanged.
 
-Next is **Phase 4** — the agent loop, the tool set, and a minimal `chat`/`run`
-client. Until that lands the binary exposes only the CLI stub; the model layers
-are exercised by the test suite. See [ROADMAP.md](ROADMAP.md) for the plan and
-[DESIGN.md](DESIGN.md) for the architecture.
+Next is **Phase 5** — the interactive TUI. See [ROADMAP.md](ROADMAP.md) for the
+plan and [DESIGN.md](DESIGN.md) for the architecture.
 
 ## Build and run
 
@@ -31,6 +31,15 @@ are exercised by the test suite. See [ROADMAP.md](ROADMAP.md) for the plan and
 scripts/build.sh
 ./build/codebender version
 ./build/codebender help
+
+# One turn against a live model (needs the TLS relay; see docs/tls-relay.md).
+./build/codebender run --prompt "explain src/agent/loop.bv"
+
+# Raw JSONL for scripts.
+./build/codebender run --prompt "..." --raw
+
+# Interactive: one turn per stdin line.
+./build/codebender chat
 
 # Tests
 scripts/test.sh

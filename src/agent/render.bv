@@ -1,0 +1,85 @@
+// render.bv — render protocol.bv events as human-readable text (issue #33).
+//
+// The event stream (src/agent/protocol.bv) is the machine contract between the
+// harness core and every front end. `codebender run` / `chat` are one such front
+// end; a script is another. This module is the human half:
+//
+//   render_event(e)   one event   -> one readable line (no trailing newline)
+//   render_events(evs) a stream   -> readable lines, each newline-terminated
+//   render_raw(evs)    a stream   -> the JSONL unchanged, byte-for-byte
+//
+// Rendering is a PURE FUNCTION OF THE EVENT STREAM: no timestamps, no host
+// paths, no run ids, no terminal width. The same events always render the same
+// bytes, so the output is golden-testable (tests/tier1/cli_run.bv). The raw
+// path is deliberately the identity on `event_line` — a script consuming
+// `--raw` sees exactly what the protocol serializes, never a re-encoding.
+//
+// The readable shape, one marker per event type:
+//
+//   [assistant] <text>
+//   [tool] <name> <args JSON>
+//   [result ok] <output>      ([result error] on ok=false)
+//   [turn_end] <reason> in=<n> out=<n>
+//   [error] <message>
+//
+// An assistant delta is the model's own prose, but it still carries a marker so
+// the stream stays unambiguous when prose and tool traffic interleave. A tool
+// result's output may span several lines (a read's bytes); it is emitted
+// verbatim after the marker rather than quoted, which is what makes the output
+// readable.
+//
+// Layering (DESIGN.md §4): L6 interface, on L5 agent (protocol.bv) only. It
+// owns no policy and reaches no model, tool, or filesystem.
+
+import "./protocol.bv";
+
+// rnd_result_word — the readable word for a tool result's `ok`.
+defn rnd_result_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
+    when ok { term "ok"; };
+    term "error";
+};
+
+// render_event — one protocol event as one readable line, no trailing newline.
+// A pure total function of the event: same event, same bytes.
+defn render_event(e: Event) [true][term::Length >= 0] -> String {
+    term match e {
+        AssistantDelta(text) => "[assistant] " + text,
+        ToolCall(id, name, args) => "[tool] " + name + " " + args,
+        ToolResult(id, ok, body) => "[result " + rnd_result_word(ok) + "] " + body,
+        TurnEnd(reason, tin, tout) => "[turn_end] " + reason
+            + " in=" + (tin as String) + " out=" + (tout as String),
+        ErrorEvent(message) => "[error] " + message,
+    };
+};
+
+// render_events_at — fold `evs[i..n)` into `acc`, one rendered line and a line
+// terminator per event.
+defn render_events_at(evs: List<Event>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= evs.Count#() { term acc; };
+    term render_events_at(evs, i + 1, acc + render_event(evs[i]) + "\n");
+};
+
+// render_events — the whole event stream as readable text (each event on its
+// own line, trailing newline).
+defn render_events(evs: List<Event>) [true][term::Length >= 0] -> String {
+    term render_events_at(evs, 0, "");
+};
+
+// render_raw_at — fold `evs[i..n)` into `acc`, appending each `event_line`
+// verbatim (the identity on the protocol's own JSONL encoding).
+defn render_raw_at(evs: List<Event>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= evs.Count#() { term acc; };
+    term render_raw_at(evs, i + 1, acc + event_line(evs[i]));
+};
+
+// render_raw — the JSONL event stream unchanged, for scripts. Byte-for-byte
+// equal to concatenating `event_line` over the stream.
+defn render_raw(evs: List<Event>) [true][term::Length >= 0] -> String {
+    term render_raw_at(evs, 0, "");
+};

@@ -1,0 +1,249 @@
+// cli_run — Phase 4 acceptance for the minimal client (issue #33).
+//
+// `codebender run` / `chat` (src/codebender.bv) are the front end over the turn
+// loop: they parse arguments (src/client.bv), run a turn, and render the
+// protocol events (src/agent/render.bv). This fixture proves the client core
+// end to end on the native backend, offline and deterministic:
+//
+//   1. argument parsing is pure and total: recognised flags land in the
+//      parsed request, and a missing `--prompt` for `run` is an explicit Err;
+//   2. a scripted turn (the loop's `ModelSource.Scripted` over canned SSE) is
+//      rendered as readable text and pinned by cli_run.golden — including a
+//      real `read` tool call whose result is the fixture AGENTS.md;
+//   3. raw mode emits the JSONL unchanged: `render_raw(evs)` is byte-for-byte
+//      equal to concatenating `event_line` over the same events;
+//   4. `chat` runs one turn per stdin line, threading the transcript, and its
+//      per-line handling is rendered and pinned.
+//
+// There is deliberately no interpreter `test` block: `brievc test`'s typed path
+// skips desugar::rewrite_enum_variant_access, so any test block in a file whose
+// closure contains a qualified imported-enum construction — as this file's
+// `ModelSource.Scripted(...)` and `protocol.Event` values are — fails to compile
+// with "undefined variable 'Event'" (Randozart/briev-lang#207). `brievc
+// build`/`check`/native-test are unaffected, so the native golden exercises the
+// client without it.
+//
+// Deterministic and hermetic: the fixture repo (with its committed AGENTS.md)
+// supplies the working directory, the session/wire artifacts live at fixed /tmp
+// paths and are removed before and after, and no timings, run ids or network
+// output are printed. The fixture root is addressed repo-relative because the
+// test binary runs from the repository root (scripts/test.sh).
+
+import "../../src/client.bv";
+import "../../src/agent/render.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "std/result.bv";
+import "std/os/fs.bv";
+
+// CT_MODEL — the model id every scripted turn is configured with. It only
+// conditions the system prompt, which the renderer never prints.
+const CT_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+
+// CT_CWD — the fixture repo (holds AGENTS.md, read by the scripted tool call).
+const CT_CWD: String = "tests/fixtures/loop/repo";
+
+const CT_SESSION: String = "/tmp/codebender-cli-run-session.jsonl";
+const CT_WIRE: String = "/tmp/codebender-cli-run-wire.jsonl";
+const CT_CHAT_SESSION: String = "/tmp/codebender-cli-chat-session.jsonl";
+const CT_CHAT_WIRE: String = "/tmp/codebender-cli-chat-wire.jsonl";
+
+// ── scripted SSE builders (the framing src/model/stream.bv settles) ──────
+
+// ct_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn ct_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// ct_text — a content-only delta.
+defn ct_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// ct_tool_open — the FIRST fragment of tool call `index`: id, type, name.
+defn ct_tool_open(index: Int, id: String, name: String)
+    [index >= 0][term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// ct_tool_args — a LATER fragment of tool call `index`: an arguments piece.
+defn ct_tool_args(index: Int, piece: String)
+    [index >= 0][term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// ct_finish — the terminal choice: empty delta, a `finish_reason`.
+defn ct_finish(reason: String) [true][term::Length >= reason::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// ct_usage — an extra chunk carrying token usage and no choice.
+defn ct_usage(uin: Int, uout: Int) [uin >= 0 && uout >= 0][term::Length >= 0] -> String {
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// ct_read_body — one SSE reply that calls `read` with exact args.
+defn ct_read_body(path: String) [path::Length > 0][term::Length >= 0] -> String {
+    let args: String = "{\"path\":" + json_quote(path) + "}";
+    term ct_sse(ct_tool_open(0, "call_r", "read"))
+        + ct_sse(ct_tool_args(0, args))
+        + ct_sse(ct_finish("tool_calls"))
+        + ct_sse(ct_usage(6, 2))
+        + ct_sse("[DONE]");
+};
+
+// ct_text_body — one SSE reply that is text-only and stops.
+defn ct_text_body(msg: String, uin: Int, uout: Int)
+    [uin >= 0 && uout >= 0]
+    [term::Length >= msg::Length]
+    -> String
+{
+    term ct_sse(ct_text(msg)) + ct_sse(ct_finish("stop"))
+        + ct_sse(ct_usage(uin, uout)) + ct_sse("[DONE]");
+};
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+// ct_bool — Bool -> "true"/"false" for the golden lines.
+defn ct_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// ct_raw_at — fold `evs[i..n)` into `acc`, appending each `event_line`.
+defn ct_raw_at(evs: List<Event>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= evs.Count#() { term acc; };
+    term ct_raw_at(evs, i + 1, acc + event_line(evs[i]));
+};
+
+// ct_raw — the reference JSONL for `evs` (what `--raw` must reproduce).
+defn ct_raw(evs: List<Event>) [true][term::Length >= 0] -> String {
+    term ct_raw_at(evs, 0, "");
+};
+
+// ct_defaults — the defaults for the scripted fixtures. `cwd` is the fixture
+// repo; session/wire are the fixed media-cleaned /tmp paths.
+defn ct_defaults()
+    [true]
+    [term.max_steps > 0 && term.session_path::Length > 0]
+    -> ClientDefaults
+{
+    term ClientDefaults {
+        cwd: CT_CWD,
+        model_id: CT_MODEL,
+        session_path: CT_SESSION,
+        wire_path: CT_WIRE,
+        max_steps: 8,
+    };
+};
+
+// ct_req — a ClientRequest for one scripted turn over `bodies`.
+defn ct_req(sub: String, prompt: String, scripted: String, session: String, wire: String)
+    [session::Length > 0 && wire::Length > 0]
+    [term.max_steps > 0 && term.session_path == session && term.wire_path == wire]
+    -> ClientRequest
+{
+    term ClientRequest {
+        cwd: CT_CWD,
+        subcommand: sub,
+        prompt: prompt,
+        raw: false,
+        session_path: session,
+        wire_path: wire,
+        model_id: CT_MODEL,
+        scripted_path: scripted,
+        max_steps: 8,
+    };
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── Scenario 1: parsing ──────────────────────────────────────────────
+    let args: List<String> = [
+        "run", "--prompt", "hello", "--raw",
+        "--session", "/tmp/cb-cli-parsed-session.jsonl",
+        "--model", "scripted-model", "--max-steps", "3"
+    ];
+    let pr: Result<ClientRequest, String> = parse_args(args, ct_defaults());
+    println!("== args ==");
+    when is_err(pr) {
+        println!("parse_ok=false err=[" + unwrap_err(pr) + "]");
+    };
+    when is_ok(pr) {
+        let r: ClientRequest = unwrap(pr);
+        println!("parse_ok=true sub=" + r.subcommand + " prompt=" + r.prompt
+            + " raw=" + ct_bool(r.raw) + " session=" + r.session_path
+            + " model=" + r.model_id + " steps=" + (r.max_steps as String)
+            + " cwd=" + r.cwd);
+    };
+    // A bare `run` has no prompt: the parser names the missing flag.
+    let bad: List<String> = ["run"];
+    let prbad: Result<ClientRequest, String> = parse_args(bad, ct_defaults());
+    when is_err(prbad) {
+        println!("run_no_prompt_err=[" + unwrap_err(prbad) + "]");
+    };
+    when is_ok(prbad) {
+        println!("run_no_prompt_err=NONE");
+    };
+
+    // ── Scenario 2: a scripted run, rendered ─────────────────────────────
+    remove_file(CT_SESSION);
+    remove_file(CT_WIRE);
+    let run_req: ClientRequest = ct_req("run", "Read AGENTS.md.", "", CT_SESSION, CT_WIRE);
+    let bodies: List<String> = [ct_read_body("AGENTS.md"), ct_text_body("Read the fixture.", 6, 2)];
+    let tr: TurnResult = run_source(run_req, ModelSource.Scripted(bodies));
+
+    println!("== run ==");
+    print!(render_events(tr.events));
+    println!("run ok=" + ct_bool(tr.ok) + " reason=" + tr.reason
+        + " steps=" + (tr.steps as String)
+        + " in=" + (tr.tokens_in as String) + " out=" + (tr.tokens_out as String));
+
+    // ── Scenario 2b: raw mode is the JSONL unchanged ─────────────────────
+    let raw: String = render_raw(tr.events);
+    let want: String = ct_raw(tr.events);
+    println!("== raw ==");
+    print!(raw);
+    println!("raw_matches_event_line=" + ct_bool(raw == want)
+        + " bytes=" + (raw::Length as String));
+
+    // ── Scenario 3: chat, one turn per stdin line ────────────────────────
+    remove_file(CT_CHAT_SESSION);
+    remove_file(CT_CHAT_WIRE);
+    // scripted_path is non-empty so the chat fold advances the script cursor
+    // across turns; the source itself is passed in memory by the caller.
+    let chat_req: ClientRequest = ct_req("chat", "", "in-memory", CT_CHAT_SESSION, CT_CHAT_WIRE);
+    let lines: List<String> = ["first line", "second line"];
+    let chat_bodies: List<String> = [
+        ct_text_body("first reply", 3, 1),
+        ct_text_body("second reply", 4, 2)
+    ];
+    let cr: ChatResult = chat_lines(chat_req, ModelSource.Scripted(chat_bodies), chat_bodies, lines);
+    println!("== chat ==");
+    print!(render_events(cr.events));
+    println!("chat ok=" + ct_bool(cr.ok) + " turns=" + (cr.turns as String)
+        + " messages=" + (cr.messages.Count#() as String));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(CT_SESSION);
+    remove_file(CT_WIRE);
+    remove_file(CT_CHAT_SESSION);
+    remove_file(CT_CHAT_WIRE);
+
+    done = true;
+    term;
+};

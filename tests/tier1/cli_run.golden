@@ -1,0 +1,25 @@
+== args ==
+parse_ok=true sub=run prompt=hello raw=true session=/tmp/cb-cli-parsed-session.jsonl model=scripted-model steps=3 cwd=tests/fixtures/loop/repo
+run_no_prompt_err=[run requires --prompt <text>]
+== run ==
+[tool] read {"path":"AGENTS.md"}
+[result ok] ok: read 64 of 64 bytes
+# Loop fixture rules
+
+Only edit the target file the user names.
+
+[assistant] Read the fixture.
+[turn_end] stop in=12 out=4
+run ok=true reason=stop steps=2 in=12 out=4
+== raw ==
+{"type":"tool_call","id":"call_r","name":"read","args":{"path":"AGENTS.md"}}
+{"type":"tool_result","id":"call_r","ok":true,"output":"ok: read 64 of 64 bytes\u000a# Loop fixture rules\u000a\u000aOnly edit the target file the user names.\u000a"}
+{"type":"assistant_delta","text":"Read the fixture."}
+{"type":"turn_end","reason":"stop","tokens":{"in":12,"out":4}}
+raw_matches_event_line=true bytes=361
+== chat ==
+[assistant] first reply
+[turn_end] stop in=3 out=1
+[assistant] second reply
+[turn_end] stop in=4 out=2
+chat ok=true turns=2 messages=5
