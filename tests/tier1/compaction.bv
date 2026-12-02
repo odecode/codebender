@@ -1,0 +1,142 @@
+// compaction — the D8 compaction policy (issue #31): the threshold trigger, the
+// verbatim recent tail, incremental summary merge, and the reactive SHRINK_STEPS
+// re-aim. Fully offline: the summary is a scripted string (the model call lives
+// in the caller; the seam is data, per Briev Randozart/briev-lang#202).
+//
+// Deterministic: fixed messages, fixed windows, no timings, no host paths. The
+// `---compacted---` block pins the exact JSONL the trigger + tail + merged
+// summary produce.
+import "../../src/agent/compaction.bv";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// pad — an `n`-byte string of 'x' (builds the long tool output for the clip
+// level). Threaded accumulator; O(n²) but n is small and fixed.
+defn pad(n: Int, i: Int, acc: String) [i >= 0][term::Length >= acc::Length] -> String {
+    when i >= n { term acc; };
+    term pad(n, i + 1, acc + "x");
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── thresholds (D8: threshold = window − max(0.15·window, 16000)) ─────
+    println!("reserve200k=" + (reserve_tokens(200000) as String));
+    println!("threshold200k=" + (threshold_tokens(200000) as String));
+    println!("reserve100k=" + (reserve_tokens(100000) as String));
+    println!("threshold100k=" + (threshold_tokens(100000) as String));
+    println!("reserve128k=" + (reserve_tokens(128000) as String));
+    println!("threshold128k=" + (threshold_tokens(128000) as String));
+    println!("threshold16k=" + (threshold_tokens(16000) as String));
+    println!("unknown_window=" + (window_for("no/such/model") as String));
+    println!("default_keep=" + (default_keep() as String));
+    println!("summary_floor=" + (summary_output_floor() as String));
+
+    // Trigger: "exceeds" is strict (`>`), on a measured count.
+    println!("sig_170001_200k=" + bstr(should_compact(170001, 200000)));
+    println!("sig_170000_200k=" + bstr(should_compact(170000, 200000)));
+    println!("sig_108801_128k=" + bstr(should_compact(108801, 128000)));
+    println!("sig_108800_128k=" + bstr(should_compact(108800, 128000)));
+    // At the reserve floor the trigger is 0, so any non-empty prompt fires.
+    println!("sig_1_16k=" + bstr(should_compact(1, 16000)));
+    println!("sig_0_16k=" + bstr(should_compact(0, 16000)));
+
+    // ── a fixed transcript ────────────────────────────────────────────────
+    let ms: List<Message> = [
+        system_msg("SYS-PROMPT"),
+        user_msg("u1: start the task"),
+        assistant_msg("a1: reading files"),
+        tool_msg("tool output one", "call_1"),
+        assistant_msg("a2: found the bug"),
+        user_msg("u2: now edit it"),
+        assistant_msg("a3: done")
+    ];
+    let used: Int = transcript_tokens(ms);
+    println!("used_positive=" + bstr(used > 0));
+
+    // Two fixed windows bracket the behavior: 200k leaves a small transcript
+    // far below its 170k trigger; the 16k reserve floor has a 0 trigger, so
+    // any non-empty prompt fires. (Fixed literals keep the calls provable.)
+    println!("below_triggers=" + bstr(should_compact(used, 200000)));
+    println!("above_triggers=" + bstr(should_compact(used, 16000)));
+
+    // Keep budget that holds the newest two messages (indices 5, 6) and no
+    // more: the greedy tail scan stops at index 5.
+    let keep2: Int = range_tokens(ms, 5);
+
+    // 1. Below the trigger: the transcript is returned untouched.
+    let below_out: List<Message> = compact(ms, 200000, keep2, "", "IGNORED");
+    println!("below_unchanged=" + bstr(messages_to_jsonl(below_out) == messages_to_jsonl(ms)));
+
+    // 2. Above the trigger: compact, keep the recent tail verbatim, merge the
+    //    prior summary (it must appear in the summarizer prompt).
+    let plan: CompactionPlan = plan_compaction(ms, 16000, keep2, "PREV-SUMMARY");
+    println!("needed=" + (plan.needed as String));
+    println!("prefix_count=" + (plan.prefix.Count#() as String));
+    println!("summarize_count=" + (plan.summarize.Count#() as String));
+    println!("tail_count=" + (plan.tail.Count#() as String));
+    println!("tail_verbatim=" + bstr(messages_to_jsonl(plan.tail) == messages_to_jsonl([ms[5], ms[6]])));
+    println!("merge_in_prompt=" + bstr(sess_find(plan.prompt, "PREV-SUMMARY", 0) >= 0));
+    println!("prompt_has_prev_block=" + bstr(sess_find(plan.prompt, "[previous summary]", 0) >= 0));
+
+    // The applied result: prefix ++ [summary message] ++ tail. The scripted
+    // summary stands in for the model call.
+    let compacted: List<Message> = compact(ms, 16000, keep2, "PREV-SUMMARY", "SCRIPTED-SUMMARY");
+    println!("---compacted---");
+    print!(messages_to_jsonl(compacted));
+    println!("---end---");
+
+    // 3. A tail that would begin with a tool result is pulled back over its
+    //    issuing assistant message, so no orphan tool result leads the tail.
+    let keep_tool: Int = range_tokens(ms, 3);
+    let p_tool: CompactionPlan = plan_at(ms, keep_tool, "");
+    println!("aligned_tail_head=" + sess_role_wire(p_tool.tail[0].role));
+    println!("aligned_summarize_count=" + (p_tool.summarize.Count#() as String));
+
+    // 4. Reactive shrink: a "too long" rejection re-aims, in order, at the
+    //    SHRINK_STEPS shares of the rejected size.
+    println!("shrink_share=" + (shrink_share(0) as String) + ","
+        + (shrink_share(1) as String) + ","
+        + (shrink_share(2) as String) + ","
+        + (shrink_share(3) as String));
+    println!("shrink_keep200k=" + (shrink_keep(200000, 0) as String) + ","
+        + (shrink_keep(200000, 1) as String) + ","
+        + (shrink_keep(200000, 2) as String) + ","
+        + (shrink_keep(200000, 3) as String));
+    println!("shrink_exhausted3=" + bstr(shrink_exhausted(3))
+        + " shrink_exhausted4=" + bstr(shrink_exhausted(4)));
+
+    // Walk the steps on a small rejected size so each plan is observable:
+    // keep_tokens and the summarize/tail split both move in step order.
+    let rejected: Int = 40;
+    let r0: CompactionPlan = shrink_plan(ms, rejected, 0, "");
+    let r1: CompactionPlan = shrink_plan(ms, rejected, 1, "");
+    let r2: CompactionPlan = shrink_plan(ms, rejected, 2, "");
+    let r3: CompactionPlan = shrink_plan(ms, rejected, 3, "");
+    println!("shrink_plan0=" + (r0.keep_tokens as String) + "/" + (r0.summarize.Count#() as String) + "/" + (r0.tail.Count#() as String));
+    println!("shrink_plan1=" + (r1.keep_tokens as String) + "/" + (r1.summarize.Count#() as String) + "/" + (r1.tail.Count#() as String));
+    println!("shrink_plan2=" + (r2.keep_tokens as String) + "/" + (r2.summarize.Count#() as String) + "/" + (r2.tail.Count#() as String));
+    println!("shrink_plan3=" + (r3.keep_tokens as String) + "/" + (r3.summarize.Count#() as String) + "/" + (r3.tail.Count#() as String));
+
+    // 5. TRANSCRIPT_CLIP / TRANSCRIPT_LEVELS: whole > clipped for a long tool
+    //    output; dropping replaces it with a stub; user-only keeps just users.
+    let long_tool: Message = tool_msg(pad(4100, 0, ""), "call_9");
+    let whole: String = render_transcript([long_tool], LEVEL_WHOLE);
+    let clipped: String = render_transcript([long_tool], LEVEL_CLIP_OUTPUTS);
+    let dropped: String = render_transcript([long_tool], LEVEL_DROP_OUTPUTS);
+    let users: String = render_transcript([user_msg("hi"), assistant_msg("yo")], LEVEL_USER_ONLY);
+    let omitted: String = render_transcript([user_msg("hi")], LEVEL_OMIT);
+    println!("clip_shorter=" + bstr(clipped::Length < whole::Length));
+    println!("clip_marker=" + bstr(sess_find(clipped, "[...clipped...]", 0) >= 0));
+    println!("drop_has_stub=" + bstr(sess_find(dropped, "[output omitted]", 0) >= 0));
+    println!("user_only_user=" + bstr(sess_find(users, "user:", 0) >= 0)
+        + " user_only_assistant=" + bstr(sess_find(users, "assistant:", 0) >= 0));
+    println!("omit_empty=" + bstr(omitted::Length == 0));
+
+    done = true;
+    term;
+};

@@ -1,0 +1,526 @@
+// src/agent/compaction.bv — context compaction (issue #31; D8, docs/compaction.md).
+//
+// The transcript is the state (DESIGN.md §3/§5). When it grows past the
+// per-model context window, the harness summarizes the older part and keeps the
+// newest messages verbatim. This module is the *policy*: when to compact, where
+// to cut, how to build the summarizer request, how to re-aim after a "too long"
+// rejection, and how to fold the summary back into the transcript. It performs
+// no I/O and calls no model.
+//
+// Thresholds are OpenCode's, verbatim (D8; docs/compaction.md). Do not tune them
+// here:
+//
+//   reserve(window)   = max(0.15·window, 16000)
+//   trigger           = window − reserve(window)     (compact when prompt > it)
+//   keep (default)    = 15000 tokens                 (verbatim recent tail)
+//   UNKNOWN_WINDOW    = 200000                       (model window unknown)
+//   SHRINK_STEPS      = [0.85, 0.70, 0.50, 0.35]      (re-aim on "too long")
+//   SUMMARY_OUTPUT_FLOOR = 32000                      (summarizer output room)
+//   TRANSCRIPT_CLIP   = 2000 chars                    (clip each end)
+//   TRANSCRIPT_LEVELS = whole → clip tool outputs → drop outputs + clip inputs
+//                       → user-only → omit
+//
+// ── The injected summarizer: a DATA seam, not a callback ─────────────────
+//
+// The summary is produced by a model call, which lives in the caller
+// (the turn loop, #32). This module cannot receive the summarizer as a
+// function-typed parameter: Briev's function-typed parameters are broken
+// (upstream Randozart/briev-lang#202 — `defn f(g: (T) -> U, …)` type-checks,
+// but the backend treats the passed defn as 0: a no-op or a segfault; the
+// stdlib's own `iter_map` emits invalid IR). `check` passes and codegen fails,
+// so a callback that "compiles" is not proof it runs.
+//
+// Instead the seam is pure data:
+//
+//   plan(...)  → CompactionPlan   *what* to summarize + the prompt to send
+//   summary    : String           the caller's model call returns this
+//   apply(plan, summary) → List<Message>
+//
+// The unit test supplies a scripted summary string, so it is fully offline and
+// deterministic. No callback, no runtime function value.
+//
+// ── Token measurement ────────────────────────────────────────────────────
+//
+// There is no tokenizer, so the trigger uses a deterministic estimator over the
+// serialized transcript: `COMPACT_BYTES_PER_TOKEN = 4` bytes per token (a
+// documented, stable rule of thumb; see `estimate_tokens`). The estimator is a
+// pure function of the bytes, so the golden is reproducible. A caller that
+// knows the model's reported `usage_in` can instead call the explicit-count
+// predicates (`should_compact`), which take that number directly.
+//
+// Layering (DESIGN.md §4): L5 agent, on `agent/session.bv` (the transcript
+// model) and `agent/model_table.bv` (per-model window, D4/D8). Pure: no I/O, no
+// timestamps, no host paths.
+//
+// Verified on the pinned toolchain: tests/tier1/compaction.bv (+ .golden).
+
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import "./session.bv";
+import "./model_table.bv";
+
+// ── Constants (D8; docs/compaction.md — verbatim) ────────────────────────
+
+// RESERVE_SHARE_PCT — 0.15 of the window, held free; as integer percent so the
+// arithmetic stays integral and deterministic.
+const RESERVE_SHARE_PCT: Int = 15;
+// RESERVE_MIN — the reserve is never smaller than this many tokens.
+const RESERVE_MIN: Int = 16000;
+// COMPACT_KEEP_DEFAULT — the verbatim recent tail kept beside the summary.
+const COMPACT_KEEP_DEFAULT: Int = 15000;
+// UNKNOWN_WINDOW — the assumed window when the model's is unknown (never guess
+// low). model_table.bv's default row already carries this value; this is the
+// named constant for callers that need it directly.
+const UNKNOWN_WINDOW: Int = 200000;
+// SUMMARY_OUTPUT_FLOOR — the minimum completion budget for the summarizer call.
+const SUMMARY_OUTPUT_FLOOR: Int = 32000;
+// TRANSCRIPT_CLIP — bytes kept from each end of a clipped field.
+const TRANSCRIPT_CLIP: Int = 2000;
+// COMPACT_BYTES_PER_TOKEN — the deterministic token estimator (see header).
+const COMPACT_BYTES_PER_TOKEN: Int = 4;
+// SHRINK_STEP_COUNT — the length of SHRINK_STEPS.
+const SHRINK_STEP_COUNT: Int = 4;
+
+// TRANSCRIPT_LEVELS — how a summary transcript is shortened, in order.
+const LEVEL_WHOLE: Int = 0;
+const LEVEL_CLIP_OUTPUTS: Int = 1;
+const LEVEL_DROP_OUTPUTS: Int = 2;
+const LEVEL_USER_ONLY: Int = 3;
+const LEVEL_OMIT: Int = 4;
+
+// SUMMARY_MARKER — the fixed first line of the synthetic summary message, so a
+// compacted transcript is recognizable and a merged summary is greppable.
+const SUMMARY_MARKER: String = "[compaction summary]";
+
+// ── small integer helpers (`.max`/`.min` are contract-only intrinsics in the
+//    pin; expressions need plain defns) ───────────────────────────────────
+
+// comp_imax — the larger of a and b.
+defn comp_imax(a: Int, b: Int) [true][term >= a && term >= b] -> Int {
+    when a >= b { term a; };
+    term b;
+};
+
+// ── token estimator (deterministic; see header) ──────────────────────────
+
+// estimate_tokens — the token count attributed to `s` by the byte estimator:
+// ceil(bytes / COMPACT_BYTES_PER_TOKEN). Deterministic and pure.
+defn estimate_tokens(s: String) [true][term >= 0] -> Int {
+    term (s::Length + (COMPACT_BYTES_PER_TOKEN - 1)) / COMPACT_BYTES_PER_TOKEN;
+};
+
+// message_tokens — the estimated tokens of one serialized message.
+defn message_tokens(m: Message) [true][term >= 0] -> Int {
+    term estimate_tokens(message_line(m));
+};
+
+// transcript_tokens_at — sum `message_tokens(ms[i..n))` onto `acc`.
+defn transcript_tokens_at(ms: List<Message>, i: Int, acc: Int)
+    [i >= 0 && acc >= 0]
+    [term >= acc]
+    -> Int
+{
+    when i >= ms.Count#() { term acc; };
+    term transcript_tokens_at(ms, i + 1, acc + message_tokens(ms[i]));
+};
+
+// transcript_tokens — the estimated tokens of a whole transcript.
+defn transcript_tokens(ms: List<Message>) [true][term >= 0] -> Int {
+    term transcript_tokens_at(ms, 0, 0);
+};
+
+// range_tokens — the estimated tokens of `ms[from..n)`. A caller uses it to
+// size a keep budget (e.g. the newest k messages) with a non-negative value;
+// the accumulator's postcondition carries the bound the prover needs.
+defn range_tokens(ms: List<Message>, from: Int) [from >= 0][term >= 0] -> Int {
+    term transcript_tokens_at(ms, from, 0);
+};
+
+// ── window and threshold (D8) ────────────────────────────────────────────
+
+// window_for — the context window for `model_id`, from the per-model table; a
+// missing or nonsensical window falls back to UNKNOWN_WINDOW (never guess low).
+defn window_for(model_id: String) [true][term >= 0] -> Int {
+    let w: Int = model_meta(model_id).window;
+    when w <= 0 { term UNKNOWN_WINDOW; };
+    term w;
+};
+
+// reserve_tokens — max(0.15·window, 16000): the space held free.
+defn reserve_tokens(window: Int) [window > 0][term >= RESERVE_MIN] -> Int {
+    term comp_imax(window * RESERVE_SHARE_PCT / 100, RESERVE_MIN);
+};
+
+// threshold_tokens — the prompt size at which auto-compaction fires:
+// window − reserve(window). Used by a caller with a measured prompt count and
+// by `should_compact`.
+defn threshold_tokens(window: Int) [window >= RESERVE_MIN][term >= 0] -> Int {
+    term window - reserve_tokens(window);
+};
+
+// should_compact — does `prompt_tokens` cross the trigger for `window`? Uses a
+// caller-supplied count (e.g. the model's reported `usage_in`); the transcript
+// estimator is available via `transcript_tokens` when no count exists.
+defn should_compact(prompt_tokens: Int, window: Int)
+    [prompt_tokens >= 0 && window >= RESERVE_MIN]
+    [term == true || term == false]
+    -> Bool
+{
+    term prompt_tokens > threshold_tokens(window);
+};
+
+// default_keep — the default verbatim-tail budget (15k tokens; D8).
+defn default_keep() [true][term == COMPACT_KEEP_DEFAULT] -> Int {
+    term COMPACT_KEEP_DEFAULT;
+};
+
+// summary_output_floor — the minimum output budget for a summarizer call (D8).
+defn summary_output_floor() [true][term == SUMMARY_OUTPUT_FLOOR] -> Int {
+    term SUMMARY_OUTPUT_FLOOR;
+};
+
+// ── transcript shape helpers ─────────────────────────────────────────────
+
+// comp_is_system — is `m` a system message?
+defn comp_is_system(m: Message) [true][term == true || term == false] -> Bool {
+    term match m.role { Role.System => true, _ => false };
+};
+
+// comp_is_user — is `m` a user message?
+defn comp_is_user(m: Message) [true][term == true || term == false] -> Bool {
+    term match m.role { Role.User => true, _ => false };
+};
+
+// comp_is_tool — is `m` a tool result?
+defn comp_is_tool(m: Message) [true][term == true || term == false] -> Bool {
+    term match m.role { Role.Tool => true, _ => false };
+};
+
+// comp_slice_messages — a fresh list of `ms[i..end)` (out-of-range `end`
+// clamps at the transcript length). The accumulator is threaded and returned.
+defn comp_slice_messages(ms: List<Message>, i: Int, end: Int, acc: List<Message>)
+    [i >= 0]
+    [term.Count#() >= acc.Count#()]
+    -> List<Message>
+{
+    when i >= end { term acc; };
+    when i >= ms.Count#() { term acc; };
+    acc <- ms[i];
+    term comp_slice_messages(ms, i + 1, end, acc);
+};
+
+// comp_prefix_count — the number of leading system messages, i.e. the part of
+// the transcript that is always retained verbatim and never summarized (the
+// system prompt lives there).
+defn comp_prefix_count(ms: List<Message>, i: Int)
+    [i >= 0]
+    [term >= 0 && term <= ms.Count#()]
+    -> Int
+{
+    when i >= ms.Count#() { term ms.Count#(); };
+    when comp_is_system(ms[i]) == false { term i; };
+    term comp_prefix_count(ms, i + 1);
+};
+
+// comp_keep_scan — walk backwards from `i`, summing estimated tokens into
+// `acc`; stop (returning the index) as soon as the next older message would
+// push the suffix over `keep`. Bounded below by `from`.
+defn comp_keep_scan(ms: List<Message>, from: Int, i: Int, keep: Int, acc: Int)
+    [from >= 0 && i >= from && i <= ms.Count#() && keep >= 0 && acc >= 0]
+    [term >= from && term <= i]
+    -> Int
+{
+    when i <= from { term from; };
+    let t: Int = message_tokens(ms[i - 1]);
+    when acc + t > keep { term i; };
+    term comp_keep_scan(ms, from, i - 1, keep, acc + t);
+};
+
+// comp_keep_start — the largest index `k` in `[from..n]` whose suffix has
+// total estimated tokens <= keep. When a single newest message alone exceeds
+// `keep`, at least that one message is still kept (recency beats the budget).
+defn comp_keep_start(ms: List<Message>, from: Int, keep: Int)
+    [from >= 0 && from <= ms.Count#() && keep >= 0]
+    [term >= from && term <= ms.Count#()]
+    -> Int
+{
+    let k: Int = comp_keep_scan(ms, from, ms.Count#(), keep, 0);
+    when k >= ms.Count#() {
+        when ms.Count#() > from {
+            term ms.Count#() - 1;
+        };
+        term ms.Count#();
+    };
+    term k;
+};
+
+// comp_align_start — if the tail would begin with a tool result, pull the
+// boundary back over the assistant message that issued the call, so an orphan
+// tool result is never left at the head of the kept tail.
+defn comp_align_start(ms: List<Message>, k: Int, from: Int)
+    [k >= from && from >= 0]
+    [term >= from && term <= k]
+    -> Int
+{
+    when k <= from { term from; };
+    when k >= ms.Count#() { term k; };
+    when comp_is_tool(ms[k]) == false { term k; };
+    term comp_align_start(ms, k - 1, from);
+};
+
+// ── rendering a transcript for the summarizer (TRANSCRIPT_LEVELS) ───────
+
+// comp_clip_text — `s` clipped to the first and last `clip` bytes with a marker
+// between; short strings pass through unchanged.
+defn comp_clip_text(s: String, clip: Int) [clip >= 0][term::Length >= 0] -> String {
+    when s::Length <= clip + clip { term s; };
+    term s[0:clip] + "\n[...clipped...]\n" + s[s::Length - clip:s::Length];
+};
+
+// comp_render_line — one rendered transcript line: `<role>: <body>\n`.
+defn comp_render_line(tag: String, body: String) [true][term::Length >= 0] -> String {
+    term tag + ": " + body + "\n";
+};
+
+// comp_render_message — one message at `level` (TRANSCRIPT_LEVELS, in order):
+//   0 whole · 1 clip tool outputs · 2 drop tool outputs + clip inputs ·
+//   3 user only · 4 omit.
+defn comp_render_message(m: Message, level: Int) [level >= 0][term::Length >= 0] -> String {
+    when level >= LEVEL_OMIT { term ""; };
+    when comp_is_tool(m) {
+        when level >= LEVEL_DROP_OUTPUTS { term comp_render_line("tool", "[output omitted]"); };
+        when level >= LEVEL_CLIP_OUTPUTS { term comp_render_line("tool", comp_clip_text(m.text, TRANSCRIPT_CLIP)); };
+        term comp_render_line("tool", m.text);
+    };
+    when level >= LEVEL_USER_ONLY {
+        when comp_is_user(m) { term comp_render_line("user", comp_clip_text(m.text, TRANSCRIPT_CLIP)); };
+        term "";
+    };
+    when level >= LEVEL_DROP_OUTPUTS {
+        term comp_render_line(sess_role_wire(m.role), comp_clip_text(m.text, TRANSCRIPT_CLIP));
+    };
+    term comp_render_line(sess_role_wire(m.role), m.text);
+};
+
+// comp_render_at — render `ms[i..n)` at `level`, accumulating into `acc`.
+defn comp_render_at(ms: List<Message>, i: Int, level: Int, acc: String)
+    [i >= 0 && level >= 0]
+    [term::Length >= acc::Length]
+    -> String
+{
+    when i >= ms.Count#() { term acc; };
+    term comp_render_at(ms, i + 1, level, acc + comp_render_message(ms[i], level));
+};
+
+// render_transcript — a text rendering of `ms` at `level`, for the summarizer.
+defn render_transcript(ms: List<Message>, level: Int) [level >= 0][term::Length >= 0] -> String {
+    term comp_render_at(ms, 0, level, "");
+};
+
+// ── the summarizer request ───────────────────────────────────────────────
+
+// summary_prompt — the request handed to the caller's summarizer for the
+// messages in `summarize`. When `prev_summary` is non-empty the instruction is
+// to MERGE it with the new transcript (incremental, not from scratch; D8): the
+// previous summary is embedded so no early decision is lost.
+defn summary_prompt(summarize: List<Message>, prev_summary: String, level: Int)
+    [level >= 0]
+    [term::Length > 0]
+    -> String
+{
+    let sb = new_builder();
+    sb = append_str(sb, "Summarize the earlier part of this coding session for your future self. ");
+    sb = append_str(sb, "Preserve decisions, file paths, commands, errors, and open threads; drop pleasantries. ");
+    when prev_summary::Length > 0 {
+        sb = append_str(sb, "Merge the previous summary with the new transcript so no earlier decision is lost; do not restart from scratch. ");
+    };
+    sb = append_str(sb, "\n");
+    when prev_summary::Length > 0 {
+        sb = append_str(sb, "\n[previous summary]\n");
+        sb = append_str(sb, prev_summary);
+        sb = append_str(sb, "\n[/previous summary]\n");
+    };
+    sb = append_str(sb, "\n[transcript to summarize]\n");
+    sb = append_str(sb, render_transcript(summarize, level));
+    sb = append_str(sb, "[/transcript]\n");
+    term sb.buffer;
+};
+
+// ── the plan (pure data) ─────────────────────────────────────────────────
+
+// CompactionPlan — everything a caller needs to run one summarizer call and
+// rebuild the transcript:
+//   needed      whether compaction should happen at all
+//   prefix      leading system messages, always retained verbatim
+//   summarize   the messages handed to the summarizer (prefix excluded)
+//   tail        the recent messages kept verbatim beside the summary
+//   prompt      the summarizer request (empty when not needed)
+//   keep_tokens the keep budget this plan was built with
+struct CompactionPlan {
+    needed: Bool;
+    prefix: List<Message>;
+    summarize: List<Message>;
+    tail: List<Message>;
+    prompt: String;
+    keep_tokens: Int;
+};
+
+// comp_noop_plan — "do nothing": the whole transcript is the retained tail.
+defn comp_noop_plan(ms: List<Message>) [true][term.needed == false] -> CompactionPlan {
+    term CompactionPlan {
+        needed: false,
+        prefix: [],
+        summarize: [],
+        tail: ms,
+        prompt: "",
+        keep_tokens: 0
+    };
+};
+
+// plan_at — plan a compaction with an explicit keep budget, unconditionally.
+// The leading system prefix is split off; the tail start is the largest suffix
+// within `keep` (aligned so a tool result keeps its call); everything between
+// is summarized. `needed` is false when nothing is left to summarize (the tail
+// already covers the body, so a summary would only add bytes).
+defn plan_at(ms: List<Message>, keep: Int, prev_summary: String)
+    [keep >= 0]
+    [term.keep_tokens >= 0]
+    -> CompactionPlan
+{
+    let pc: Int = comp_prefix_count(ms, 0);
+    let st: Int = comp_keep_start(ms, pc, keep);
+    let st2: Int = comp_align_start(ms, st, pc);
+    let summarize: List<Message> = comp_slice_messages(ms, pc, st2, []);
+    let prompt: String = "";
+    when summarize.Count#() > 0 {
+        prompt = summary_prompt(summarize, prev_summary, LEVEL_WHOLE);
+    };
+    term CompactionPlan {
+        needed: summarize.Count#() > 0,
+        prefix: comp_slice_messages(ms, 0, pc, []),
+        summarize: summarize,
+        tail: comp_slice_messages(ms, st2, ms.Count#(), []),
+        prompt: prompt,
+        keep_tokens: keep
+    };
+};
+
+// plan_compaction — the threshold-gated plan: when the transcript's estimated
+// tokens cross `window`'s trigger, plan at `keep`; otherwise do nothing. This
+// is the entry point for a loop that does not have a measured prompt count.
+defn plan_compaction(ms: List<Message>, window: Int, keep: Int, prev_summary: String)
+    [keep >= 0 && window >= RESERVE_MIN]
+    [term.keep_tokens >= 0]
+    -> CompactionPlan
+{
+    when should_compact(transcript_tokens(ms), window) == false {
+        term comp_noop_plan(ms);
+    };
+    term plan_at(ms, keep, prev_summary);
+};
+
+// ── apply (summary string → new transcript) ──────────────────────────────
+
+// summary_message — the synthetic message that carries a summary. A user
+// message, placed after the retained system prefix and before the kept tail.
+defn summary_message(summary: String)
+    [true]
+    [term.text::Length >= summary::Length]
+    -> Message
+{
+    term user_msg(SUMMARY_MARKER + "\n" + summary);
+};
+
+// comp_append_at — append `src[i..n)` onto `dst`; threaded accumulator.
+defn comp_append_at(dst: List<Message>, src: List<Message>, i: Int)
+    [i >= 0]
+    [term.Count#() >= dst.Count#()]
+    -> List<Message>
+{
+    when i >= src.Count#() { term dst; };
+    dst <- src[i];
+    term comp_append_at(dst, src, i + 1);
+};
+
+// apply_compaction — fold the caller's `summary` back into the transcript:
+//   not needed  → the transcript is returned unchanged (the plan's tail)
+//   needed      → prefix ++ [summary message] ++ tail
+// The summarized messages are replaced by the single summary message; the
+// recent tail stays verbatim; the system prefix is untouched.
+defn apply_compaction(plan: CompactionPlan, summary: String)
+    [true]
+    [term.Count#() >= 0]
+    -> List<Message>
+{
+    when plan.needed == false { term plan.tail; };
+    let rebuilt: List<Message> = [];
+    rebuilt = comp_append_at(rebuilt, plan.prefix, 0);
+    rebuilt <- summary_message(summary);
+    rebuilt = comp_append_at(rebuilt, plan.tail, 0);
+    term rebuilt;
+};
+
+// compact — the loop's one-call surface: threshold-checked plan + apply, with
+// the caller's summary string. `(messages, window, keep, prev_summary,
+// summary) → messages`. Pure and offline.
+defn compact(ms: List<Message>, window: Int, keep: Int, prev_summary: String, summary: String)
+    [keep >= 0 && window >= RESERVE_MIN]
+    [term.Count#() >= 0]
+    -> List<Message>
+{
+    let plan: CompactionPlan = plan_compaction(ms, window, keep, prev_summary);
+    term apply_compaction(plan, summary);
+};
+
+// ── reactive shrink on a "too long" rejection (D8) ───────────────────────
+
+// shrink_step_count — the number of SHRINK_STEPS.
+defn shrink_step_count() [true][term == SHRINK_STEP_COUNT] -> Int {
+    term SHRINK_STEP_COUNT;
+};
+
+// shrink_steps — the SHRINK_STEPS shares, in order, as integer percents.
+defn shrink_steps() [true][term.Count#() == SHRINK_STEP_COUNT] -> List<Int> {
+    term [85, 70, 50, 35];
+};
+
+// shrink_share — the percent share for `step` (85, 70, 50, 35).
+defn shrink_share(step: Int)
+    [step >= 0 && step < SHRINK_STEP_COUNT]
+    [term >= 35 && term <= 85]
+    -> Int
+{
+    term shrink_steps()[step];
+};
+
+// shrink_keep — the keep budget for the next attempt after a "too long"
+// rejection of `rejected_tokens`: re-aim at SHRINK_STEPS[step] percent of the
+// rejected size (D8).
+defn shrink_keep(rejected_tokens: Int, step: Int)
+    [rejected_tokens >= 0 && step >= 0 && step < SHRINK_STEP_COUNT]
+    [term >= 0]
+    -> Int
+{
+    term rejected_tokens * shrink_share(step) / 100;
+};
+
+// shrink_exhausted — has the shrink walk run past its last step? A caller stops
+// asking for a smaller plan and surfaces the overflow when this is true.
+defn shrink_exhausted(step: Int)
+    [step >= 0]
+    [term == true || term == false]
+    -> Bool
+{
+    term step >= SHRINK_STEP_COUNT;
+};
+
+// shrink_plan — the forced re-plan for `step` after a "too long" rejection:
+// compaction is known to be needed, so the window threshold is not consulted;
+// the keep budget is the step's share of the rejected size. Call steps in order
+// (0, 1, 2, 3) and stop when `shrink_exhausted(step)`.
+defn shrink_plan(ms: List<Message>, rejected_tokens: Int, step: Int, prev_summary: String)
+    [rejected_tokens >= 0 && step >= 0 && step < SHRINK_STEP_COUNT]
+    [term.keep_tokens >= 0]
+    -> CompactionPlan
+{
+    term plan_at(ms, shrink_keep(rejected_tokens, step), prev_summary);
+};
