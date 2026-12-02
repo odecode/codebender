@@ -1,0 +1,202 @@
+// src/tools/grep.bv — content search returning `path:line: text` (issue #27, A3).
+//
+// v1 semantics, deliberately small:
+//
+//   * SUBSTRING match, case-sensitive; no regular expressions. (Regex is a
+//     later addition, behind a documented flag.)
+//   * a file containing a NUL byte is treated as BINARY and skipped;
+//   * matches are reported as `path:line: text` with 1-based line numbers and
+//     paths relative to the search root, files in sorted order;
+//   * output is bounded by `max_matches`; when the cap is reached the result is
+//     flagged truncated and `render_grep` appends an explicit marker line.
+//
+// The walk rules (sorted, dot-directories skipped) live in `./tree.bv`.
+//
+// Layer: L5 agent (src/tools/*). Depends on ./tree.bv (walk + sort),
+// std/os/fs.bv (read_file), std/string_builder.bv, and std/result.bv.
+
+import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import "std/os/fs.bv";
+import { resolve_path, join_path, walk_files, errno_name } from "./tree.bv";
+
+// Default cap on returned matches; a request may lower it.
+const DEFAULT_MAX_MATCHES: Int = 200;
+
+// Appended as a final line when the cap was reached. Greppable by design.
+const GREP_TRUNCATION_MARKER: String = "[codebender: grep output truncated]";
+
+// GrepHit — one matching line, 1-based `line`, `path` relative to the root.
+struct GrepHit {
+    path: String;
+    line: Int;
+    text: String;
+};
+
+// GrepRequest — one grep call.
+struct GrepRequest {
+    pattern: String;
+    root: String;
+    max_matches: Int;
+};
+
+// GrepResult — `hits` are in (sorted path, ascending line) order.
+struct GrepResult {
+    ok: Bool;
+    hits: List<GrepHit>;
+    error: String;
+    truncated: Bool;
+};
+
+// GrepState — accumulator threaded through a single file's line scan.
+//
+// Note the name: a type literally named `State` collides with the compiler's
+// generated program-state type `%State` and emits invalid IR (upstream #198),
+// so the accumulator is `GrepState`.
+struct GrepState {
+    hits: List<GrepHit>;
+    truncated: Bool;
+};
+
+// ── substring search + binary detection ──────────────────────────────────
+
+// contains_sub — does `h` contain `needle`? An empty needle matches.
+export defn contains_sub(h: String, needle: String) [true][term == true || term == false] -> Bool {
+    when needle::Length == 0 { term true; };
+    term contains_sub_at(h, needle, 0);
+};
+
+defn contains_sub_at(h: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false] -> Bool {
+    when i + needle::Length > h::Length { term false; };
+    when h[i:i+needle::Length] == needle { term true; };
+    term contains_sub_at(h, needle, i + 1);
+};
+
+// has_nul — a NUL byte anywhere means binary. A whole-buffer byte scan; cheap
+// and good enough for v1 (a real detector would sample, then refine).
+export defn has_nul(s: String, i: Int) [i >= 0][term == true || term == false] -> Bool {
+    when i >= s::Length { term false; };
+    when byte_at(s, i) == 0 { term true; };
+    term has_nul(s, i + 1);
+};
+
+// ── line scan ────────────────────────────────────────────────────────────
+
+// scan_line — test one line `content[start:end]` (terminator excluded) and
+// append a hit when it matches and the cap is not yet reached. Reaching the
+// cap on a real match sets `truncated` and drops the match.
+defn scan_line(path: String, content: String, pattern: String, hits: List<GrepHit>,
+               trunc: Bool, max: Int, line: Int, start: Int, end: Int)
+    [true][term.hits.Count#() >= 0] -> GrepState {
+    let text: String = content[start:end];
+    when contains_sub(text, pattern) == false {
+        term GrepState { hits: hits, truncated: trunc };
+    };
+    when hits.Count#() >= max {
+        term GrepState { hits: hits, truncated: true };
+    };
+    hits <- GrepHit { path: path, line: line, text: text };
+    term GrepState { hits: hits, truncated: trunc };
+};
+
+// scan_lines — walk `content` one byte at a time, calling `scan_line` at each
+// newline and once more for an unterminated final line.
+defn scan_lines(path: String, content: String, pattern: String, hits: List<GrepHit>,
+                trunc: Bool, max: Int, line: Int, start: Int, i: Int)
+    [true][term.hits.Count#() >= 0] -> GrepState {
+    when i >= content::Length {
+        when start < content::Length {
+            term scan_line(path, content, pattern, hits, trunc, max, line, start, content::Length);
+        };
+        term GrepState { hits: hits, truncated: trunc };
+    };
+    when byte_at(content, i) == 10 {
+        let st: GrepState = scan_line(path, content, pattern, hits, trunc, max, line, start, i);
+        term scan_lines(path, content, pattern, st.hits, st.truncated, max, line + 1, i + 1, i + 1);
+    };
+    term scan_lines(path, content, pattern, hits, trunc, max, line, start, i + 1);
+};
+
+// grep_file — scan one file's content, appending to `hits`.
+defn grep_file(path: String, content: String, pattern: String, hits: List<GrepHit>,
+               trunc: Bool, max: Int) [true][term.hits.Count#() >= 0] -> GrepState {
+    term scan_lines(path, content, pattern, hits, trunc, max, 1, 0, 0);
+};
+
+// grep_files — read and scan each walked file in order. Unreadable and binary
+// files are skipped (not errors); scanning stops once truncated.
+defn grep_files(files: List<String>, root_abs: String, pattern: String, hits: List<GrepHit>,
+                trunc: Bool, max: Int, i: Int) [i >= 0][term.hits.Count#() >= 0] -> GrepState {
+    when i >= files.Count#() { term GrepState { hits: hits, truncated: trunc }; };
+    when trunc { term GrepState { hits: hits, truncated: true }; };
+    let abs: String = join_path(root_abs, files[i]);
+    let rd: Result<String, Int> = read_file(abs);
+    when is_err(rd) {
+        term grep_files(files, root_abs, pattern, hits, trunc, max, i + 1);
+    };
+    let content: String = unwrap(rd);
+    when has_nul(content, 0) {
+        term grep_files(files, root_abs, pattern, hits, trunc, max, i + 1);
+    };
+    let st: GrepState = grep_file(files[i], content, pattern, hits, trunc, max);
+    term grep_files(files, root_abs, pattern, st.hits, st.truncated, max, i + 1);
+};
+
+// ── public API ───────────────────────────────────────────────────────────
+
+// make_grep_request — a request with the default match cap.
+export defn make_grep_request(pattern: String, root: String)
+    [true][term.pattern == pattern && term.root == root] -> GrepRequest {
+    term GrepRequest { pattern: pattern, root: root, max_matches: DEFAULT_MAX_MATCHES };
+};
+
+defn grep_error(msg: String) [true][term.ok == false] -> GrepResult {
+    term GrepResult { ok: false, hits: [], error: msg, truncated: false };
+};
+
+defn grep_ok(hits: List<GrepHit>, truncated: Bool) [true][term.ok == true] -> GrepResult {
+    term GrepResult { ok: true, hits: hits, error: "", truncated: truncated };
+};
+
+// grep — search every file under `req.root` (resolved against `cwd`) for
+// `req.pattern`. Pure: it only reads the filesystem.
+export defn grep(req: GrepRequest, cwd: String) [true][term.ok == true || term.ok == false] -> GrepResult {
+    when req.pattern::Length == 0 {
+        term grep_error("grep: invalid pattern (empty)");
+    };
+    when req.max_matches < 0 {
+        term grep_error("grep: invalid max_matches (negative)");
+    };
+    let root_abs: String = resolve_path(req.root, cwd);
+    let r: Result<List<String>, Int> = walk_files(root_abs);
+    when is_err(r) {
+        term grep_error("grep: cannot read root '" + req.root + "': " + errno_name(unwrap_err(r)));
+    };
+    let files: List<String> = unwrap(r);
+    let empty: List<GrepHit> = [];
+    let st: GrepState = grep_files(files, root_abs, req.pattern, empty, false, req.max_matches, 0);
+    term grep_ok(st.hits, st.truncated);
+};
+
+// render_grep — one `path:line: text` per hit; a final marker line when the
+// cap was hit. An error renders as a single `error: ...` line.
+export defn render_grep(r: GrepResult) [true][term::Length >= 0] -> String {
+    when r.ok == false { term "error: " + r.error; };
+    let sb = new_builder();
+    term render_grep_loop(r, sb, 0);
+};
+
+defn render_grep_loop(r: GrepResult, sb: StringBuilder, i: Int)
+    [i >= 0][term::Length >= 0] -> String {
+    when i >= r.hits.Count#() {
+        when r.truncated {
+            when i > 0 { sb = append_str(sb, "\n"); };
+            sb = append_str(sb, GREP_TRUNCATION_MARKER);
+        };
+        term sb.buffer;
+    };
+    when i > 0 { sb = append_str(sb, "\n"); };
+    sb = append_str(sb, r.hits[i].path + ":" + (r.hits[i].line as String) + ": " + r.hits[i].text);
+    term render_grep_loop(r, sb, i + 1);
+};
