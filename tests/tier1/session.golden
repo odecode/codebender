@@ -1,0 +1,31 @@
+append_ok=true
+file_exact=true
+load_ok=true
+same_count=true
+roundtrip=true
+---jsonl---
+{"role":"system","text":"You are a coding agent."}
+{"role":"user","text":"Read src/codebender.bv, then grep for \"fn\"."}
+{"role":"assistant","text":"I'll inspect and search.","tool_calls":[{"id":"call_1","name":"read","args":{"path":"src/codebender.bv"}},{"id":"call_2","name":"grep","args":{"pattern":"a\"b","flags":["-i"], "n": 1, "nested":{"x": true}}}]}
+{"role":"tool","text":"line1\u000aline2","tool_call_id":"call_1"}
+{"role":"assistant","text":"Done.","tool_calls":[]}
+---end---
+malformed_is_err=true
+malformed_msg=malformed session at line 2: invalid JSON: unexpected_token
+unknown_role_is_err=true
+unknown_role_msg=malformed session at line 1: unknown role: wizard
+blank_is_err=true
+blank_msg=malformed session at line 2: blank line
+missing_is_err=true
+incremental_count=2 order_ok=true
+tc_string=err malformed session at line 1: tool_calls is not an array
+tc_object=err malformed session at line 1: tool_calls is not an array
+tc_number=err malformed session at line 1: tool_calls is not an array
+tc_null=err malformed session at line 1: tool_calls is not an array
+tc_absent=ok {"role":"assistant","text":"x","tool_calls":[]}
+tc_mismatch=err malformed session at line 1: tool_calls/args count mismatch
+text_number=err malformed session at line 1: text is not a string
+text_absent=ok {"role":"user","text":""}
+callid_number=err malformed session at line 1: tool_call_id is not a string
+callid_absent=ok {"role":"tool","text":"r","tool_call_id":""}
+empty_ok=true empty_count=0
