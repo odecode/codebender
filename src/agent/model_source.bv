@@ -1,0 +1,151 @@
+// model_source.bv — the injectable model seam, as data (issue #32; DESIGN.md
+// §3). The turn loop must be testable offline with no network and no callback:
+// Briev function-typed parameters are broken (upstream #202), so the model is
+// selected by a value, not a function.
+//
+//   enum ModelSource {
+//       Live(ChatEndpoint, String),   // endpoint + api key
+//       Scripted(List<String>),       // raw response bodies, one per call
+//   }
+//
+//   * Live     -> openai.chat(...) (non-streaming) and its verbatim exchange.
+//   * Scripted -> pop `bodies[index]` and settle it with stream.assemble(body)
+//                 (SSE) into a ChatReply; `index` is the number of model calls
+//                 already made this turn, so the script advances one body per
+//                 call and "exhausted" is an explicit Err, never a silent stop.
+//
+// This module is the boundary between the model client (L4, whose `ToolCall` /
+// `ChatReply` / `ChatExchange` types it consumes) and the agent layer. It maps
+// those into its own neutral `Call` / `Reply` so `loop.bv` never imports
+// openai.bv and therefore never collides with session.bv's transcript
+// `ToolCall` (the two structs are identical in shape but distinct types:
+// session.bv §"Note on types" anticipates exactly this seam).
+//
+// The seam is a *module and two full imports*, deliberately not a selective
+// import: selectively importing a function from openai.bv drops a defn reached
+// only through dot syntax deeper in the stdlib (std/net/socket.bv's
+// `pad_zeros`), which is upstream briev-lang#203. The boundary does not depend
+// on that feature.
+//
+// Layering (DESIGN.md §4): L5 agent on L4 model (openai.bv / stream.bv) and
+// std/result.bv. It owns no policy; the caller chooses the source and the
+// transcript fragments.
+//
+// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden).
+
+import "../model/openai.bv";
+import "../model/stream.bv";
+import "std/result.bv";
+
+// ── neutral value types (loop-facing) ────────────────────────────────────
+
+// Call — one assistant-emitted tool call, the loop-facing shape. `args` is the
+// raw JSON the model emitted, kept verbatim.
+struct Call {
+    id: String;
+    name: String;
+    args: String;
+};
+
+// Reply — a settled assistant turn: text, calls, and token usage. Mirrors
+// openai.ChatReply without exposing that type to the loop.
+struct Reply {
+    text: String;
+    calls: List<Call>;
+    usage_in: Int;
+    usage_out: Int;
+};
+
+// ModelExchange — the verbatim wire plus the parsed reply (D3). `request` is
+// the JSON body sent; `response` is the raw body received (an SSE body for
+// Scripted, a single JSON body for Live).
+struct ModelExchange {
+    request: String;
+    response: String;
+    reply: Reply;
+};
+
+// ModelSource — where a reply comes from. Data, never a callback (#202).
+enum ModelSource {
+    Live(ChatEndpoint, String),
+    Scripted(List<String>),
+};
+
+// ── openai -> neutral ────────────────────────────────────────────────────
+
+// conv_call — one openai ToolCall to a neutral Call.
+defn conv_call(c: ToolCall) [true][term.id == c.id && term.name == c.name && term.args == c.args] -> Call {
+    term Call { id: c.id, name: c.name, args: c.args };
+};
+
+// conv_calls — fold `cs[i..n)` into `acc`.
+defn conv_calls(cs: List<ToolCall>, i: Int, acc: List<Call>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<Call>
+{
+    when i >= cs.Count#() { term acc; };
+    acc <- conv_call(cs[i]);
+    term conv_calls(cs, i + 1, acc);
+};
+
+// from_chat_reply — a settled openai ChatReply to a neutral Reply.
+defn from_chat_reply(r: ChatReply)
+    [true]
+    [term.text == r.text && term.usage_in == r.usage_in && term.usage_out == r.usage_out
+        && term.calls.Count#() == r.tool_calls.Count#()]
+    -> Reply
+{
+    term Reply {
+        text: r.text,
+        calls: conv_calls(r.tool_calls, 0, []),
+        usage_in: r.usage_in,
+        usage_out: r.usage_out,
+    };
+};
+
+// ── the call ─────────────────────────────────────────────────────────────
+
+// live_call — POST to the endpoint and wrap the exchange. Err is the transport
+// / status / parse failure from openai.chat.
+defn live_call(ep: ChatEndpoint, key: String, model: String, messages_json: String, tools_json: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<ModelExchange, String>
+{
+    let r: Result<ChatExchange, String> = chat(ep, key, model, messages_json, tools_json);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    let ex: ChatExchange = unwrap(r);
+    term Ok(ModelExchange {
+        request: ex.request,
+        response: ex.response,
+        reply: from_chat_reply(ex.reply),
+    });
+};
+
+// scripted_call — settle `bodies[index]` (raw SSE) into a reply, synthesizing
+// the request body with `request` (already assembled by build_chat_request for
+// the D3 log). An exhausted script or a malformed body is an explicit Err.
+defn scripted_call(bodies: List<String>, index: Int, request: String)
+    [index >= 0][is_ok(term) || is_err(term)]
+    -> Result<ModelExchange, String>
+{
+    when index >= bodies.Count#() { term Err("scripted model exhausted"); };
+    let body: String = bodies[index];
+    let rr: Result<ChatReply, String> = assemble(body);
+    when is_err(rr) { term Err(unwrap_err(rr)); };
+    term Ok(ModelExchange { request: request, response: body, reply: from_chat_reply(unwrap(rr)) });
+};
+
+// model_call — one model call from `src`. `index` is the number of calls
+// already made this turn (the Scripted cursor). The request body is always
+// `build_chat_request(model, messages_json, tools_json)` so the D3 log records
+// what would have been sent even on the scripted path.
+defn model_call(src: ModelSource, index: Int, model: String, messages_json: String, tools_json: String)
+    [index >= 0][is_ok(term) || is_err(term)]
+    -> Result<ModelExchange, String>
+{
+    let request: String = build_chat_request(model, messages_json, tools_json);
+    term match src {
+        ModelSource.Live(ep, key) => live_call(ep, key, model, messages_json, tools_json),
+        ModelSource.Scripted(bodies) => scripted_call(bodies, index, request),
+    };
+};

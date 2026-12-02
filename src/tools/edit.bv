@@ -157,8 +157,12 @@ defn line_at(content: String, off: Int) [true][term::Length >= 0] -> String {
 
 // ── text normalization for diagnostics and canonical matching ────────────
 
-// is_ws_byte — space, tab, or carriage return (ASCII).
-defn is_ws_byte(b: Int) [true][term == true || term == false] -> Bool {
+// edit_is_ws_byte — space, tab, or carriage return (ASCII). Prefixed to avoid
+// a root-namespace collision with std/string.bv's `is_ws_byte`, which also
+// includes newline/form-feed/vertical-tab and is therefore a different
+// function. The loop imports both this module and the model client (whose
+// http_client import pulls std/string.bv), so the names must not collide.
+defn edit_is_ws_byte(b: Int) [true][term == true || term == false] -> Bool {
     term b == 32 || b == 9 || b == 13;
 };
 
@@ -169,24 +173,26 @@ defn strip_trailing_ws(s: String) [true][term::Length <= s::Length] -> String {
 
 defn strip_trailing_ws_idx(s: String, e: Int) [true][term >= 0] -> Int {
     when e <= 0 { term 0; };
-    when is_ws_byte(byte_at(s, e - 1)) { term strip_trailing_ws_idx(s, e - 1); };
+    when edit_is_ws_byte(byte_at(s, e - 1)) { term strip_trailing_ws_idx(s, e - 1); };
     term e;
 };
 
-// trim_left — drop leading spaces/tabs.
-defn trim_left(s: String) [true][term::Length <= s::Length] -> String {
-    term s[trim_left_idx(s, 0):s::Length];
+// edit_trim_left — drop leading spaces/tabs. Prefixed for the same
+// root-namespace reason as `edit_is_ws_byte` (std/string.bv exports
+// `trim_left`).
+defn edit_trim_left(s: String) [true][term::Length <= s::Length] -> String {
+    term s[edit_trim_left_idx(s, 0):s::Length];
 };
 
-defn trim_left_idx(s: String, i: Int) [true][term >= 0] -> Int {
+defn edit_trim_left_idx(s: String, i: Int) [true][term >= 0] -> Int {
     when i >= s::Length { term i; };
-    when byte_at(s, i) == 32 || byte_at(s, i) == 9 { term trim_left_idx(s, i + 1); };
+    when byte_at(s, i) == 32 || byte_at(s, i) == 9 { term edit_trim_left_idx(s, i + 1); };
     term i;
 };
 
 // normalize_line — trim for comparison/display.
 defn normalize_line(s: String) [true][term::Length <= s::Length] -> String {
-    term trim_left(strip_trailing_ws(s));
+    term edit_trim_left(strip_trailing_ws(s));
 };
 
 // truncate_visible — cap a snippet for an error message.

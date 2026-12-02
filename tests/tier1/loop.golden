@@ -1,0 +1,25 @@
+== transcript ==
+{"role":"system","text":"# codebender\u000a\u000aYou are codebender, a coding agent. You act on the working directory by calling tools. Text you write is shown to the user; only a tool call changes anything.\u000a\u000a## Rules\u000a\u000a1. Act through tools. Explain when useful, but make changes with tool calls, never by describing them.\u000a2. Retrieve before you write. Use read, glob, and grep to see the real bytes; never guess a file's contents.\u000a3. Edit exactly. `edit` replaces one exact, unique old_string; reproduce it byte-for-byte with enough surrounding context. If it does not match, the tool fails instead of guessing: read the error, adjust, retry. Never use line numbers.\u000a4. Stay in scope. Paths are relative to the working directory unless absolute. Change only what the task requires.\u000a5. Keep going until the task is done, then stop. Do not ask for confirmation when the path forward is clear.\u000a6. Respect the bounds. Tool output and command time are capped; page large reads with offset and narrow glob/grep patterns when output is truncated.\u000a7. Report concretely. When finished, state what changed and how you verified it.\u000a\u000a## Tools\u000a\u000aCall one tool by name with JSON arguments matching its shape.\u000a\u000a- `read` — Read a file's bytes (relative to cwd), bounded; page with offset.\u000a  args: {\"path\": string, \"offset\": int, \"max_bytes\": int}\u000a- `write` — Write a file's exact bytes, creating any missing parent directories.\u000a  args: {\"path\": string, \"content\": string}\u000a- `edit` — Replace one exact, unique old_string with new_string (str_replace).\u000a  args: {\"path\": string, \"old_string\": string, \"new_string\": string, \"replace_all\": bool}\u000a- `bash` — Run a shell command under /bin/sh, bounded by a timeout and an output cap.\u000a  args: {\"command\": string, \"timeout_ms\": int, \"max_output\": int}\u000a- `glob` — Match file paths under a root by pattern (sorted, root-relative).\u000a  args: {\"pattern\": string, \"root\": string, \"max_matches\": int}\u000a- `grep` — Search file contents; hits are path:line: text (substring, case-sensitive).\u000a  args: {\"pattern\": string, \"root\": string, \"max_matches\": int}\u000a\u000a## Repository context\u000a\u000aThe nearest AGENTS.md at or above the working directory:\u000a\u000a# Loop fixture rules\u000a\u000aOnly edit the target file the user names.\u000a\u000a## Model conditioning\u000a\u000amodel: openrouter/deepseek/deepseek-v4.1-flash\u000aedit dialect: str_replace\u000aedit cascade: exact\u000a"}
+{"role":"user","text":"Replace world with briev in the target file."}
+{"role":"assistant","text":"","tool_calls":[{"id":"call_1","name":"edit","args":{"path":"/tmp/codebender-loop-edit.txt","old_string":"world","new_string":"briev"}}]}
+{"role":"tool","text":"ok: replaced 1 occurrence(s) via exact","tool_call_id":"call_1"}
+{"role":"assistant","text":"Edited the file.","tool_calls":[]}
+turn ok=true reason=stop steps=2 in=32 out=8 persisted=true
+target=[hello briev
+]
+target_bytes=12
+== events ==
+{"type":"tool_call","id":"call_1","name":"edit","args":{"path":"/tmp/codebender-loop-edit.txt","old_string":"world","new_string":"briev"}}
+{"type":"tool_result","id":"call_1","ok":true,"output":"ok: replaced 1 occurrence(s) via exact"}
+{"type":"assistant_delta","text":"Edited the file."}
+{"type":"turn_end","reason":"stop","tokens":{"in":32,"out":8}}
+== wire ==
+records=2
+req0_verbatim=true
+resp0_verbatim=true
+req1_verbatim=true
+resp1_verbatim=true
+== max_steps ==
+reason=max_steps steps=2 ok=true bounded=true turn_end_max=true
+== tool error ==
+reason=stop steps=2 ok=true failed_event=true fed_back=true file_untouched=true

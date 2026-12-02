@@ -1,0 +1,355 @@
+// loop — Phase 4 acceptance for the turn loop (issue #32).
+//
+// The turn loop (src/agent/loop.bv) is the heart of the harness: one user
+// input -> request -> model -> tools -> repeat, bounded by `max_steps`, the
+// transcript the only state. This fixture proves the whole path end to end on
+// the native backend, against a *scripted* model, with no network:
+//
+//   1. a scripted SSE turn drives a REAL edit of a REAL file (the `edit` tool
+//      writes bytes under /tmp), and the settled transcript matches
+//      loop.golden — system + user + assistant-with-tool-calls + tool result +
+//      final assistant;
+//   2. the raw request and the raw SSE body are logged VERBATIM to the D3
+//      `<session>.wire.jsonl` sidecar, one record per model call;
+//   3. `max_steps` bounds a looping script (reason "max_steps", not "stop");
+//   4. a scripted tool error is fed back to the model as a failed tool result,
+//      never fatal — the turn still completes;
+//   5. `protocol.bv` events are produced for the front end, in order.
+//
+// The `edit` dispatch is also the regression test for upstream #204: the
+// `arg_bool_or` extractor returns its `Bool` default, and the edit tool's
+// `replace_all` extraction is the path that failed to codegen before the fix.
+//
+// Deterministic and hermetic: a committed AGENTS.md fixture supplies the repo
+// context (no walk finds the real one), the edit target and the session/wire
+// artifacts live at fixed /tmp paths and are removed before and after, and no
+// timings or run ids are printed. The fixture root is addressed repo-relative
+// because the test binary runs from the repository root (scripts/test.sh).
+//
+// Fixture: tests/fixtures/loop/repo/AGENTS.md
+import "../../src/agent/loop.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "std/os/fs.bv";
+import "std/result.bv";
+
+const LB_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+const LB_CWD: String = "tests/fixtures/loop/repo";
+const LB_TARGET: String = "/tmp/codebender-loop-edit.txt";
+const LB_SESSION: String = "/tmp/codebender-loop-session.jsonl";
+const LB_WIRE: String = "/tmp/codebender-loop-wire.jsonl";
+const LB_SESSION2: String = "/tmp/codebender-loop-session-max.jsonl";
+const LB_WIRE2: String = "/tmp/codebender-loop-wire-max.jsonl";
+const LB_SESSION3: String = "/tmp/codebender-loop-session-err.jsonl";
+const LB_WIRE3: String = "/tmp/codebender-loop-wire-err.jsonl";
+
+// ── small helpers ────────────────────────────────────────────────────────
+
+// lb_bool — Bool -> "true"/"false" for the golden lines.
+defn lb_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// lb_write — write `data` to `path`; a marker line if it did not land.
+defn lb_write(path: String, data: String) [path::Length > 0][true] -> Void {
+    let r: Result<Int, Int> = write_file(path, data);
+    when is_ok(r) == false { println!("LB-WRITE-FAILED " + path); };
+    term;
+};
+
+// lb_read — read `path` back as a String ("<read-error>" on failure).
+defn lb_read(path: String) [true][term::Length >= 0] -> String {
+    let r: Result<String, Int> = read_file(path);
+    when is_err(r) { term "<read-error>"; };
+    term unwrap(r);
+};
+
+// lb_match_at — does `h` contain `needle` starting at byte `i`?
+defn lb_match_at(h: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i + needle::Length > h::Length { term false; };
+    when h[i:i + needle::Length] == needle { term true; };
+    term lb_match_at(h, needle, i + 1);
+};
+
+// lb_contains — substring search.
+defn lb_contains(h: String, needle: String) [true][term == true || term == false] -> Bool {
+    when needle::Length == 0 { term true; };
+    term lb_match_at(h, needle, 0);
+};
+
+// lb_count_at — count non-overlapping occurrences of `needle` from `i`.
+defn lb_count_at(h: String, needle: String, i: Int, acc: Int)
+    [i >= 0 && acc >= 0][term >= acc]
+    -> Int
+{
+    when i + needle::Length > h::Length { term acc; };
+    when h[i:i + needle::Length] == needle { term lb_count_at(h, needle, i + 1, acc + 1); };
+    term lb_count_at(h, needle, i + 1, acc);
+};
+
+// lb_count_occ — the number of occurrences of a non-empty `needle` in `h`.
+defn lb_count_occ(h: String, needle: String) [needle::Length > 0][term >= 0] -> Int {
+    term lb_count_at(h, needle, 0, 0);
+};
+
+// ── scripted SSE builders ────────────────────────────────────────────────
+//
+// The same framing the live transport delivers, built from per-chunk JSON and
+// settled by src/model/stream.bv's `assemble` (the Scripted source path).
+
+// lb_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn lb_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// lb_text — a content-only delta.
+defn lb_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// lb_tool_open — the FIRST fragment of tool call `index`: `id`, `type`, name.
+defn lb_tool_open(index: Int, id: String, name: String)
+    [index >= 0][term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// lb_tool_args — a LATER fragment of tool call `index`: an arguments piece.
+defn lb_tool_args(index: Int, piece: String)
+    [index >= 0][term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// lb_finish — the terminal choice: empty delta, a `finish_reason`.
+defn lb_finish(reason: String) [true][term::Length >= reason::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// lb_usage — an extra chunk carrying token usage and no choice.
+defn lb_usage(uin: Int, uout: Int) [uin >= 0 && uout >= 0][term::Length >= 0] -> String {
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// lb_edit_body — one SSE reply that calls `edit` with exact args (the
+// `replace_all` argument is deliberately omitted, exercising the default).
+defn lb_edit_body(path: String, old: String, new: String)
+    [path::Length > 0][term::Length >= 0]
+    -> String
+{
+    let args: String = "{\"path\":" + json_quote(path)
+        + ",\"old_string\":" + json_quote(old)
+        + ",\"new_string\":" + json_quote(new) + "}";
+    term lb_sse(lb_tool_open(0, "call_1", "edit"))
+        + lb_sse(lb_tool_args(0, args))
+        + lb_sse(lb_finish("tool_calls"))
+        + lb_sse(lb_usage(12, 3))
+        + lb_sse("[DONE]");
+};
+
+// lb_read_body — one SSE reply that calls `read` (used to keep a script
+// looping without mutating anything).
+defn lb_read_body(path: String) [path::Length > 0][term::Length >= 0] -> String {
+    let args: String = "{\"path\":" + json_quote(path) + "}";
+    term lb_sse(lb_tool_open(0, "call_r", "read"))
+        + lb_sse(lb_tool_args(0, args))
+        + lb_sse(lb_finish("tool_calls"))
+        + lb_sse("[DONE]");
+};
+
+// lb_text_body — one SSE reply that is text-only and stops.
+defn lb_text_body(msg: String) [true][term::Length >= 0] -> String {
+    term lb_sse(lb_text(msg)) + lb_sse(lb_finish("stop"))
+        + lb_sse(lb_usage(20, 5)) + lb_sse("[DONE]");
+};
+
+// ── event / message predicates ───────────────────────────────────────────
+
+// lb_is_turn_end — is `e` a TurnEnd with reason `reason`?
+defn lb_is_turn_end(e: Event, reason: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    term match e {
+        TurnEnd(r, _, _) => r == reason,
+        _ => false,
+    };
+};
+
+defn lb_has_turn_end_at(evs: List<Event>, reason: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= evs.Count#() { term false; };
+    when lb_is_turn_end(evs[i], reason) { term true; };
+    term lb_has_turn_end_at(evs, reason, i + 1);
+};
+
+// lb_has_turn_end — does the event list contain a TurnEnd with `reason`?
+defn lb_has_turn_end(evs: List<Event>, reason: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    term lb_has_turn_end_at(evs, reason, 0);
+};
+
+// lb_is_failed_result — a ToolResult event whose ok is false and whose output
+// is the tool's "error: ..." diagnostic.
+defn lb_is_failed_result(e: Event) [true][term == true || term == false] -> Bool {
+    term match e {
+        ToolResult(_, ok, body) => (ok == false) && lb_contains(body, "error:"),
+        _ => false,
+    };
+};
+
+defn lb_has_failed_result_at(evs: List<Event>, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= evs.Count#() { term false; };
+    when lb_is_failed_result(evs[i]) { term true; };
+    term lb_has_failed_result_at(evs, i + 1);
+};
+
+// lb_has_failed_result — does any event report a failed tool result?
+defn lb_has_failed_result(evs: List<Event>) [true][term == true || term == false] -> Bool {
+    term lb_has_failed_result_at(evs, 0);
+};
+
+// lb_is_tool_msg_with_error — a transcript tool message carrying the error.
+defn lb_is_tool_msg_with_error(m: Message) [true][term == true || term == false] -> Bool {
+    let is_tool: Bool = match m.role {
+        Role.Tool => true,
+        _ => false,
+    };
+    term is_tool && lb_contains(m.text, "error:");
+};
+
+defn lb_has_tool_error_at(ms: List<Message>, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= ms.Count#() { term false; };
+    when lb_is_tool_msg_with_error(ms[i]) { term true; };
+    term lb_has_tool_error_at(ms, i + 1);
+};
+
+// lb_has_tool_error — is the failed tool result present in the transcript?
+defn lb_has_tool_error(ms: List<Message>) [true][term == true || term == false] -> Bool {
+    term lb_has_tool_error_at(ms, 0);
+};
+
+// ── pinned stdout (loop.golden) ──────────────────────────────────────────
+//
+// The acceptance is a native golden: `node main` drives the loop and its
+// stdout is pinned by loop.golden. There is deliberately no interpreter `test`
+// block: `brievc test`'s typed path (pipeline::compile_to_typed) skips
+// desugar::rewrite_enum_variant_access, so any test block in a file whose
+// closure contains a qualified imported-enum construction — as loop.bv's
+// `Event.AssistantDelta(...)` and `ModelSource.Scripted(...)` are — fails to
+// compile with "undefined variable 'Event'". Filed upstream as
+// Randozart/briev-lang#207; `brievc build`/`check` are unaffected, so the
+// native golden exercises the loop (including the #204 `edit` dispatch path)
+// without it.
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let tools: List<ToolDoc> = registered_tools;
+
+    // ── Scenario 1: a scripted turn drives a real edit of a real file ──
+    lb_write(LB_TARGET, "hello world\n");
+    remove_file(LB_SESSION);
+    remove_file(LB_WIRE);
+
+    let edit_body: String = lb_edit_body(LB_TARGET, "world", "briev");
+    let final_body: String = lb_text_body("Edited the file.");
+    let bodies: List<String> = [edit_body, final_body];
+    let cfg: TurnConfig = make_turn_config(LB_CWD, LB_MODEL, tools,
+        ModelSource.Scripted(bodies), LB_SESSION, LB_WIRE, default_max_steps());
+    let tr: TurnResult = run_turn(cfg, [], "Replace world with briev in the target file.");
+
+    println!("== transcript ==");
+    print!(messages_to_jsonl(tr.messages));
+    println!("turn ok=" + lb_bool(tr.ok) + " reason=" + tr.reason
+        + " steps=" + (tr.steps as String)
+        + " in=" + (tr.tokens_in as String) + " out=" + (tr.tokens_out as String)
+        + " persisted=" + lb_bool(tr.persisted));
+    let target: String = lb_read(LB_TARGET);
+    println!("target=[" + target + "]");
+    println!("target_bytes=" + (target::Length as String));
+
+    println!("== events ==");
+    foreach i in 0..tr.events.Count#() {
+        print!(event_line(tr.events[i]));
+    };
+
+    // D3: the sidecar holds each call's raw request and raw response verbatim.
+    // The request is rebuilt from the transcript prefix the loop actually sent;
+    // the response is the scripted SSE body exactly.
+    let wire: String = lb_read(LB_WIRE);
+    let want0: String = build_chat_request(LB_MODEL,
+        messages_to_openai_json([tr.messages[0], tr.messages[1]]),
+        tools_to_openai_json(tools));
+    let want1: String = build_chat_request(LB_MODEL,
+        messages_to_openai_json([tr.messages[0], tr.messages[1], tr.messages[2], tr.messages[3]]),
+        tools_to_openai_json(tools));
+    println!("== wire ==");
+    println!("records=" + (lb_count_occ(wire, "{\"request\":") as String));
+    println!("req0_verbatim=" + lb_bool(lb_contains(wire, json_quote(want0))));
+    println!("resp0_verbatim=" + lb_bool(lb_contains(wire, json_quote(edit_body))));
+    println!("req1_verbatim=" + lb_bool(lb_contains(wire, json_quote(want1))));
+    println!("resp1_verbatim=" + lb_bool(lb_contains(wire, json_quote(final_body))));
+
+    // ── Scenario 2: max_steps bounds a looping script ──
+    remove_file(LB_SESSION2);
+    remove_file(LB_WIRE2);
+    let bodies2: List<String> = [lb_read_body("AGENTS.md"), lb_read_body("AGENTS.md")];
+    let cfg2: TurnConfig = make_turn_config(LB_CWD, LB_MODEL, tools,
+        ModelSource.Scripted(bodies2), LB_SESSION2, LB_WIRE2, 2);
+    let tr2: TurnResult = run_turn(cfg2, [], "Keep reading.");
+    println!("== max_steps ==");
+    println!("reason=" + tr2.reason + " steps=" + (tr2.steps as String)
+        + " ok=" + lb_bool(tr2.ok)
+        + " bounded=" + lb_bool(tr2.steps == 2)
+        + " turn_end_max=" + lb_bool(lb_has_turn_end(tr2.events, "max_steps")));
+
+    // ── Scenario 3: a tool error is fed back, not fatal ──
+    lb_write(LB_TARGET, "alpha\n");
+    remove_file(LB_SESSION3);
+    remove_file(LB_WIRE3);
+    let bodies3: List<String> = [lb_edit_body(LB_TARGET, "zzz", "yyy"), lb_text_body("Recovered.")];
+    let cfg3: TurnConfig = make_turn_config(LB_CWD, LB_MODEL, tools,
+        ModelSource.Scripted(bodies3), LB_SESSION3, LB_WIRE3, 4);
+    let tr3: TurnResult = run_turn(cfg3, [], "Try a bad edit, then report.");
+    println!("== tool error ==");
+    println!("reason=" + tr3.reason + " steps=" + (tr3.steps as String)
+        + " ok=" + lb_bool(tr3.ok)
+        + " failed_event=" + lb_bool(lb_has_failed_result(tr3.events))
+        + " fed_back=" + lb_bool(lb_has_tool_error(tr3.messages))
+        + " file_untouched=" + lb_bool(lb_read(LB_TARGET) == "alpha\n"));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(LB_TARGET);
+    remove_file(LB_SESSION);
+    remove_file(LB_WIRE);
+    remove_file(LB_SESSION2);
+    remove_file(LB_WIRE2);
+    remove_file(LB_SESSION3);
+    remove_file(LB_WIRE3);
+
+    done = true;
+    term;
+};

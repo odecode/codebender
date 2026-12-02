@@ -1,0 +1,184 @@
+// request.bv — serialize the transcript and the tool catalogue into the
+// OpenAI chat-completions request shape (issue #32; DESIGN.md §3, §5; D3).
+//
+// The durable transcript (src/agent/session.bv) is our wire shape: compact
+// JSONL with `text`/`tool_calls`/`tool_call_id`. The provider wants a
+// different `messages` array and a `tools` array. This module is that one
+// translation, kept out of the loop so both halves are pure and golden-testable
+// without a socket or a model.
+//
+//   messages_to_openai_json(msgs)
+//     [{"role":"system","content":"..."},
+//      {"role":"user","content":"..."},
+//      {"role":"assistant","content":"...",
+//       "tool_calls":[{"id":"...","type":"function",
+//                      "function":{"name":"...","arguments":"<raw args JSON as a string>"}}]},
+//      {"role":"tool","tool_call_id":"...","content":"..."}]
+//
+//   tools_to_openai_json(tools)
+//     [{"type":"function","function":{"name":"...","description":"...",
+//                                     "parameters":{<JSON Schema>}}}]
+//
+// Two fidelity rules:
+//
+//   1. `function.arguments` is a JSON STRING on the OpenAI wire even though
+//      its content is JSON. `session.ToolCall.args` holds the verbatim JSON
+//      text, so it is embedded with `json_quote` (a string literal), never as
+//      a raw object. Splicing it raw would send an object where the provider
+//      expects a string, and our own openai.bv parser (`field_str`) would read
+//      back "" — the round trip in `messages_to_openai_json` would break.
+//
+//   2. The tool `parameters` are derived from the real request structs in
+//      src/tools/*.bv, not from the human-readable `ToolDoc.args` sketch in
+//      prompt.bv (whose `string`/`int`/`bool` tokens are not JSON). A wrong
+//      argument name here is a bug the model cannot see; `tool_parameters`
+//      is the single place the names are written.
+//
+// Layering (DESIGN.md §4): L5 agent. Depends on std/json.bv,
+// std/string_builder.bv, std/result.bv, the sibling session.bv (transcript
+// types), prompt.bv (`ToolDoc`), and protocol.bv for the shared `json_quote`.
+//
+// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden).
+
+import "std/json.bv";
+import "std/result.bv";
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import "./protocol.bv";
+import "./session.bv";
+import "./prompt.bv";
+
+// ── messages ─────────────────────────────────────────────────────────────
+
+// req_call_obj — one assistant tool call in the request shape. `arguments` is
+// the verbatim `args` JSON embedded as a JSON *string* (rule 1 above).
+defn req_call_obj(c: ToolCall) [true][term::Length >= 2] -> String {
+    term "{\"id\":" + json_quote(c.id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(c.name)
+        + ",\"arguments\":" + json_quote(c.args) + "}}";
+};
+
+// req_calls_json_at — fold `calls[i..n)` into `sb`, comma-separated.
+defn req_calls_json_at(calls: List<ToolCall>, i: Int, sb: StringBuilder)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= calls.Count#() { term sb.buffer; };
+    when i > 0 { sb = append_str(sb, ","); };
+    sb = append_str(sb, req_call_obj(calls[i]));
+    term req_calls_json_at(calls, i + 1, sb);
+};
+
+// req_calls_json — the object body of a `tool_calls` array (no brackets).
+defn req_calls_json(calls: List<ToolCall>) [true][term::Length >= 0] -> String {
+    let sb: StringBuilder = new_builder();
+    term req_calls_json_at(calls, 0, sb);
+};
+
+// req_assistant_obj — an assistant message. `tool_calls` is present only when
+// non-empty; a text-only assistant omits it, which is the canonical provider
+// shape (an empty array is not required and is rejected by some providers).
+defn req_assistant_obj(m: Message) [true][term::Length >= 2] -> String {
+    let base: String = "{\"role\":\"assistant\",\"content\":" + json_quote(m.text);
+    when m.tool_calls.Count#() == 0 { term base + "}"; };
+    term base + ",\"tool_calls\":[" + req_calls_json(m.tool_calls) + "]}";
+};
+
+// req_msg_obj — one transcript message as one request object.
+defn req_msg_obj(m: Message) [true][term::Length >= 2] -> String {
+    term match m.role {
+        Role.System => "{\"role\":\"system\",\"content\":" + json_quote(m.text) + "}",
+        Role.User => "{\"role\":\"user\",\"content\":" + json_quote(m.text) + "}",
+        Role.Assistant => req_assistant_obj(m),
+        Role.Tool => "{\"role\":\"tool\",\"tool_call_id\":" + json_quote(m.tool_call_id)
+            + ",\"content\":" + json_quote(m.text) + "}",
+    };
+};
+
+// messages_to_openai_json_at — fold `msgs[i..n)` into `sb`, comma-separated.
+defn messages_to_openai_json_at(ms: List<Message>, i: Int, sb: StringBuilder)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= ms.Count#() { term sb.buffer; };
+    when i > 0 { sb = append_str(sb, ","); };
+    sb = append_str(sb, req_msg_obj(ms[i]));
+    term messages_to_openai_json_at(ms, i + 1, sb);
+};
+
+// messages_to_openai_json — the whole transcript as the request `messages`
+// array (possibly "[]" for an empty transcript).
+defn messages_to_openai_json(ms: List<Message>) [true][term::Length >= 2] -> String {
+    let sb: StringBuilder = new_builder();
+    term "[" + messages_to_openai_json_at(ms, 0, sb) + "]";
+};
+
+// ── tools ────────────────────────────────────────────────────────────────
+
+// tool_parameters — the JSON Schema for `name`'s arguments. The names and
+// optionality match the request structs in src/tools/*.bv exactly:
+//   read  ReadRequest{path, offset, max_bytes}
+//   write WriteRequest{path, content}
+//   edit  EditRequest{path, old_string, new_string, replace_all}
+//   bash  BashRequest{command, timeout_ms, max_output}
+//   glob  GlobRequest{pattern, root, max_matches}
+//   grep  GrepRequest{pattern, root, max_matches}
+// An unknown name gets a permissive object schema (the loop still rejects an
+// unknown tool call at dispatch, so this is only the catalogue's fallback).
+defn tool_parameters(name: String) [true][term::Length >= 2] -> String {
+    when name == "read" {
+        term "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}"
+            + ",\"offset\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"}}"
+            + ",\"required\":[\"path\"]}";
+    };
+    when name == "write" {
+        term "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}"
+            + ",\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}";
+    };
+    when name == "edit" {
+        term "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}"
+            + ",\"old_string\":{\"type\":\"string\"},\"new_string\":{\"type\":\"string\"}"
+            + ",\"replace_all\":{\"type\":\"boolean\"}}"
+            + ",\"required\":[\"path\",\"old_string\",\"new_string\"]}";
+    };
+    when name == "bash" {
+        term "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}"
+            + ",\"timeout_ms\":{\"type\":\"integer\"},\"max_output\":{\"type\":\"integer\"}}"
+            + ",\"required\":[\"command\"]}";
+    };
+    when name == "glob" {
+        term "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}"
+            + ",\"root\":{\"type\":\"string\"},\"max_matches\":{\"type\":\"integer\"}}"
+            + ",\"required\":[\"pattern\"]}";
+    };
+    when name == "grep" {
+        term "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}"
+            + ",\"root\":{\"type\":\"string\"},\"max_matches\":{\"type\":\"integer\"}}"
+            + ",\"required\":[\"pattern\"]}";
+    };
+    term "{\"type\":\"object\",\"properties\":{}}";
+};
+
+// tool_obj — one registered tool in the request `tools` shape.
+defn tool_obj(t: ToolDoc) [true][term::Length >= 2] -> String {
+    term "{\"type\":\"function\",\"function\":{\"name\":" + json_quote(t.name)
+        + ",\"description\":" + json_quote(t.summary)
+        + ",\"parameters\":" + tool_parameters(t.name) + "}}";
+};
+
+// tools_to_openai_json_at — fold `tools[i..n)` into `sb`, comma-separated.
+defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= tools.Count#() { term sb.buffer; };
+    when i > 0 { sb = append_str(sb, ","); };
+    sb = append_str(sb, tool_obj(tools[i]));
+    term tools_to_openai_json_at(tools, i + 1, sb);
+};
+
+// tools_to_openai_json — the request `tools` array. A tool-free turn passes an
+// empty list and gets "[]" (the shape build_chat_request expects).
+defn tools_to_openai_json(tools: List<ToolDoc>) [true][term::Length >= 2] -> String {
+    let sb: StringBuilder = new_builder();
+    term "[" + tools_to_openai_json_at(tools, 0, sb) + "]";
+};

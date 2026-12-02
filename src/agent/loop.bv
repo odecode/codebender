@@ -1,0 +1,530 @@
+// loop.bv — the turn loop (issue #32; DESIGN.md §3, the heart of the harness).
+//
+// One turn = one user input -> a sequence of model calls and tool executions ->
+// a settled assistant message:
+//
+//   input(msg)
+//     history += user(msg)
+//     loop:
+//       req   = build_request(system_prompt, history, tools)
+//       resp  = model.stream(req)          # SSE, assembled into one message
+//       history += assistant(resp)
+//       if resp has no tool_calls: break
+//       for call in resp.tool_calls:
+//         result = tools.dispatch(call)    # pure, bounded
+//         history += tool(result)
+//       if steps >= max_steps: break
+//     persist(session, history)
+//
+// Design rules this module implements (DESIGN §3):
+//
+//   * THE TRANSCRIPT IS THE STATE. The turn appends typed `Message`s to the
+//     session JSONL (src/agent/session.bv) as it goes and returns the full
+//     transcript; there is no hidden mutable context.
+//   * TOOLS ARE PURE FUNCTIONS of (args, cwd) -> result (src/tools/*.bv). The
+//     loop owns all state; a tool never sees the transcript.
+//   * EVERY MODEL CALL IS LOGGED VERBATIM (D3): the request body and the raw
+//     response body are appended to a `<...>.wire.jsonl` sidecar, one
+//     {"request":...,"response":...} object per call.
+//   * BOUNDED: `max_steps` bounds the model calls in one turn (default 16,
+//     `default_max_steps`), and each tool's own caps bound its output. A tool
+//     error, an unknown tool, and unparseable args are fed back to the model as
+//     a tool result with ok=false — never fatal.
+//
+// The model is injectable AS DATA, not as a callback: function-typed parameters
+// are broken upstream (#202), so the seam is `model_source.ModelSource`
+// (`Live(endpoint, key)` or `Scripted(bodies)`), consumed by
+// src/agent/model_source.bv. The loop also RETURNS its protocol `Event`s as a
+// `List<Event>` (src/agent/protocol.bv); it does not write them to stdout, so a
+// front end or a test owns the wire output.
+//
+// Layering (DESIGN.md §4): L5 agent. Depends on the sibling agent modules
+// (session, prompt, protocol, request, model_source) and the pure tools
+// (read/write/edit/bash/glob/grep). It calls DOWN into the model layer only
+// through model_source.
+//
+// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden).
+
+import "std/json.bv";
+import "std/result.bv";
+import "./protocol.bv";
+import "./session.bv";
+import "./prompt.bv";
+import "./request.bv";
+import "./model_source.bv";
+import "../tools/read.bv";
+import "../tools/write.bv";
+import "../tools/edit.bv";
+import "../tools/bash.bv";
+import "../tools/glob.bv";
+import "../tools/grep.bv";
+
+// The named default step bound: a turn makes at most this many model calls
+// before stopping with reason "max_steps". The transcript of the last call's
+// tool results is kept; the loop simply stops asking.
+defn default_max_steps() [true][term == 16] -> Int {
+    term 16;
+};
+
+// Default cap on glob/grep matches when the request omits `max_matches`. The
+// tools' own default is not visible across the import, so the loop names the
+// same number in one place.
+const LOOP_DEFAULT_MAX_MATCHES: Int = 200;
+
+// ── value types ──────────────────────────────────────────────────────────
+
+// ToolRun — the outcome of one tool dispatch. `ok` is false for a tool error, an
+// unknown tool, or unparseable args; `text` is exactly what is fed back to the
+// model and emitted as the `tool_result` event.
+struct ToolRun {
+    ok: Bool;
+    text: String;
+};
+
+// TurnConfig — everything a turn needs, assembled once. `system_prompt` is the
+// output of prompt.bv; the loop does not re-assemble it per call.
+struct TurnConfig {
+    cwd: String;
+    model_id: String;
+    system_prompt: String;
+    tools: List<ToolDoc>;
+    source: ModelSource;
+    session_path: String;
+    wire_path: String;
+    max_steps: Int;
+};
+
+// TurnResult — the settled turn: the transcript after it, the protocol events
+// it produced, why it stopped, and the token totals. `ok` is false only for a
+// model/transport error or an unwritable wire log; a tool error is a normal
+// result fed back to the model, so it leaves `ok` true.
+struct TurnResult {
+    ok: Bool;
+    messages: List<Message>;
+    events: List<Event>;
+    reason: String;
+    steps: Int;
+    tokens_in: Int;
+    tokens_out: Int;
+    error: String;
+    persisted: Bool;
+};
+
+// DispatchState — the accumulator threaded through one assistant turn's tool
+// calls: the transcript with tool results appended, the events, and whether
+// every session append landed.
+struct DispatchState {
+    messages: List<Message>;
+    events: List<Event>;
+    persisted: Bool;
+};
+
+// ── list builders (pure; the arrow push is the only term) ────────────────
+
+// push_message — `ms` followed by `m`.
+defn push_message(ms: List<Message>, m: Message)
+    [true][term.Count#() == ms.Count#() + 1]
+    -> List<Message>
+{
+    let acc: List<Message> = ms;
+    acc <- m;
+    term acc;
+};
+
+// push_event — `events` followed by `e`.
+defn push_event(events: List<Event>, e: Event)
+    [true][term.Count#() == events.Count#() + 1]
+    -> List<Event>
+{
+    let acc: List<Event> = events;
+    acc <- e;
+    term acc;
+};
+
+// push_delta — an `AssistantDelta` for `text` when it is non-empty, unchanged
+// otherwise (a tool-call-only reply has no text to render).
+defn push_delta(events: List<Event>, text: String)
+    [true][term.Count#() >= events.Count#()]
+    -> List<Event>
+{
+    when text::Length == 0 { term events; };
+    term push_event(events, Event.AssistantDelta(text));
+};
+
+// push_call_events_at — append one `ToolCall` event per call from `i`.
+defn push_call_events_at(events: List<Event>, calls: List<ToolCall>, i: Int)
+    [i >= 0][term.Count#() >= events.Count#()]
+    -> List<Event>
+{
+    when i >= calls.Count#() { term events; };
+    let next: List<Event> = push_event(events, Event.ToolCall(calls[i].id, calls[i].name, calls[i].args));
+    term push_call_events_at(next, calls, i + 1);
+};
+
+// push_call_events — a `ToolCall` event per call, in order.
+defn push_call_events(events: List<Event>, calls: List<ToolCall>)
+    [true][term.Count#() >= events.Count#()]
+    -> List<Event>
+{
+    term push_call_events_at(events, calls, 0);
+};
+
+// to_session_call — a neutral model Call to the transcript ToolCall.
+defn to_session_call(c: Call)
+    [true][term.id == c.id && term.name == c.name && term.args == c.args]
+    -> ToolCall
+{
+    term ToolCall { id: c.id, name: c.name, args: c.args };
+};
+
+// to_session_calls — fold `cs[i..n)` into `acc`.
+defn to_session_calls(cs: List<Call>, i: Int, acc: List<ToolCall>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<ToolCall>
+{
+    when i >= cs.Count#() { term acc; };
+    acc <- to_session_call(cs[i]);
+    term to_session_calls(cs, i + 1, acc);
+};
+
+// ── argument extraction ──────────────────────────────────────────────────
+
+// arg_value — the parsed value of `key`, or Err when `v` is not an object or
+// the key is absent.
+defn arg_value(v: JsonValue, key: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<JsonValue, String>
+{
+    term json_get_value(v, key);
+};
+
+// arg_str — a required string argument.
+defn arg_str(v: JsonValue, key: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<String, String>
+{
+    let r: Result<JsonValue, String> = arg_value(v, key);
+    when is_err(r) { term Err("missing argument \"" + key + "\""); };
+    term match unwrap(r) {
+        StrVal(s) => Ok(s),
+        _ => Err("argument \"" + key + "\" must be a string"),
+    };
+};
+
+// arg_str_or — a string argument, or `def` when absent or not a string.
+defn arg_str_or(v: JsonValue, key: String, def: String)
+    [true][term::Length >= 0]
+    -> String
+{
+    let r: Result<JsonValue, String> = arg_value(v, key);
+    when is_err(r) { term def; };
+    term match unwrap(r) {
+        StrVal(s) => s,
+        _ => def,
+    };
+};
+
+// arg_int_or — an integer argument, or `def` when absent or not an integer.
+defn arg_int_or(v: JsonValue, key: String, def: Int)
+    [true][term >= 0 || term < 0]
+    -> Int
+{
+    let r: Result<JsonValue, String> = arg_value(v, key);
+    when is_err(r) { term def; };
+    term match unwrap(r) {
+        IntVal(n) => n,
+        _ => def,
+    };
+};
+
+// arg_bool_or — a boolean argument, or `def` when absent or not a boolean.
+defn arg_bool_or(v: JsonValue, key: String, def: Bool)
+    [true][term == true || term == false]
+    -> Bool
+{
+    let r: Result<JsonValue, String> = arg_value(v, key);
+    when is_err(r) { term def; };
+    term match unwrap(r) {
+        BoolVal(b) => b,
+        _ => def,
+    };
+};
+
+// ── dispatch ─────────────────────────────────────────────────────────────
+
+// tool_ok — a successful tool result.
+defn tool_ok(body: String) [true][term.ok == true && term.text == body] -> ToolRun {
+    term ToolRun { ok: true, text: body };
+};
+
+// tool_fail — a failed tool result. `body` should be the rendered diagnostic;
+// the convention in the tool modules is an "error: ..." line.
+defn tool_fail(body: String) [true][term.ok == false && term.text == body] -> ToolRun {
+    term ToolRun { ok: false, text: body };
+};
+
+// run_read — the read tool. On success the byte window is fed back after the
+// renderer's one-line summary (the model needs the bytes); on failure the
+// renderer's error line is the whole result.
+defn run_read(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(v, "path");
+    when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
+    let off: Int = arg_int_or(v, "offset", 0);
+    let cap: Int = arg_int_or(v, "max_bytes", 0);
+    let o: ReadOutcome = read_bytes(make_read_request(unwrap(pr), off, cap), cwd);
+    when o.ok == false { term tool_fail(render_read(o)); };
+    term tool_ok(render_read(o) + "\n" + o.content);
+};
+
+// run_write — the write tool.
+defn run_write(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(v, "path");
+    when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
+    let cr: Result<String, String> = arg_str(v, "content");
+    when is_err(cr) { term tool_fail("error: " + unwrap_err(cr)); };
+    let o: WriteOutcome = write_bytes(make_write_request(unwrap(pr), unwrap(cr)), cwd);
+    when o.ok == false { term tool_fail(render_write(o)); };
+    term tool_ok(render_write(o));
+};
+
+// run_edit — the str_replace edit tool.
+defn run_edit(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(v, "path");
+    when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
+    let oo: Result<String, String> = arg_str(v, "old_string");
+    when is_err(oo) { term tool_fail("error: " + unwrap_err(oo)); };
+    let nr: Result<String, String> = arg_str(v, "new_string");
+    when is_err(nr) { term tool_fail("error: " + unwrap_err(nr)); };
+    let all: Bool = arg_bool_or(v, "replace_all", false);
+    let req: EditRequest = make_request(unwrap(pr), unwrap(oo), unwrap(nr), all);
+    let o: EditOutcome = str_replace(req, cwd);
+    when o.ok == false { term tool_fail(render_outcome(o)); };
+    term tool_ok(render_outcome(o));
+};
+
+// run_bash — the bounded shell tool. On success the captured output follows the
+// renderer's exit/timeout line; on a request error or timeout the renderer's
+// line is the whole result.
+defn run_bash(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let cr: Result<String, String> = arg_str(v, "command");
+    when is_err(cr) { term tool_fail("error: " + unwrap_err(cr)); };
+    let t: Int = arg_int_or(v, "timeout_ms", 0);
+    let cap: Int = arg_int_or(v, "max_output", 0);
+    let o: BashOutcome = bash_run(make_bash_request(unwrap(cr), t, cap), cwd);
+    when o.ok == false { term tool_fail(render_bash_outcome(o)); };
+    term tool_ok(render_bash_outcome(o) + "\n" + o.captured);
+};
+
+// run_glob — the path-pattern tool.
+defn run_glob(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(v, "pattern");
+    when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
+    let root: String = arg_str_or(v, "root", ".");
+    let maxm: Int = arg_int_or(v, "max_matches", LOOP_DEFAULT_MAX_MATCHES);
+    let req: GlobRequest = GlobRequest {
+        pattern: unwrap(pr),
+        root: root,
+        max_matches: maxm,
+    };
+    let r: GlobResult = glob(req, cwd);
+    when r.ok == false { term tool_fail(render_glob(r)); };
+    term tool_ok(render_glob(r));
+};
+
+// run_grep — the content-search tool.
+defn run_grep(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(v, "pattern");
+    when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
+    let root: String = arg_str_or(v, "root", ".");
+    let maxm: Int = arg_int_or(v, "max_matches", LOOP_DEFAULT_MAX_MATCHES);
+    let req: GrepRequest = GrepRequest {
+        pattern: unwrap(pr),
+        root: root,
+        max_matches: maxm,
+    };
+    let r: GrepResult = grep(req, cwd);
+    when r.ok == false { term tool_fail(render_grep(r)); };
+    term tool_ok(render_grep(r));
+};
+
+// dispatch_tool — route one tool call by name. An unknown name or unparseable
+// args is a failed result, never fatal (DESIGN §3: a tool error is fed back).
+defn dispatch_tool(cwd: String, name: String, args: String)
+    [true][term.text::Length >= 0]
+    -> ToolRun
+{
+    let pr: Result<JsonValue, String> = json_parse(args);
+    when is_err(pr) {
+        term tool_fail("error: invalid args for " + name + ": " + unwrap_err(pr));
+    };
+    let v: JsonValue = unwrap(pr);
+    when name == "read" { term run_read(v, cwd); };
+    when name == "write" { term run_write(v, cwd); };
+    when name == "edit" { term run_edit(v, cwd); };
+    when name == "bash" { term run_bash(v, cwd); };
+    when name == "glob" { term run_glob(v, cwd); };
+    when name == "grep" { term run_grep(v, cwd); };
+    term tool_fail("error: unknown tool \"" + name + "\"");
+};
+
+// dispatch_all — dispatch every call from `i`, appending a tool message (and a
+// ToolResult event) for each. A failed session append is recorded in
+// `persisted`, not raised: the in-memory transcript stays authoritative.
+defn dispatch_all(session_path: String, cwd: String, msgs: List<Message>,
+                  events: List<Event>, calls: List<ToolCall>, i: Int)
+    [i >= 0 && session_path != ""][term.messages.Count#() >= msgs.Count#()]
+    -> DispatchState
+{
+    check session_path != "";
+    when i >= calls.Count#() {
+        term DispatchState { messages: msgs, events: events, persisted: true };
+    };
+    let call: ToolCall = calls[i];
+    let run: ToolRun = dispatch_tool(cwd, call.name, call.args);
+    let tm: Message = tool_msg(run.text, call.id);
+    let landed: Bool = append_message(session_path, tm);
+    let msgs1: List<Message> = push_message(msgs, tm);
+    let evs1: List<Event> = push_event(events, Event.ToolResult(call.id, run.ok, run.text));
+    let rest: DispatchState = dispatch_all(session_path, cwd, msgs1, evs1, calls, i + 1);
+    term DispatchState {
+        messages: rest.messages,
+        events: rest.events,
+        persisted: landed && rest.persisted,
+    };
+};
+
+// ── turn assembly ────────────────────────────────────────────────────────
+
+// make_turn_config — assemble the system prompt (prompt.bv) and package the
+// turn inputs. Pure: the same inputs produce the same config.
+defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
+                      source: ModelSource, session_path: String, wire_path: String,
+                      max_steps: Int)
+    [max_steps > 0 && session_path != "" && wire_path != ""]
+    [term.max_steps == max_steps && term.max_steps > 0
+        && term.session_path == session_path && term.wire_path == wire_path
+        && term.system_prompt::Length > 0]
+    -> TurnConfig
+{
+    let sp: String = build_system_prompt(cwd, tools, model_id);
+    term TurnConfig {
+        cwd: cwd,
+        model_id: model_id,
+        system_prompt: sp,
+        tools: tools,
+        source: source,
+        session_path: session_path,
+        wire_path: wire_path,
+        max_steps: max_steps,
+    };
+};
+
+// turn_result — package the settled state.
+defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, tin: Int,
+                 tout: Int, persisted: Bool, ok: Bool, reason: String, err: String)
+    [steps >= 0]
+    [term.steps == steps && term.reason == reason && term.ok == ok]
+    -> TurnResult
+{
+    term TurnResult {
+        ok: ok,
+        messages: msgs,
+        events: events,
+        reason: reason,
+        steps: steps,
+        tokens_in: tin,
+        tokens_out: tout,
+        error: err,
+        persisted: persisted,
+    };
+};
+
+// append_wire — append one verbatim {"request":...,"response":...} record to
+// the D3 sidecar. False when the file cannot be appended.
+defn append_wire(path: String, request: String, response: String)
+    [path != ""][term == true || term == false]
+    -> Bool
+{
+    let line: String = "{\"request\":" + json_quote(request)
+        + ",\"response\":" + json_quote(response) + "}";
+    term append_line(path, line);
+};
+
+// loop_run — one turn's model/tool loop. `steps` is the number of model calls
+// already made (also the Scripted cursor); `tin`/`tout` are the running token
+// totals. Terminates at "stop" (no tool calls), "max_steps" (the bound), or
+// "error" (the model call failed).
+defn loop_run(cfg: TurnConfig, msgs: List<Message>, events: List<Event>,
+              steps: Int, tin: Int, tout: Int, persisted: Bool)
+    [steps >= 0 && cfg.session_path != "" && cfg.wire_path != ""]
+    [term.steps >= steps]
+    -> TurnResult
+{
+    when steps >= cfg.max_steps {
+        let evs: List<Event> = push_event(events, Event.TurnEnd("max_steps", tin, tout));
+        term turn_result(msgs, evs, steps, tin, tout, persisted, true, "max_steps", "");
+    };
+
+    let mjson: String = messages_to_openai_json(msgs);
+    let tjson: String = tools_to_openai_json(cfg.tools);
+    let mr: Result<ModelExchange, String> = model_call(cfg.source, steps, cfg.model_id, mjson, tjson);
+    when is_err(mr) {
+        let msg: String = unwrap_err(mr);
+        let e1: List<Event> = push_event(events, Event.ErrorEvent(msg));
+        let e2: List<Event> = push_event(e1, Event.TurnEnd("error", tin, tout));
+        term turn_result(msgs, e2, steps, tin, tout, persisted, false, "error", msg);
+    };
+
+    let ex: ModelExchange = unwrap(mr);
+    when append_wire(cfg.wire_path, ex.request, ex.response) == false {
+        let msg: String = "cannot write wire log " + cfg.wire_path;
+        let e1: List<Event> = push_event(events, Event.ErrorEvent(msg));
+        let e2: List<Event> = push_event(e1, Event.TurnEnd("error", tin, tout));
+        term turn_result(msgs, e2, steps, tin, tout, persisted, false, "error", msg);
+    };
+
+    let tin2: Int = tin + ex.reply.usage_in;
+    let tout2: Int = tout + ex.reply.usage_out;
+    let calls: List<ToolCall> = to_session_calls(ex.reply.calls, 0, []);
+    let am: Message = assistant_calls(ex.reply.text, calls);
+    let landed: Bool = append_message(cfg.session_path, am);
+    let persisted2: Bool = persisted && landed;
+    let msgs1: List<Message> = push_message(msgs, am);
+    let evs1: List<Event> = push_delta(events, ex.reply.text);
+    let evs2: List<Event> = push_call_events(evs1, calls);
+    let steps2: Int = steps + 1;
+
+    when calls.Count#() == 0 {
+        let evs3: List<Event> = push_event(evs2, Event.TurnEnd("stop", tin2, tout2));
+        term turn_result(msgs1, evs3, steps2, tin2, tout2, persisted2, true, "stop", "");
+    };
+
+    let dr: DispatchState = dispatch_all(cfg.session_path, cfg.cwd, msgs1, evs2, calls, 0);
+    let persisted3: Bool = persisted2 && dr.persisted;
+    when steps2 >= cfg.max_steps {
+        let evs3: List<Event> = push_event(dr.events, Event.TurnEnd("max_steps", tin2, tout2));
+        term turn_result(dr.messages, evs3, steps2, tin2, tout2, persisted3, true, "max_steps", "");
+    };
+    term loop_run(cfg, dr.messages, dr.events, steps2, tin2, tout2, persisted3);
+};
+
+// run_turn — run one turn: append `user_text` to `history` (prepending the
+// system message when the transcript is empty), then loop until the model stops
+// or `max_steps` is reached. The returned `messages` is the full transcript.
+defn run_turn(cfg: TurnConfig, history: List<Message>, user_text: String)
+    [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
+    [term.steps >= 0 && term.messages.Count#() >= history.Count#()]
+    -> TurnResult
+{
+    let msgs0: List<Message> = history;
+    let persisted0: Bool = true;
+    when history.Count#() == 0 {
+        let sm: Message = system_msg(cfg.system_prompt);
+        persisted0 = append_message(cfg.session_path, sm);
+        msgs0 = push_message(history, sm);
+    };
+    let um: Message = user_msg(user_text);
+    let persisted1: Bool = persisted0 && append_message(cfg.session_path, um);
+    let msgs1: List<Message> = push_message(msgs0, um);
+    term loop_run(cfg, msgs1, [], 0, 0, 0, persisted1);
+};
