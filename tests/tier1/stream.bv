@@ -1,0 +1,291 @@
+// stream — acceptance for issue #9: SSE-delta assembly into one assistant message.
+//
+// The module under test is src/model/stream.bv (L4). Ticket #9's criteria:
+//
+//   1. a canned SSE stream reconstructs a text reply byte-for-byte;
+//   2. a streamed tool call whose `arguments` are split across deltas
+//      reassembles to valid JSON;
+//   3. multiple concurrent tool calls (interleaved, keyed by index) stay
+//      separate and end up index-ordered;
+//   4. `data: [DONE]` terminates the stream cleanly;
+//   5. `scripts/test.sh` green.
+// Plus the protocol note: an `assistant_delta` event per content piece, as it
+// arrives, returned by `asm_feed`.
+//
+// Everything is offline: the canned `text/event-stream` bodies are built here
+// from per-chunk JSON, framed by a tiny `mk_sse` helper, and parsed by the
+// pinned std/net/sse.bv. No socket, no key. The `test` blocks assert the facts
+// through the interpreter; the `main` node pins the same facts on stdout
+// (stream.golden). There is no live path — #8's `CODEBENDER_OPENAI_LIVE` covers
+// the live transport, and this module is pure assembly over whatever bytes the
+// transport delivers.
+//
+// The canned chunk JSON is exactly the OpenAI streaming wire shape: one
+// `choices[0].delta` per chunk, tool-call fragments keyed by
+// `delta.tool_calls[i].index`, the first fragment carrying `id`/`name`, a
+// trailing `usage` chunk, and a final `data: [DONE]`.
+import "std/net/sse.bv";
+import "std/json.bv";
+import "std/result.bv";
+import "../../src/model/stream.bv";
+
+// ── Canned-stream builders ───────────────────────────────────────────────
+//
+// Each builder returns ONE chunk's JSON; `mk_sse` frames it as an SSE event.
+// `json_quote` (reused from openai.bv through stream.bv) handles the escaping,
+// so the canned arguments survive verbatim rather than being hand-escaped.
+
+// mk_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn mk_sse(payload: String)
+    [true]
+    [term::Length >= payload::Length]
+    -> String
+{
+    term "data: " + payload + "\n\n";
+};
+
+// mk_text — a content-only delta.
+defn mk_text(s: String)
+    [true]
+    [term::Length >= s::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// mk_tool_open — the FIRST fragment of tool call `index`: carries `id`,
+// `type` and `function.name`, with an empty `arguments`.
+defn mk_tool_open(index: Int, id: String, name: String)
+    [index >= 0]
+    [term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// mk_tool_args — a LATER fragment of tool call `index`: only an
+// `function.arguments` piece.
+defn mk_tool_args(index: Int, piece: String)
+    [index >= 0]
+    [term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// mk_finish — the terminal choice: empty delta, a `finish_reason`.
+defn mk_finish(reason: String)
+    [true]
+    [term::Length >= reason::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// mk_usage — an extra chunk carrying usage and no choice.
+defn mk_usage(uin: Int, uout: Int)
+    [uin >= 0 && uout >= 0]
+    [term::Length >= 0]
+    -> String
+{
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// evt_text — the delta text of an event, or a marker for any other event.
+defn evt_text(e: Event)
+    [true]
+    [term::Length >= 0]
+    -> String
+{
+    term match e {
+        AssistantDelta(t) => t,
+        _ => "<other>",
+    };
+};
+
+// ── Acceptance assertions (run by the interpreter) ───────────────────────
+
+// 1: text reconstructs byte-for-byte.
+test text_reconstructs_byte_for_byte {
+    let body: String = mk_sse(mk_text("Hel")) + mk_sse(mk_text("lo, "))
+        + mk_sse(mk_text("world!")) + mk_sse("[DONE]");
+    let rep: ChatReply = unwrap(assemble(body));
+    expect rep.text == "Hello, world!";
+    expect rep.tool_calls.Count#() == 0;
+};
+
+// 2: arguments split across deltas reassemble to the same bytes, and parse.
+test tool_args_split_reassemble {
+    let want: String = "{\"a\":1,\"b\":2}";
+    let body: String = mk_sse(mk_tool_open(0, "call_9", "edit"))
+        + mk_sse(mk_tool_args(0, "{\"a\""))
+        + mk_sse(mk_tool_args(0, ":1,"))
+        + mk_sse(mk_tool_args(0, "\"b\":2}"))
+        + mk_sse(mk_finish("tool_calls"))
+        + mk_sse("[DONE]");
+    let rep: ChatReply = unwrap(assemble(body));
+    expect rep.text == "";
+    expect rep.tool_calls.Count#() == 1;
+    expect rep.tool_calls[0].id == "call_9";
+    expect rep.tool_calls[0].name == "edit";
+    expect rep.tool_calls[0].args == want;
+    expect is_ok(json_parse(rep.tool_calls[0].args));
+};
+
+// 3: two calls whose fragments interleave stay separate and index-ordered.
+test multiple_calls_by_index {
+    let body: String = mk_sse(mk_tool_open(0, "call_1", "read"))
+        + mk_sse(mk_tool_open(1, "call_2", "glob"))
+        + mk_sse(mk_tool_args(0, "{\"path\":\""))
+        + mk_sse(mk_tool_args(1, "{\"p\":\""))
+        + mk_sse(mk_tool_args(0, "src/x.bv\"}"))
+        + mk_sse(mk_tool_args(1, "*.bv\"}"))
+        + mk_sse(mk_finish("tool_calls"))
+        + mk_sse("[DONE]");
+    let rep: ChatReply = unwrap(assemble(body));
+    expect rep.tool_calls.Count#() == 2;
+    expect rep.tool_calls[0].id == "call_1";
+    expect rep.tool_calls[0].name == "read";
+    expect rep.tool_calls[0].args == "{\"path\":\"src/x.bv\"}";
+    expect rep.tool_calls[1].id == "call_2";
+    expect rep.tool_calls[1].name == "glob";
+    expect rep.tool_calls[1].args == "{\"p\":\"*.bv\"}";
+    expect is_ok(json_parse(rep.tool_calls[0].args));
+    expect is_ok(json_parse(rep.tool_calls[1].args));
+};
+
+// 3b: an out-of-order index still lands in index order.
+test index_order_independent_of_arrival {
+    let body: String = mk_sse(mk_tool_open(2, "call_2", "glob"))
+        + mk_sse(mk_tool_open(0, "call_0", "read"))
+        + mk_sse(mk_tool_open(1, "call_1", "edit"))
+        + mk_sse(mk_tool_args(1, "{}"))
+        + mk_sse("[DONE]");
+    let rep: ChatReply = unwrap(assemble(body));
+    expect rep.tool_calls.Count#() == 3;
+    expect rep.tool_calls[0].id == "call_0";
+    expect rep.tool_calls[1].id == "call_1";
+    expect rep.tool_calls[2].id == "call_2";
+    expect rep.tool_calls[1].args == "{}";
+};
+
+// 4: [DONE] terminates; later chunks are ignored.
+test done_terminates {
+    let body: String = mk_sse(mk_text("hi")) + mk_sse("[DONE]")
+        + mk_sse(mk_text("IGNORED"));
+    let rep: ChatReply = unwrap(assemble(body));
+    expect rep.text == "hi";
+
+    let a: ChatAssembler = asm_new();
+    expect is_ok(asm_feed(a, mk_text("x")));
+    expect is_ok(asm_feed(a, "[DONE]"));
+    expect asm_is_done(a);
+    let after: List<Event> = unwrap(asm_feed(a, mk_text("y")));
+    expect after.Count#() == 0;
+    expect a.text == "x";
+};
+
+// protocol: one assistant_delta event per content piece, in arrival order.
+test assistant_delta_events {
+    let body: String = mk_sse(mk_text("Hel")) + mk_sse(mk_text("lo"))
+        + mk_sse("[DONE]");
+    let evs: List<SseEvent> = sse_parse(body);
+    let a: ChatAssembler = asm_new();
+    let got: List<Event> = [];
+    foreach i in 0..evs.Count#() {
+        let r: Result<List<Event>, String> = asm_feed(a, evs[i].data);
+        expect is_ok(r);
+        let es: List<Event> = unwrap(r);
+        foreach j in 0..es.Count#() {
+            got <- es[j];
+        };
+    };
+    expect got.Count#() == 2;
+    expect evt_text(got[0]) == "Hel";
+    expect evt_text(got[1]) == "lo";
+};
+
+// usage is captured; finish_reason is captured.
+test usage_and_finish_captured {
+    let body: String = mk_sse(mk_text("ok")) + mk_sse(mk_finish("stop"))
+        + mk_sse(mk_usage(11, 7)) + mk_sse("[DONE]");
+    let a: ChatAssembler = asm_new();
+    expect is_ok(asm_feed_body(a, sse_parse(body), 0));
+    let rep: ChatReply = asm_finish(a);
+    expect rep.text == "ok";
+    expect rep.usage_in == 11;
+    expect rep.usage_out == 7;
+    expect asm_finish_reason(a) == "stop";
+};
+
+// a chunk that is not JSON is an explicit Err, never a silent empty reply.
+test malformed_chunk_is_err {
+    let a: ChatAssembler = asm_new();
+    expect is_err(asm_feed(a, "not json"));
+};
+
+// ── Pinned stdout (stream.golden) ────────────────────────────────────────
+
+node main [beginprogram][true] {
+    // 1 + protocol: byte-for-byte text, with each delta printed as it arrives.
+    println!("== text ==");
+    let text_body: String = mk_sse(mk_text("Hel")) + mk_sse(mk_text("lo, "))
+        + mk_sse(mk_text("world!")) + mk_sse("[DONE]");
+    let evs: List<SseEvent> = sse_parse(text_body);
+    let a: ChatAssembler = asm_new();
+    foreach i in 0..evs.Count#() {
+        let r: Result<List<Event>, String> = asm_feed(a, evs[i].data);
+        when is_ok(r) {
+            let es: List<Event> = unwrap(r);
+            foreach j in 0..es.Count#() {
+                println!("delta=[" + evt_text(es[j]) + "]");
+            };
+        };
+    };
+    let rep: ChatReply = asm_finish(a);
+    println!("text=[" + rep.text + "] calls=" + (rep.tool_calls.Count#() as String)
+        + " in=" + (rep.usage_in as String) + " out=" + (rep.usage_out as String)
+        + " done=" + (asm_is_done(a) as String));
+
+    // 2 + 3: interleaved, index-keyed tool calls reassemble.
+    println!("== tools ==");
+    let tool_body: String = mk_sse(mk_tool_open(0, "call_1", "read"))
+        + mk_sse(mk_tool_open(1, "call_2", "glob"))
+        + mk_sse(mk_tool_args(0, "{\"path\":\""))
+        + mk_sse(mk_tool_args(1, "{\"p\":\""))
+        + mk_sse(mk_tool_args(0, "src/x.bv\"}"))
+        + mk_sse(mk_tool_args(1, "*.bv\"}"))
+        + mk_sse(mk_finish("tool_calls"))
+        + mk_sse(mk_usage(11, 7))
+        + mk_sse("[DONE]");
+    let ta: ChatAssembler = asm_new();
+    let tr: Result<Bool, String> = asm_feed_body(ta, sse_parse(tool_body), 0);
+    let trep: ChatReply = asm_finish(ta);
+    println!("calls=" + (trep.tool_calls.Count#() as String)
+        + " done=" + (unwrap(tr) as String));
+    foreach i in 0..trep.tool_calls.Count#() {
+        println!("call" + (i as String) + " id=[" + trep.tool_calls[i].id
+            + "] name=[" + trep.tool_calls[i].name + "] args=[" + trep.tool_calls[i].args
+            + "] json_ok=" + (is_ok(json_parse(trep.tool_calls[i].args)) as String));
+    };
+    println!("finish_reason=[" + asm_finish_reason(ta) + "] in=" + (trep.usage_in as String)
+        + " out=" + (trep.usage_out as String));
+
+    // 4: [DONE] stops the stream; a malformed chunk is an error.
+    println!("== done ==");
+    let dbody: String = mk_sse(mk_text("hi")) + mk_sse("[DONE]")
+        + mk_sse(mk_text("IGNORED"));
+    let drep: ChatReply = unwrap(assemble(dbody));
+    println!("text=[" + drep.text + "]");
+    let b: ChatAssembler = asm_new();
+    let bad: Result<List<Event>, String> = asm_feed(b, "not json");
+    println!("malformed_is_err=" + (is_err(bad) as String));
+
+    endprogram 0;
+};

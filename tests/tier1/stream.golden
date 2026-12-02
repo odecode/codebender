@@ -1,0 +1,13 @@
+== text ==
+delta=[Hel]
+delta=[lo, ]
+delta=[world!]
+text=[Hello, world!] calls=0 in=0 out=0 done=true
+== tools ==
+calls=2 done=true
+call0 id=[call_1] name=[read] args=[{"path":"src/x.bv"}] json_ok=true
+call1 id=[call_2] name=[glob] args=[{"p":"*.bv"}] json_ok=true
+finish_reason=[tool_calls] in=11 out=7
+== done ==
+text=[hi]
+malformed_is_err=true
