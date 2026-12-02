@@ -1,0 +1,188 @@
+// src/tools/bash.bv — the bounded shell tool (issue #28; DESIGN.md §3, §4).
+//
+// The shell is the most powerful and the most dangerous tool, so it is the
+// most tightly bounded. This wraps src/agent/bounded.bv — the wall-clock
+// timeout and output truncation over the raw syscall lane (#10) — as a pure
+// `(req, cwd) -> result` function, per DESIGN.md §3 ("tools are pure functions
+// of (args, cwd) -> result"; "bounded everything"). It re-implements no
+// fork/exec of its own.
+//
+// What it does:
+//   * runs `req.command` under `/bin/sh -c`, in the session cwd;
+//   * captures stdout+stderr into one bounded string (the truncation marker
+//     from bounded.bv travels with it);
+//   * reports the exit code and a `timed_out` flag — a command that outlives
+//     the deadline is killed and reported as timed out, never as success;
+//   * supplies defaults when the request's timeout/cap are absent (<= 0) and
+//     clamps them to safe maxima.
+//
+// cwd: `run_with_timeout` runs `/bin/sh -c <cmd>` in the *current process*
+// cwd. To honor the tool's `cwd` argument without mutating process state, the
+// command is prefixed with `cd -- <quoted cwd> && `. The cwd is spliced as a
+// single-quoted shell word (embedded `'` escaped as `'\''`), so spaces, quotes
+// and shell metacharacters in the path cannot break out of the word; `cd --`
+// stops a leading `-` being read as a cd option. This keeps the tool pure: no
+// chdir, no global state.
+//
+// Layer: L5 agent (src/tools/*). Depends only on src/agent/bounded.bv.
+//
+// Verified on the pinned toolchain: see tests/tier1/tools_bash.bv.
+
+import "../agent/bounded.bv";
+
+// ── bounds ───────────────────────────────────────────────────────────────
+// Defaults when the request omits a bound, and the ceilings a request cannot
+// exceed. A request may ask for a *tighter* bound; it may not lift the cap.
+const DEFAULT_TIMEOUT_MS: Int = 120000; // 2 minutes
+const MAX_TIMEOUT_MS: Int = 600000;     // 10 minutes
+const DEFAULT_MAX_OUTPUT: Int = 65536;  // 64 KiB
+const MAX_MAX_OUTPUT: Int = 1048576;    // 1 MiB
+
+// ── value types ──────────────────────────────────────────────────────────
+
+// BashRequest — the bash tool arguments. `timeout_ms`/`max_output` <= 0 mean
+// "use the default"; a positive value is clamped to the safe maximum.
+struct BashRequest {
+    command: String;
+    timeout_ms: Int;
+    max_output: Int;
+};
+
+// BashOutcome — the tool result. `captured` is the bounded stdout+stderr (with
+// the truncation marker appended when the cap was reached). `ok` is true when
+// the command ran to a normal conclusion; a non-zero exit code is still
+// `ok` — `exit_code` carries command success — while a timeout or a request
+// error is `ok == false`. (`output` is a lexer keyword, so the field is named
+// `captured`, matching ExecOutcome.)
+struct BashOutcome {
+    ok: Bool;
+    captured: String;
+    exit_code: Int;
+    timed_out: Bool;
+    truncated: Bool;
+    error: String;
+};
+
+// ── small helpers ────────────────────────────────────────────────────────
+
+// clamp_timeout — a positive request is capped at MAX_TIMEOUT_MS; <= 0 takes
+// the default. The result is always positive (a precondition of
+// run_with_timeout).
+export defn clamp_timeout(ms: Int) [true][term > 0] -> Int {
+    when ms <= 0 { term DEFAULT_TIMEOUT_MS; };
+    when ms > MAX_TIMEOUT_MS { term MAX_TIMEOUT_MS; };
+    term ms;
+};
+
+// clamp_max_output — a positive request is capped at MAX_MAX_OUTPUT; <= 0
+// takes the default. The result is always positive.
+export defn clamp_max_output(n: Int) [true][term > 0] -> Int {
+    when n <= 0 { term DEFAULT_MAX_OUTPUT; };
+    when n > MAX_MAX_OUTPUT { term MAX_MAX_OUTPUT; };
+    term n;
+};
+
+// shell_single_quote — wrap `s` in single quotes so it is exactly one literal
+// shell word. Every embedded single quote becomes `'\''` (close quote, escaped
+// quote, reopen) — the standard POSIX-safe splice. No byte of `s` is left
+// unquoted, so no shell metacharacter in the path can be interpreted.
+export defn shell_single_quote(s: String) [true][term::Length >= s::Length] -> String {
+    term "'" + quote_loop(s, 0, "") + "'";
+};
+
+// quote_loop — append each byte of `s` to `acc`, expanding a single quote to
+// the four-byte `'\''` sequence. Recursive so the tail call is the only term.
+defn quote_loop(s: String, i: Int, acc: String)
+    [i >= 0 && i <= s::Length][term::Length >= 0] -> String
+{
+    when i >= s::Length { term acc; };
+    when s[i:i + 1] == "'" {
+        term quote_loop(s, i + 1, acc + "'\\''");
+    };
+    term quote_loop(s, i + 1, acc + s[i:i + 1]);
+};
+
+// with_cwd — prefix `cmd` with a cwd change. An empty `cwd` leaves the command
+// in the process cwd (no prefix); otherwise `cd -- <quoted cwd> && cmd`, so
+// the command runs in the requested directory without a chdir.
+defn with_cwd(cmd: String, cwd: String) [true][term::Length >= cmd::Length] -> String {
+    when cwd::Length == 0 { term cmd; };
+    term "cd -- " + shell_single_quote(cwd) + " && " + cmd;
+};
+
+// ── outcomes ─────────────────────────────────────────────────────────────
+
+// error_outcome — a request-level failure (nothing ran). Empty capture, exit
+// code -1, not timed out, `ok == false`.
+defn error_outcome(msg: String)
+    [msg::Length >= 0][term.ok == false && term.error == msg]
+    -> BashOutcome
+{
+    term BashOutcome {
+        ok: false,
+        captured: "",
+        exit_code: 0 - 1,
+        timed_out: false,
+        truncated: false,
+        error: msg,
+    };
+};
+
+// ── public API ───────────────────────────────────────────────────────────
+
+// make_bash_request — build a request; the bound fields carry through as
+// given (0 or negative means "use the default").
+defn make_bash_request(command: String, timeout_ms: Int, max_output: Int)
+    [true][term.command == command]
+    -> BashRequest
+{
+    term BashRequest { command: command, timeout_ms: timeout_ms, max_output: max_output };
+};
+
+// bash_run — run `req.command` under `/bin/sh -c` in `cwd`, bounded by
+// `req.timeout_ms` and `req.max_output` (defaulted and clamped). Pure: it
+// reads no loop state and mutates no process state — the cwd is applied with a
+// `cd` prefix, not a chdir. An empty command is a clear request error.
+defn bash_run(req: BashRequest, cwd: String)
+    [true][term.exit_code >= -1]
+    -> BashOutcome
+{
+    when req.command::Length > 0 {
+        let timeout: Int = clamp_timeout(req.timeout_ms);
+        check timeout > 0;
+        let cap: Int = clamp_max_output(req.max_output);
+        check cap > 0;
+        let full: String = with_cwd(req.command, cwd);
+        // `run_with_timeout` requires `cmd != ""`. The compiler cannot derive
+        // that from `with_cwd`'s length postcondition (`!= ""` and `Length > 0`
+        // are not equated), so establish it with a guard — the idiom the
+        // call-gate error names. It is never false here: `req.command` is
+        // non-empty and `with_cwd` preserves at least that many bytes.
+        when full != "" {
+            let e: ExecOutcome = run_with_timeout(full, timeout, cap);
+            term BashOutcome {
+                ok: e.timed_out == false,
+                captured: e.captured,
+                exit_code: e.exit_code,
+                timed_out: e.timed_out,
+                truncated: e.truncated,
+                error: "",
+            };
+        };
+    };
+    term error_outcome("empty command");
+};
+
+// render_bash_outcome — a one-line human/agent-readable summary.
+defn render_bash_outcome(o: BashOutcome) [true][term::Length >= 0] -> String {
+    when o.error::Length > 0 { term "error: " + o.error; };
+    let suffix: String = render_suffix(o.truncated);
+    when o.timed_out { term "timeout: killed after the deadline" + suffix; };
+    term "exit " + (o.exit_code as String) + suffix;
+};
+
+// render_suffix — the truncation note, or nothing.
+defn render_suffix(truncated: Bool) [true][term::Length >= 0] -> String {
+    when truncated { term " (output truncated)"; };
+    term "";
+};
