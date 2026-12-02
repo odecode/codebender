@@ -1,0 +1,374 @@
+// stream.bv — assemble an SSE delta stream into ONE assistant message (L4 model).
+//
+// Issue #9. The streaming counterpart to openai.bv (#8): where `chat` parses a
+// single JSON response into a `ChatReply`, this module consumes the
+// `text/event-stream` body an OpenAI-compatible provider returns for
+// `"stream":true` and settles it into the same `ChatReply`. The turn loop
+// (DESIGN.md §3, `resp = model.stream(req) # SSE, assembled into one message`)
+// is the consumer.
+//
+// Two things the assembler must get exactly right:
+//
+//   1. TEXT. `choices[0].delta.content` arrives in pieces; they concatenate in
+//      arrival order, byte-for-byte, into `ChatReply.text`. Each content piece
+//      also becomes an `assistant_delta` protocol event the moment it arrives
+//      (D6: the front end renders tokens as they stream). `asm_feed` RETURNS
+//      those events; the caller emits them. This module never writes to stdout,
+//      so a caller (the loop, or a test) owns the wire output.
+//
+//   2. TOOL CALLS. A streamed tool call is a sequence of fragments keyed by
+//      `delta.tool_calls[i].index`. The FIRST fragment for an index carries
+//      `id` and `function.name`; later fragments carry only an
+//      `function.arguments` piece. Pieces concatenate per index, in arrival
+//      order, and `args` is kept VERBATIM (like openai.bv) — the string is
+//      already JSON, and re-encoding would reorder keys and coerce numbers.
+//      Indices may interleave, so fragments are keyed, deduped, and finally
+//      ordered by index. The finished `args` must parse as JSON.
+//
+// FRAMING IS NOT THIS MODULE'S JOB. std/net/sse.bv (upstream PR #178, consumed
+// through the pin) does the `data:`/`event:`/`[DONE]` framing. This module reads
+// the JSON chunk each SSE event carries. `assemble` is the whole-body
+// convenience (sse_parse then feed); `asm_new`/`asm_feed`/`asm_finish` are the
+// incremental API a live socket drives.
+//
+// Layering: L4 model. It builds on openai.bv (the value types `ToolCall`/
+// `ChatReply` and the JSON helpers it already provides), L3 std/net/sse.bv, and
+// L2 std/json.bv. It also imports src/agent/protocol.bv for the `Event` /
+// `AssistantDelta` types the ticket directs it to emit: that module is a
+// dependency LEAF (it imports only std/json and std/result), so the import adds
+// no cycle — the "L6 interface" label in DESIGN §4 describes the event
+// contract's ROLE, not its position in the dependency graph.
+
+import "../agent/protocol.bv";
+import "std/net/sse.bv";
+import "std/result.bv";
+import "std/json.bv";
+import "./openai.bv";
+
+// ── Value types ──────────────────────────────────────────────────────────
+
+// ToolFrag — the accumulator for ONE streamed tool call, keyed by wire
+// `index`. `id` and `name` fill from the first fragment (later fragments leave
+// them empty); `args` concatenates the `function.arguments` pieces in arrival
+// order. A struct because it is a value that is copied into and out of lists.
+struct ToolFrag {
+    index: Int;
+    id: String;
+    name: String;
+    args: String;
+};
+
+// ChatAssembler — the mutable accumulation state a live stream threads through
+// `asm_feed`. `text` is the running reply text; `frags` is the index-keyed,
+// index-ordered tool-call accumulator; `usage_in`/`usage_out` are the token
+// counts (0 until a `usage` chunk arrives); `finish_reason` is the last
+// non-null `choices[0].finish_reason` ("" until seen); `done` is set by
+// `[DONE]`.
+//
+// State writes go through the methods (the interpreter does not support free-
+// defn field assignment — the same ownership note as std/net/sse.bv), so each
+// mutator carries the postcondition that names the new state.
+obj ChatAssembler {
+    text: String;
+    frags: List<ToolFrag>;
+    usage_in: Int;
+    usage_out: Int;
+    finish_reason: String;
+    done: Bool;
+
+    defn set_text(v: String) [true][text == v] { text = v; };
+    defn set_frags(v: List<ToolFrag>) [true][frags.Count#() == v.Count#()] { frags = v; };
+    defn set_usage(uin: Int, uout: Int) [true][usage_in == uin && usage_out == uout] {
+        usage_in = uin;
+        usage_out = uout;
+    };
+    defn set_finish(v: String) [true][finish_reason == v] { finish_reason = v; };
+    defn set_done(v: Bool) [true][done == v] { done = v; };
+};
+
+// ── Construction and accessors ───────────────────────────────────────────
+
+// asm_new — a fresh, empty assembler.
+defn asm_new()
+    [true]
+    [term.text::Length == 0 && term.done == false && term.usage_in == 0 && term.usage_out == 0]
+    -> ChatAssembler
+{
+    let empty: List<ToolFrag> = [];
+    term ChatAssembler {
+        text: "",
+        frags: empty,
+        usage_in: 0,
+        usage_out: 0,
+        finish_reason: "",
+        done: false
+    };
+};
+
+// asm_is_done — has this stream seen `[DONE]`?
+defn asm_is_done(a: ChatAssembler)
+    [true]
+    [term == a.done]
+    -> Bool
+{
+    term a.done;
+};
+
+// asm_finish_reason — the last non-null `choices[0].finish_reason`, or "".
+defn asm_finish_reason(a: ChatAssembler)
+    [true]
+    [term == a.finish_reason]
+    -> String
+{
+    term a.finish_reason;
+};
+
+// ── Tool-call fragment accumulation ──────────────────────────────────────
+
+// frag_merge_from — rebuild `frags` from position `i` into `acc`, applying one
+// fragment (keyed by `target`). An entry already carrying `target` is updated:
+// its `id`/`name` fill from the first non-empty value seen, and `add_args` is
+// appended to `args`. If no entry carries `target`, a new one is inserted at
+// its sorted position (so `acc` is always index-ordered). `matched` records
+// whether the fragment has been applied, which the insertion path sets true.
+// Tail recursion over `i`.
+defn frag_merge_from(frags: List<ToolFrag>, i: Int, target: Int, id: String, name: String,
+                     add_args: String, acc: List<ToolFrag>, matched: Bool)
+    [i >= 0 && target >= 0]
+    [term.Count#() >= acc.Count#()]
+    -> List<ToolFrag>
+{
+    when i >= frags.Count#() {
+        when matched == false {
+            acc <- ToolFrag { index: target, id: id, name: name, args: add_args };
+        };
+        term acc;
+    };
+    let f: ToolFrag = frags[i];
+    when matched == false {
+        when f.index > target {
+            acc <- ToolFrag { index: target, id: id, name: name, args: add_args };
+            term frag_merge_from(frags, i, target, id, name, add_args, acc, true);
+        };
+    };
+    when f.index == target {
+        let merged_id: String = f.id;
+        when merged_id::Length == 0 {
+            merged_id = id;
+        };
+        let merged_name: String = f.name;
+        when merged_name::Length == 0 {
+            merged_name = name;
+        };
+        acc <- ToolFrag {
+            index: f.index,
+            id: merged_id,
+            name: merged_name,
+            args: f.args + add_args
+        };
+        term frag_merge_from(frags, i + 1, target, id, name, add_args, acc, true);
+    };
+    acc <- f;
+    term frag_merge_from(frags, i + 1, target, id, name, add_args, acc, matched);
+};
+
+// frag_merge — apply one fragment to `frags`, returning the extended list (same
+// length when the index already exists, one longer when it is new). A negative
+// target is malformed and ignored (returns `frags`), which keeps the internal
+// precondition on `frag_merge_from` a fact.
+defn frag_merge(frags: List<ToolFrag>, target: Int, id: String, name: String, add_args: String)
+    [true]
+    [term.Count#() >= frags.Count#()]
+    -> List<ToolFrag>
+{
+    when target < 0 {
+        term frags;
+    };
+    term frag_merge_from(frags, 0, target, id, name, add_args, [], false);
+};
+
+// frag_apply_call — fold one `delta.tool_calls[i]` object into `frags`. The
+// index defaults to 0 when absent (a provider that sends one call omits it
+// only in non-conformant streams; the first index is 0 either way).
+defn frag_apply_call(frags: List<ToolFrag>, call: JsonValue)
+    [true]
+    [term.Count#() >= frags.Count#()]
+    -> List<ToolFrag>
+{
+    let index_r: Result<Int, String> = field_int(call, "index");
+    let target: Int = 0;
+    when is_ok(index_r) {
+        target = unwrap(index_r);
+    };
+    let fn: JsonValue = field_value(call, "function");
+    term frag_merge(frags, target, field_str(call, "id"), field_str(fn, "name"),
+                    field_str(fn, "arguments"));
+};
+
+// frag_apply_all — fold every entry of the `tool_calls` array into `frags`. An
+// entry that cannot be indexed is skipped rather than aborting the stream, the
+// same tolerance as openai.bv's `parse_tool_calls_at`. Tail recursion over `i`.
+defn frag_apply_all(frags: List<ToolFrag>, calls: JsonValue, i: Int, n: Int)
+    [i >= 0]
+    [term.Count#() >= frags.Count#()]
+    -> List<ToolFrag>
+{
+    when i >= n {
+        term frags;
+    };
+    let entry: Result<JsonValue, String> = json_get_by_index(calls, i);
+    when is_err(entry) {
+        term frag_apply_all(frags, calls, i + 1, n);
+    };
+    let next: List<ToolFrag> = frag_apply_call(frags, unwrap(entry));
+    term frag_apply_all(next, calls, i + 1, n);
+};
+
+// ── Feeding chunks ───────────────────────────────────────────────────────
+
+// asm_feed — consume one SSE `data:` payload and return the protocol events it
+// produced (an `AssistantDelta` per content piece; empty otherwise). `[DONE]`
+// marks the assembler done and is a no-op thereafter. A `usage` object is
+// captured whenever present (it may ride its own `choices:[]` chunk). A chunk
+// that is not JSON is an explicit Err; a well-formed provider never sends one.
+defn asm_feed(a: ChatAssembler, payload: String)
+    [true]
+    [is_ok(term) || is_err(term)]
+    -> Result<List<Event>, String>
+{
+    when a.done {
+        let none: List<Event> = [];
+        term Ok(none);
+    };
+    when payload == "[DONE]" {
+        a.set_done(true);
+        let none: List<Event> = [];
+        term Ok(none);
+    };
+    let parsed: Result<JsonValue, String> = json_parse(payload);
+    when is_err(parsed) {
+        term Err("malformed_chunk: " + unwrap_err(parsed));
+    };
+    let root: JsonValue = unwrap(parsed);
+    let events: List<Event> = [];
+
+    // usage rides either its own chunk (choices: []) or the final one.
+    let usage: JsonValue = field_value(root, "usage");
+    let in_r: Result<Int, String> = field_int(usage, "prompt_tokens");
+    let out_r: Result<Int, String> = field_int(usage, "completion_tokens");
+    when is_ok(in_r) {
+        a.set_usage(unwrap(in_r), a.usage_out);
+    };
+    when is_ok(out_r) {
+        a.set_usage(a.usage_in, unwrap(out_r));
+    };
+
+    let choices: JsonValue = field_value(root, "choices");
+    when json_is_array(choices) == false {
+        term Ok(events);
+    };
+    let first: Result<JsonValue, String> = json_get_by_index(choices, 0);
+    when is_err(first) {
+        term Ok(events);
+    };
+    let choice: JsonValue = unwrap(first);
+    let delta: JsonValue = field_value(choice, "delta");
+
+    let content: String = field_str(delta, "content");
+    when content::Length > 0 {
+        a.set_text(a.text + content);
+        events <- AssistantDelta(content);
+    };
+
+    let calls: JsonValue = field_value(delta, "tool_calls");
+    when json_is_array(calls) {
+        a.set_frags(frag_apply_all(a.frags, calls, 0, json_length(calls)));
+    };
+
+    let reason: String = field_str(choice, "finish_reason");
+    when reason::Length > 0 {
+        a.set_finish(reason);
+    };
+    term Ok(events);
+};
+
+// ── Settling the message ─────────────────────────────────────────────────
+
+// frags_to_calls — map the accumulator to the settled `ToolCall` list, already
+// index-ordered by construction. Tail recursion over `i`.
+defn frags_to_calls(frags: List<ToolFrag>, i: Int, acc: List<ToolCall>)
+    [i >= 0]
+    [term.Count#() >= acc.Count#()]
+    -> List<ToolCall>
+{
+    when i >= frags.Count#() {
+        term acc;
+    };
+    acc <- ToolCall {
+        id: frags[i].id,
+        name: frags[i].name,
+        args: frags[i].args
+    };
+    term frags_to_calls(frags, i + 1, acc);
+};
+
+// asm_finish — the settled assistant message: the concatenated text, the
+// assembled (index-ordered) tool calls, and the captured usage. Mirrors
+// openai.bv's `ChatReply` so the loop treats streamed and non-streamed replies
+// identically.
+defn asm_finish(a: ChatAssembler)
+    [true]
+    [term.text == a.text && term.usage_in == a.usage_in && term.usage_out == a.usage_out]
+    -> ChatReply
+{
+    let empty: List<ToolCall> = [];
+    term ChatReply {
+        text: a.text,
+        tool_calls: frags_to_calls(a.frags, 0, empty),
+        usage_in: a.usage_in,
+        usage_out: a.usage_out
+    };
+};
+
+// ── Whole-body convenience ───────────────────────────────────────────────
+
+// asm_feed_body — feed each framed event's payload into `a` until `[DONE]` or
+// the list ends. Returns Ok(true) when `[DONE]` was seen, Ok(false) when the
+// body ended without it, Err on a malformed chunk. Tail recursion over `i`.
+defn asm_feed_body(a: ChatAssembler, evs: List<SseEvent>, i: Int)
+    [i >= 0]
+    [is_ok(term) || is_err(term)]
+    -> Result<Bool, String>
+{
+    when i >= evs.Count#() {
+        term Ok(false);
+    };
+    let e: SseEvent = evs[i];
+    when e.kind == SSE_DONE {
+        a.set_done(true);
+        term Ok(true);
+    };
+    let r: Result<List<Event>, String> = asm_feed(a, e.data);
+    when is_err(r) {
+        term Err(unwrap_err(r));
+    };
+    term asm_feed_body(a, evs, i + 1);
+};
+
+// assemble — parse a COMPLETE SSE body and settle it into one `ChatReply`.
+// This is the offline/one-shot path: the body is already in hand (a test
+// fixture, a buffered response). A live socket drives `asm_feed` instead so
+// deltas render as they arrive.
+defn assemble(body: String)
+    [true]
+    [is_ok(term) || is_err(term)]
+    -> Result<ChatReply, String>
+{
+    let a: ChatAssembler = asm_new();
+    let evs: List<SseEvent> = sse_parse(body);
+    let r: Result<Bool, String> = asm_feed_body(a, evs, 0);
+    when is_err(r) {
+        term Err(unwrap_err(r));
+    };
+    term Ok(asm_finish(a));
+};
