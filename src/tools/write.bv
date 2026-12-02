@@ -1,0 +1,150 @@
+// src/tools/write.bv — the write tool: a file's bytes, parents created.
+//
+// DESIGN §3: tools are pure functions of (args, cwd) → result. `write_bytes`
+// resolves the path, creates any missing parent directories, writes `content`
+// exactly, and returns a WriteOutcome. It touches no loop state and no globals.
+//
+// Byte fidelity: the file receives exactly `content` — CRLF and multi-byte
+// UTF-8 are written verbatim (write_file is a raw byte write, O_TRUNC). A
+// read → write → read round-trips byte-identically.
+//
+// Parent directories: `create_dir` (std/os/fs.bv, upstream PR #199) makes one
+// component; `write_ensure_dir` composes the recursive create-all. An existing
+// directory is success (EEXIST is not an error), so a re-write is idempotent.
+//
+// Layer: L5 agent (src/tools/*). Depends only on std/os/fs.bv (file I/O) and
+// std/result.bv (error values).
+
+import { is_ok, is_err, unwrap, unwrap_err } from "std/result.bv";
+import "std/os/fs.bv";
+
+// EEXIST — mkdir(2)'s "already exists"; success for write_ensure_dir.
+const WRITE_EEXIST: Int = 0 - 17;
+
+// ── value types ──────────────────────────────────────────────────────────
+
+// WriteRequest — the `write` dialect arguments. `content` is written exactly.
+struct WriteRequest {
+    path: String;
+    content: String;
+};
+
+// WriteOutcome — the tool result. `bytes_written` is the number of content
+// bytes written; `created_parents` is true when at least one directory was
+// created. On failure `error` is the diagnostic.
+struct WriteOutcome {
+    ok: Bool;
+    bytes_written: Int;
+    created_parents: Bool;
+    error: String;
+};
+
+// ── path helpers ─────────────────────────────────────────────────────────
+
+// write_is_slash — is this byte '/'?
+defn write_is_slash(b: Int) [true][term == true || term == false] -> Bool {
+    term b == 47;
+};
+
+// write_parent_dir — everything before the last '/'. The root ("/") is its
+// own parent; a bare name ("a") has parent "".
+defn write_parent_dir(path: String) [true][term::Length >= 0] -> String {
+    term write_parent_dir_loop(path, path::Length - 1);
+};
+
+defn write_parent_dir_loop(path: String, i: Int) [true][term::Length >= 0] -> String {
+    when i <= 0 {
+        when path::Length > 0 && write_is_slash(byte_at(path, 0)) { term "/"; };
+        term "";
+    };
+    when write_is_slash(byte_at(path, i)) { term path[0:i]; };
+    term write_parent_dir_loop(path, i - 1);
+};
+
+// write_resolve_path — absolute paths pass through; relative resolve against cwd.
+defn write_resolve_path(path: String, cwd: String) [true][term::Length >= 0] -> String {
+    when path::Length > 0 && path[0:1] == "/" { term path; };
+    term cwd + "/" + path;
+};
+
+// ── directory creation ───────────────────────────────────────────────────
+
+// write_ensure_dir — create `dir` and every missing ancestor. Ok(n) is the
+// number of directories actually created (0 when `dir` already existed); an
+// existing directory is success. Err(errno) is a real failure (e.g. a path
+// component is a file, or permission is denied).
+defn write_ensure_dir(dir: String) [true][is_ok(term) || is_err(term)] -> Result<Int, Int> {
+    term write_ensure_dir_loop(dir, 0);
+};
+
+// write_ensure_dir_loop — `made` counts the directories created so far; the
+// parent is created first, then `dir`. One recursive loop, no mutual
+// recursion.
+defn write_ensure_dir_loop(dir: String, made: Int)
+    [made >= 0][is_ok(term) || is_err(term)]
+    -> Result<Int, Int>
+{
+    when dir::Length == 0 { term Ok(made); };
+    when dir == "/" { term Ok(made); };
+    let parent: String = write_parent_dir(dir);
+    let base: Int = made;
+    when parent != dir && parent::Length > 0 {
+        let pr: Result<Int, Int> = write_ensure_dir_loop(parent, made);
+        when is_err(pr) { term pr; };
+        base = unwrap(pr);
+    };
+    let r: Result<Int, Int> = create_dir(dir);
+    when is_ok(r) { term Ok(base + 1); };
+    when unwrap_err(r) == WRITE_EEXIST { term Ok(base); };
+    term r;
+};
+
+// ── outcomes ─────────────────────────────────────────────────────────────
+
+// write_fail — an error result: nothing written, diagnostic message.
+defn write_fail(msg: String)
+    [true][term.ok == false && term.bytes_written == 0]
+    -> WriteOutcome
+{
+    term WriteOutcome { ok: false, bytes_written: 0, created_parents: false, error: msg };
+};
+
+// ── public API ───────────────────────────────────────────────────────────
+
+// make_write_request — build a write request. `content` is written exactly.
+defn make_write_request(path: String, content: String)
+    [true][term.path == path && term.content == content]
+    -> WriteRequest
+{
+    term WriteRequest { path: path, content: content };
+};
+
+// write_bytes — the tool entry: write `req.content` to `req.path` (relative
+// to cwd), creating missing parent directories. On success the file holds
+// exactly `content`.
+defn write_bytes(req: WriteRequest, cwd: String) [true][term.ok == true || term.ok == false] -> WriteOutcome {
+    let full: String = write_resolve_path(req.path, cwd);
+    let parent: String = write_parent_dir(full);
+    let made: Int = 0;
+    when parent::Length > 0 {
+        let pr: Result<Int, Int> = write_ensure_dir(parent);
+        when is_err(pr) {
+            term write_fail("cannot create parent directory " + parent + ": errno " + (unwrap_err(pr) as String));
+        };
+        made = unwrap(pr);
+    };
+    let wr: Result<Int, Int> = write_file(full, req.content);
+    when is_err(wr) {
+        term write_fail("cannot write " + full + ": errno " + (unwrap_err(wr) as String));
+    };
+    term WriteOutcome { ok: true, bytes_written: unwrap(wr), created_parents: made > 0, error: "" };
+};
+
+// render_write — a one-line summary for the loop's tool result.
+defn render_write(o: WriteOutcome) [true][term::Length >= 0] -> String {
+    when o.ok == false { term "error: " + o.error; };
+    when o.created_parents {
+        term "ok: wrote " + (o.bytes_written as String) + " bytes (created parent directories)";
+    };
+    term "ok: wrote " + (o.bytes_written as String) + " bytes";
+};

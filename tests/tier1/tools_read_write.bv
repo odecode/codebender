@@ -1,0 +1,84 @@
+// tools_read_write — end-to-end native test of the read and write tools
+// (issue #26).
+//
+// Drives the real tools through the native backend: `write_bytes` writes a
+// file's bytes (creating missing parent directories), `read_bytes` returns a
+// bounded byte window. Pins byte fidelity — CRLF line endings and multi-byte
+// UTF-8 survive a read → write → read round trip exactly — plus the error
+// path (a missing file is a result, not a crash) and the bounded-read
+// contract (a cap reports `truncated` and the full size; `offset` pages).
+//
+// Deterministic: no timings; the temp paths carry no run id. Nested parents
+// are left behind (the stdlib has no rmdir); the test does not depend on
+// whether they pre-existed, so it is re-runnable.
+import "../../src/tools/read.bv";
+import "../../src/tools/write.bv";
+import "std/os/fs.bv";
+import { is_ok } from "std/result.bv";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// slen — a String's byte length (avoids `field::Length` in expressions).
+defn slen(s: String) [true][term >= 0] -> Int {
+    term s::Length;
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // 1. Byte fidelity: CRLF, multi-byte UTF-8, and no trailing newline.
+    let p1: String = "/tmp/codebender-rw-fidelity.txt";
+    let w1: WriteOutcome = write_bytes(make_write_request(p1, "alpha\r\ncafé\nbeta"), "");
+    let r1: ReadOutcome = read_bytes(make_read_request(p1, 0, 0), "");
+    println!("fidelity write_ok=" + bstr(w1.ok) + " read_ok=" + bstr(r1.ok)
+        + " exact=" + bstr(r1.content == "alpha\r\ncafé\nbeta")
+        + " total=" + (r1.total_bytes as String) + " truncated=" + bstr(r1.truncated));
+
+    // 2. Missing path: a clear error result, not a crash.
+    remove_file("/tmp/codebender-rw-missing.txt");
+    let miss: ReadOutcome = read_bytes(make_read_request("/tmp/codebender-rw-missing.txt", 0, 0), "");
+    println!("missing ok=" + bstr(miss.ok) + " has_error=" + bstr(miss.error != "")
+        + " empty=" + bstr(slen(miss.content) == 0));
+
+    // 3. write creates missing parent directories; read back round-trips.
+    let nested: String = "/tmp/codebender-rw-dir/a/b/c.txt";
+    let w3: WriteOutcome = write_bytes(make_write_request(nested, "nested\r\ncafé"), "");
+    let r3: ReadOutcome = read_bytes(make_read_request(nested, 0, 0), "");
+    println!("nested write_ok=" + bstr(w3.ok) + " bytes=" + (w3.bytes_written as String)
+        + " exists=" + bstr(file_exists(nested)) + " roundtrip=" + bstr(r3.content == "nested\r\ncafé"));
+
+    // 4. Bounded read: a cap smaller than the file reports truncated + full size.
+    let p4: String = "/tmp/codebender-rw-cap.txt";
+    write_bytes(make_write_request(p4, "0123456789"), "");
+    let t: ReadOutcome = read_bytes(make_read_request(p4, 0, 4), "");
+    println!("capped ok=" + bstr(t.ok) + " len=" + (slen(t.content) as String)
+        + " total=" + (t.total_bytes as String) + " truncated=" + bstr(t.truncated)
+        + " head=" + bstr(t.content == "0123"));
+
+    // 5. Paging by offset: the mid window still has bytes after it; the tail
+    //    window is exact.
+    let pg: ReadOutcome = read_bytes(make_read_request(p4, 4, 4), "");
+    let pg2: ReadOutcome = read_bytes(make_read_request(p4, 8, 4), "");
+    println!("page mid=" + bstr(pg.content == "4567") + " mid_trunc=" + bstr(pg.truncated)
+        + " tail=" + bstr(pg2.content == "89") + " tail_trunc=" + bstr(pg2.truncated));
+
+    // 6. Offset past EOF: ok, empty, not truncated.
+    let past: ReadOutcome = read_bytes(make_read_request(p4, 50, 4), "");
+    println!("past ok=" + bstr(past.ok) + " empty=" + bstr(slen(past.content) == 0)
+        + " truncated=" + bstr(past.truncated));
+
+    // 7. Renderers: the capped read names its window; the top-level write has
+    //    no parent to create.
+    println!("render_read=" + render_read(t));
+    println!("render_write=" + render_write(w1));
+
+    remove_file(p1);
+    remove_file(p4);
+    remove_file(nested);
+    done = true;
+    term;
+};
