@@ -1,0 +1,141 @@
+// src/tools/tree.bv — shared, deterministic directory traversal (issue #27).
+//
+// glob.bv and grep.bv both walk a root directory, so the walk rules live here
+// once:
+//
+//   * results are paths RELATIVE TO the search root;
+//   * the walk is deterministic: entry names are byte-lexicographically sorted
+//     before they are returned, so output never depends on readdir order;
+//   * directories whose name begins with '.' are NOT descended into — the
+//     documented noise rule, which skips .git, .cache and friends. Dot-FILES
+//     (e.g. .gitignore) are still reported;
+//   * "." and ".." are never reported;
+//   * symlinks are followed; there is no cycle detection in v1;
+//   * a root that is not a readable directory is an Err carrying the negative
+//     errno (see `errno_name`), so a caller can report a clear error.
+//
+// Layer: L5 agent (src/tools/*). Depends on std/os/dir.bv (getdents64),
+// std/os/fs.bv (file_exists), and std/result.bv.
+
+import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
+import "std/os/dir.bv";
+import "std/os/fs.bv";
+
+// resolve_path — absolute paths pass through; relative resolve against cwd.
+// The same convention as src/tools/edit.bv, kept local so the retrieval tools
+// do not depend on the edit tool.
+export defn resolve_path(path: String, cwd: String) [true][term::Length >= 0] -> String {
+    when path::Length > 0 && path[0:1] == "/" { term path; };
+    term cwd + "/" + path;
+};
+
+// join_path — `a/b`; an empty `a` yields just `b`.
+export defn join_path(a: String, b: String) [true][term::Length >= b::Length] -> String {
+    when a::Length == 0 { term b; };
+    term a + "/" + b;
+};
+
+// is_dot_name — a non-empty name whose first byte is '.'.
+export defn is_dot_name(name: String) [true][term == true || term == false] -> Bool {
+    when name::Length == 0 { term false; };
+    term name[0:1] == ".";
+};
+
+// errno_name — a short readable name for the errnos the walk can surface.
+export defn errno_name(e: Int) [true][term::Length >= 1] -> String {
+    when e == 0 - 2 { term "ENOENT (no such file or directory)"; };
+    when e == 0 - 20 { term "ENOTDIR (not a directory)"; };
+    when e == 0 - 13 { term "EACCES (permission denied)"; };
+    term "errno " + (e as String);
+};
+
+// ── byte-lexicographic sort (deterministic output) ───────────────────────
+
+// str_less — strict byte order, so "a.md" < "b.md" < "big.txt".
+export defn str_less(a: String, b: String) [true][term == true || term == false] -> Bool {
+    term str_less_at(a, b, 0);
+};
+
+defn str_less_at(a: String, b: String, i: Int) [i >= 0][term == true || term == false] -> Bool {
+    when i >= a::Length { term i < b::Length; };
+    when i >= b::Length { term false; };
+    when byte_at(a, i) != byte_at(b, i) { term byte_at(a, i) < byte_at(b, i); };
+    term str_less_at(a, b, i + 1);
+};
+
+// sort_strings — ascending insertion sort; stable, O(n^2), fixture-scale.
+export defn sort_strings(xs: List<String>) [true][term.Count#() == xs.Count#()] -> List<String> {
+    let acc: List<String> = [];
+    term sort_ins(xs, acc, 0);
+};
+
+defn sort_ins(xs: List<String>, acc: List<String>, i: Int)
+    [i >= 0][term.Count#() == xs.Count#()] -> List<String> {
+    when i >= xs.Count#() { term acc; };
+    term sort_ins(xs, insert_sorted(acc, xs[i]), i + 1);
+};
+
+defn insert_sorted(sorted: List<String>, x: String)
+    [true][term.Count#() == sorted.Count#() + 1] -> List<String> {
+    let merged: List<String> = [];
+    term insert_loop(sorted, x, merged, 0, false);
+};
+
+defn insert_loop(sorted: List<String>, x: String, merged: List<String>, i: Int, placed: Bool)
+    [i >= 0][term.Count#() == sorted.Count#() + 1] -> List<String> {
+    when i >= sorted.Count#() {
+        when placed == false { merged <- x; };
+        term merged;
+    };
+    when placed == false && str_less(x, sorted[i]) {
+        merged <- x;
+        placed = true;
+    };
+    merged <- sorted[i];
+    term insert_loop(sorted, x, merged, i + 1, placed);
+};
+
+// ── the walk ─────────────────────────────────────────────────────────────
+
+// walk_files — every regular file under `root` (an absolute path), as sorted
+// root-relative paths. Err carries the negative errno when `root` is not a
+// readable directory.
+export defn walk_files(root: String) [true][is_ok(term) || is_err(term)] -> Result<List<String>, Int> {
+    let r: Result<List<String>, Int> = entries(root);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    let empty: List<String> = [];
+    term Ok(sort_strings(walk_dir(root, "", empty)));
+};
+
+defn walk_dir(dir_abs: String, rel_prefix: String, acc: List<String>)
+    [true][term.Count#() >= 0] -> List<String> {
+    let r: Result<List<String>, Int> = entries(dir_abs);
+    when is_err(r) { term acc; };
+    term walk_names(unwrap(r), dir_abs, rel_prefix, acc, 0);
+};
+
+defn walk_names(names: List<String>, dir_abs: String, rel_prefix: String,
+                acc: List<String>, i: Int)
+    [i >= 0][term.Count#() >= 0] -> List<String> {
+    when i >= names.Count#() { term acc; };
+    let name: String = names[i];
+    when name == "." || name == ".." {
+        term walk_names(names, dir_abs, rel_prefix, acc, i + 1);
+    };
+    let child_abs: String = join_path(dir_abs, name);
+    let child_rel: String = join_path(rel_prefix, name);
+    let r: Result<List<String>, Int> = entries(child_abs);
+    when is_ok(r) {
+        // A directory. Skip dot-directories (the documented noise rule); do not
+        // descend, and do not report anything beneath them.
+        when is_dot_name(name) {
+            term walk_names(names, dir_abs, rel_prefix, acc, i + 1);
+        };
+        term walk_names(names, dir_abs, rel_prefix, walk_dir(child_abs, child_rel, acc), i + 1);
+    };
+    // Not a directory: report it if it is a regular file.
+    when file_exists(child_abs) {
+        acc <- child_rel;
+    };
+    term walk_names(names, dir_abs, rel_prefix, acc, i + 1);
+};

@@ -1,0 +1,71 @@
+// tools_bash — the bounded shell tool (issue #28).
+//
+// Deterministic: no timings or pids are printed. The timeout case uses a short
+// deadline (300 ms) so the test is fast; the command itself would run for 5 s.
+// Every line is a fixed string or a boolean/exit code.
+import "../../src/agent/bounded.bv";
+import "../../src/tools/bash.bv";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// req — a shorthand request builder for the cases below.
+defn req(command: String, timeout_ms: Int, max_output: Int)
+    [true][term.command == command]
+    -> BashRequest
+{
+    term make_bash_request(command, timeout_ms, max_output);
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // 1. Normal command: output and exit code.
+    let o1: BashOutcome = bash_run(req("echo hello", 5000, 4096), "/tmp");
+    println!("normal ok=" + bstr(o1.ok) + " exit=" + (o1.exit_code as String)
+        + " timed_out=" + bstr(o1.timed_out) + " captured=[" + o1.captured + "]");
+
+    // 2. Non-zero exit: still a completed run (ok=true); exit code reported.
+    let o2: BashOutcome = bash_run(req("exit 7", 5000, 4096), "/tmp");
+    println!("nonzero ok=" + bstr(o2.ok) + " exit=" + (o2.exit_code as String)
+        + " timed_out=" + bstr(o2.timed_out));
+
+    // 3. Timeout: killed at the deadline and reported as timed out, not hung.
+    let o3: BashOutcome = bash_run(req("sleep 5; echo late", 300, 4096), "/tmp");
+    println!("timeout ok=" + bstr(o3.ok) + " timed_out=" + bstr(o3.timed_out)
+        + " exit=" + (o3.exit_code as String) + " captured=[" + o3.captured + "]");
+
+    // 4. Oversized output: truncated with the explicit marker from bounded.bv.
+    let o4: BashOutcome = bash_run(req("yes | head -c 100000", 5000, 64), "/tmp");
+    let n: Int = o4.captured::Length;
+    let m: Int = truncation_marker()::Length;
+    let tail: String = o4.captured[n - m:n];
+    println!("truncated ok=" + bstr(o4.ok) + " truncated=" + bstr(o4.truncated)
+        + " len=" + (n as String) + " marker_ok=" + bstr(tail == truncation_marker()));
+
+    // 5. Empty command: a clear request error, nothing runs.
+    let o5: BashOutcome = bash_run(req("", 5000, 4096), "/tmp");
+    println!("empty ok=" + bstr(o5.ok) + " error=[" + o5.error + "]");
+
+    // 6. cwd is honored: `pwd` reports the tool's cwd, not the process cwd.
+    let o6: BashOutcome = bash_run(req("pwd", 5000, 4096), "/tmp");
+    println!("cwd ok=" + bstr(o6.ok) + " captured=[" + o6.captured + "]");
+
+    // 7. Safe quoting: a path with a space and a quote stays one shell word.
+    println!("quote=[" + shell_single_quote("a b'c") + "]");
+
+    // 8. Clamping: <= 0 takes the default, a huge value is capped.
+    println!("clamp timeout=" + (clamp_timeout(0) as String)
+        + " " + (clamp_timeout(999999999) as String)
+        + " output=" + (clamp_max_output(0) as String)
+        + " " + (clamp_max_output(999999999) as String));
+
+    // 9. Render summary.
+    println!("render=" + render_bash_outcome(o1));
+
+    done = true;
+    term;
+};

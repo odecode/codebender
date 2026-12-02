@@ -1,0 +1,11 @@
+normal ok=true exit=0 timed_out=false captured=[hello
+]
+nonzero ok=true exit=7 timed_out=false
+timeout ok=false timed_out=true exit=-1 captured=[]
+truncated ok=true truncated=true len=96 marker_ok=true
+empty ok=false error=[empty command]
+cwd ok=true captured=[/tmp
+]
+quote=['a b'\''c']
+clamp timeout=120000 600000 output=65536 1048576
+render=exit 0

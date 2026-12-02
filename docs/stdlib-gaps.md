@@ -19,7 +19,7 @@ Status legend: ☐ not started · ◐ in progress · ☑ upstreamed · ✗ desco
 | 7 | SHA-256 / HMAC / HKDF / AES-GCM / X25519 | `std/crypto/*` | ✗ | Descoped with TLS (D7). |
 | 8 | ASN.1 / X.509 | `std/crypto/asn1.bv`, `x509.bv` | ✗ | Descoped with TLS (D7). |
 | 9 | TLS 1.3 client | `std/net/tls.bv` | ✗ | Descoped. Handled by an external relay; see [tls-relay.md](tls-relay.md). |
-| 10 | Bounded process spawn (fork + pipe + poll + kill + wait) | `std/os/process.bv` (fill the stub) | ☐ | Not a blocker: the harness implements it over the raw `std/posix/syscall.bv` lane in `src/agent/bounded.bv` (fs.bv's house pattern). A shared lane would remove the duplicated fork/exec dance; revisit when `os/process.bv` is filled. |
+| 10 | Bounded process spawn (fork + pipe + poll + kill + wait) | `std/os/process.bv` (fill the stub) | ☐ | Not a blocker: the harness implements it over the raw `std/posix/syscall.bv` lane in `src/agent/bounded.bv` (fs.bv's house pattern). A shared lane would remove the duplicated fork/exec dance; revisit when `os/process.bv` is filled. A `cwd` parameter on the spawn lane would also let `src/tools/bash.bv` drop its `cd -- <quoted cwd> &&` prefix. |
 | 11 | `mkdir` (create a directory) | `std/os/fs.bv` (extend) | ◐ | PR #199 open; merged into `codebender` at `957f3cd06`. `SYS_MKDIR` existed but no wrapper. `create_dir(path)` is a thin `mkdir(2)` (mode 0755); the harness's `write` tool composes a recursive create-all from it. |
 
 When a gap is closed upstream, replace its row status and record the upstream
