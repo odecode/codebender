@@ -1,0 +1,8 @@
+fidelity write_ok=true read_ok=true exact=true total=17 truncated=false
+missing ok=false has_error=true empty=true
+nested write_ok=true bytes=13 exists=true roundtrip=true
+capped ok=true len=4 total=10 truncated=true head=true
+page mid=true mid_trunc=true tail=true tail_trunc=false
+past ok=true empty=true truncated=false
+render_read=ok: read 4 of 10 bytes (truncated; page with offset)
+render_write=ok: wrote 17 bytes
