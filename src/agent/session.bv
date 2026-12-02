@@ -26,9 +26,12 @@
 // Malformed-line policy: **fail the whole load**. `load_session` returns
 // `Err(<diagnostic>)` naming the 1-based line number; it never returns a
 // silently truncated transcript. A blank line, unparseable JSON, a missing or
-// unknown `role`, a non-array `tool_calls`, or an `id`/`name` that is not a
-// string is an explicit error. This is deliberate: a partial/corrupt session
-// must be visible, not quietly dropped (cf. the fail-fast rule, D4).
+// unknown `role`, or a field of the wrong type is an explicit error. Absence
+// and mistyping are distinct: an absent `tool_calls` loads as `[]` and absent
+// `text`/`tool_call_id` as `""`, but a *present* non-array `tool_calls` or a
+// present non-string `text`/`tool_call_id`/`id`/`name` is rejected, never
+// coerced. This is deliberate: a partial/corrupt session must be visible, not
+// quietly dropped (cf. the fail-fast rule, D4).
 //
 // Layering (DESIGN §4): L5 agent, on std/json.bv, std/os/fs.bv and
 // std/result.bv. `agent/protocol.bv` is imported only for its `json_quote`
@@ -432,22 +435,24 @@ defn sess_raw_args(line: String) [true][term.Count#() >= 0] -> List<String> {
 
 // ── Parsing (one line -> Message) ────────────────────────────────────────
 
-// sess_field_value — object field `key`, or Null when absent/non-object.
-defn sess_field_value(v: JsonValue, key: String) [true][term::Length >= 0] -> JsonValue {
+// sess_field_text — string field `key` of object `v`. Absent → Ok(""); present
+// and a string → Ok(its value); present and not a string → Err("<key> is not a
+// string"). Presence is decided with `json_get_value`, which returns Err only
+// when the key is absent and Ok(value) whenever it is present — including
+// `Ok(Null())` for a JSON `null`. That is what keeps a present non-string from
+// being silently coerced to "".
+defn sess_field_text(v: JsonValue, key: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<String, String>
+{
     let r: Result<JsonValue, String> = json_get_value(v, key);
-    when is_ok(r) {
-        term unwrap(r);
+    when is_err(r) {
+        term Ok("");
     };
-    term Null();
-};
-
-// sess_field_str — string field `key`, or "" when absent/null/non-string.
-defn sess_field_str(v: JsonValue, key: String) [true][term::Length >= 0] -> String {
-    let r: Result<String, String> = json_get(v, key);
-    when is_ok(r) {
-        term unwrap(r);
+    term match unwrap(r) {
+        StrVal(s) => Ok(s),
+        _ => Err(key + " is not a string"),
     };
-    term "";
 };
 
 // sess_parse_calls_at — fold `calls[i..n)` into `acc`, taking `id`/`name` from
@@ -476,25 +481,39 @@ defn sess_parse_calls_at(calls: JsonValue, raw: List<String>, i: Int, n: Int, ac
     term sess_parse_calls_at(calls, raw, i + 1, n, acc);
 };
 
-// sess_parse_calls — the tool calls of an assistant line: parsed objects zipped
-// with the raw `args` texts. A non-array `tool_calls`, or a count mismatch
-// between the parsed array and the scanned args, is an explicit Err.
+// sess_parse_calls — a *present* `tool_calls` value parsed into tool calls:
+// parsed objects zipped with the raw `args` texts. A value that is not an array
+// is an explicit Err, as is a parsed array whose length differs from the scanned
+// args count.
 defn sess_parse_calls(calls: JsonValue, raw: List<String>)
     [true][is_ok(term) || is_err(term)]
     -> Result<List<ToolCall>, String>
 {
     when json_is_array(calls) == false {
-        when raw.Count#() > 0 {
-            term Err("tool_calls is not an array");
-        };
-        let empty: List<ToolCall> = [];
-        term Ok(empty);
+        term Err("tool_calls is not an array");
     };
     let n: Int = json_length(calls);
     when n != raw.Count#() {
         term Err("tool_calls/args count mismatch");
     };
     term sess_parse_calls_at(calls, raw, 0, n, []);
+};
+
+// sess_field_calls — the `tool_calls` field of object `v`. Absent → Ok([]);
+// present and an array → parsed (count must equal `raw`); present and not an
+// array → Err. `json_get_value` is what separates "absent" from "present but
+// not an array": the old Null()-coalescing helper collapsed both, which made
+// the non-array rejection unreachable for a bare non-array value.
+defn sess_field_calls(v: JsonValue, raw: List<String>)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<List<ToolCall>, String>
+{
+    let r: Result<JsonValue, String> = json_get_value(v, "tool_calls");
+    when is_err(r) {
+        let empty: List<ToolCall> = [];
+        term Ok(empty);
+    };
+    term sess_parse_calls(unwrap(r), raw);
 };
 
 // sess_parse_message — parse one JSONL record into a Message. Err names the
@@ -517,16 +536,23 @@ defn sess_parse_message(line: String)
     when is_err(role) {
         term Err("unknown role: " + unwrap_err(role));
     };
-    let calls: Result<List<ToolCall>, String> = sess_parse_calls(
-        sess_field_value(root, "tool_calls"), sess_raw_args(line));
+    let calls: Result<List<ToolCall>, String> = sess_field_calls(root, sess_raw_args(line));
     when is_err(calls) {
         term Err(unwrap_err(calls));
     };
+    let text: Result<String, String> = sess_field_text(root, "text");
+    when is_err(text) {
+        term Err(unwrap_err(text));
+    };
+    let call_id: Result<String, String> = sess_field_text(root, "tool_call_id");
+    when is_err(call_id) {
+        term Err(unwrap_err(call_id));
+    };
     term Ok(Message {
         role: unwrap(role),
-        text: sess_field_str(root, "text"),
+        text: unwrap(text),
         tool_calls: unwrap(calls),
-        tool_call_id: sess_field_str(root, "tool_call_id"),
+        tool_call_id: unwrap(call_id),
     });
 };
 

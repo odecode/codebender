@@ -18,3 +18,14 @@ blank_is_err=true
 blank_msg=malformed session at line 2: blank line
 missing_is_err=true
 incremental_count=2 order_ok=true
+tc_string=err malformed session at line 1: tool_calls is not an array
+tc_object=err malformed session at line 1: tool_calls is not an array
+tc_number=err malformed session at line 1: tool_calls is not an array
+tc_null=err malformed session at line 1: tool_calls is not an array
+tc_absent=ok {"role":"assistant","text":"x","tool_calls":[]}
+tc_mismatch=err malformed session at line 1: tool_calls/args count mismatch
+text_number=err malformed session at line 1: text is not a string
+text_absent=ok {"role":"user","text":""}
+callid_number=err malformed session at line 1: tool_call_id is not a string
+callid_absent=ok {"role":"tool","text":"r","tool_call_id":""}
+empty_ok=true empty_count=0

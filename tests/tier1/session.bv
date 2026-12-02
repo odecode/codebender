@@ -20,6 +20,19 @@ defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
     term "false";
 };
 
+// load_line — write `line` (plus a newline) to the fixed scratch `path`, load
+// it, and render either the single loaded message or the error. Deterministic;
+// fixed path, no timings.
+defn load_line(path: String, line: String) [true][term::Length >= 0] -> String {
+    write_file(path, line + "\n");
+    let r: Result<List<Message>, String> = load_session(path);
+    when is_err(r) {
+        term "err " + unwrap_err(r);
+    };
+    let ms: List<Message> = unwrap(r);
+    term "ok " + message_line(ms[0]);
+};
+
 let done: Bool = false;
 
 node main [done == false][done == true] {
@@ -98,11 +111,37 @@ node main [done == false][done == true] {
         + " order_ok=" + bstr(message_line(inc_ms[0]) == message_line(user_msg("first"))
             && message_line(inc_ms[1]) == message_line(assistant_msg("second"))));
 
+    // 9. Type policy: a *present* field of the wrong type fails the load; an
+    //    absent one takes the documented default (`[]` / `""`). This is the
+    //    class the old Null()/""-coalescing helpers hid — a present non-array
+    //    `tool_calls` or non-string `text`/`tool_call_id` must be an Err, never
+    //    silently emptied.
+    let typ: String = "/tmp/codebender-session-type.jsonl";
+    println!("tc_string=" + load_line(typ, "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":\"oops\"}"));
+    println!("tc_object=" + load_line(typ, "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":{\"a\":1}}"));
+    println!("tc_number=" + load_line(typ, "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":123}"));
+    println!("tc_null=" + load_line(typ, "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":null}"));
+    println!("tc_absent=" + load_line(typ, "{\"role\":\"assistant\",\"text\":\"x\"}"));
+    println!("tc_mismatch=" + load_line(typ, "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":[{\"id\":\"a\",\"name\":\"b\"}]}"));
+    println!("text_number=" + load_line(typ, "{\"role\":\"user\",\"text\":123}"));
+    println!("text_absent=" + load_line(typ, "{\"role\":\"user\"}"));
+    println!("callid_number=" + load_line(typ, "{\"role\":\"tool\",\"text\":\"r\",\"tool_call_id\":9}"));
+    println!("callid_absent=" + load_line(typ, "{\"role\":\"tool\",\"text\":\"r\"}"));
+
+    // 10. An empty file is an empty transcript, not an error.
+    let empty: String = "/tmp/codebender-session-empty.jsonl";
+    write_file(empty, "");
+    let emptyr: Result<List<Message>, String> = load_session(empty);
+    println!("empty_ok=" + bstr(is_ok(emptyr))
+        + " empty_count=" + (unwrap(emptyr).Count#() as String));
+
     remove_file(path);
     remove_file(bad);
     remove_file(unk);
     remove_file(blank);
     remove_file(inc);
+    remove_file(typ);
+    remove_file(empty);
     done = true;
     term;
 };

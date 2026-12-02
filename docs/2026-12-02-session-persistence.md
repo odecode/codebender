@@ -26,11 +26,28 @@ same transcript.
 ## Decision: malformed lines fail the whole load
 
 `load_session` returns `Result<List<Message>, String>`; any blank line,
-unparseable JSON, missing/unknown `role`, non-array `tool_calls`, or
-non-string `id`/`name` is an `Err` naming the 1-based line number. It never
-returns a silently truncated transcript. A missing file is also an `Err`
-(not an empty transcript); an empty file is `Ok([])`. This is the fail-fast
-posture (D4's spirit): corruption must be visible.
+unparseable JSON, or missing/unknown `role` is an `Err` naming the 1-based
+line number. A field of the **wrong type** is also an `Err`: `tool_calls`
+present but not an array, or `text`/`tool_call_id`/`id`/`name` present but
+not a string. It never returns a silently truncated transcript.
+
+Absence and mistyping are distinct, and the code decides presence with
+`json_get_value(v, key)`: it returns `Err` only when the key is **absent**,
+and `Ok(value)` whenever the key is present — including `Ok(Null())` for a
+JSON `null`. (Coalescing the `Err` case and a present non-string to a single
+sentinel is exactly the bug that let a present non-array `tool_calls` load
+silently as `[]`.)
+
+| field | absent | present, correct type | present, wrong type |
+| --- | --- | --- | --- |
+| `tool_calls` | `[]` | the parsed array; length must equal the raw `args` scan | `Err("tool_calls is not an array")` |
+| `text` | `""` | the string | `Err("text is not a string")` |
+| `tool_call_id` | `""` | the string | `Err("tool_call_id is not a string")` |
+| `id` / `name` (per call) | — | the string | `Err` (`tool_call missing string id` / `name`) |
+
+A missing file is also an `Err` (not an empty transcript); an empty file is
+`Ok([])`. This is the fail-fast posture (D4's spirit): corruption must be
+visible, never quietly coerced away.
 
 ## Language gotcha found while implementing
 
@@ -52,6 +69,10 @@ $ scripts/test.sh                          # 31/31 tests passed; 16/16 files pas
 ```
 
 `tests/tier1/session.bv` (+ `.golden`) builds a full transcript, pins the exact
-JSONL bytes on disk, asserts a byte-faithful round trip, and pins the three
-failure paths (unparseable line, unknown role, blank line) plus the
-missing-file error. Deterministic: no timings, no run id, fixed `/tmp` paths.
+JSONL bytes on disk, asserts a byte-faithful round trip, and pins the failure
+paths (unparseable line, unknown role, blank line, missing file) plus the type
+policy: a present non-array `tool_calls` (string / object / number / `null`), a
+`tool_calls`/`args` count mismatch, and a present non-string `text` /
+`tool_call_id` are all `Err`; the matching absent fields load as `[]` / `""`,
+and an empty file is `Ok([])`. Deterministic: no timings, no run id, fixed
+`/tmp` paths.
