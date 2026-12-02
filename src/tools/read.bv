@@ -50,12 +50,6 @@ struct ReadOutcome {
 
 // ── small numeric helpers ────────────────────────────────────────────────
 
-// read_imin — the smaller of two Ints.
-defn read_imin(a: Int, b: Int) [true][term == a || term == b] -> Int {
-    when a <= b { term a; };
-    term b;
-};
-
 // read_clamp_offset — a negative offset becomes 0.
 defn read_clamp_offset(off: Int) [true][term >= 0] -> Int {
     when off < 0 { term 0; };
@@ -66,6 +60,21 @@ defn read_clamp_offset(off: Int) [true][term >= 0] -> Int {
 defn read_effective_cap(max_bytes: Int) [true][term > 0] -> Int {
     when max_bytes <= 0 { term READ_DEFAULT_MAX_BYTES; };
     term max_bytes;
+};
+
+// read_window_len — the number of bytes the window returns: min(cap, total -
+// start), floored at 0. Scalar return, and a shape the word model discharges
+// (`term >= 0`, `term <= total`), so `read_bytes` can `check` the bounds and
+// the entry's postcondition is backed by a proven helper.
+defn read_window_len(total: Int, start: Int, cap: Int)
+    [total >= 0 && start >= 0 && start <= total && cap > 0]
+    [term >= 0 && term <= total]
+    -> Int
+{
+    let e: Int = total;
+    when start + cap < total { e = start + cap; };
+    when start >= e { term 0; };
+    term e - start;
 };
 
 // ── outcomes ─────────────────────────────────────────────────────────────
@@ -104,7 +113,21 @@ defn read_resolve_path(path: String, cwd: String) [true][term::Length >= 0] -> S
 // read_bytes — the tool entry: read `req.path` (relative to cwd), returning
 // the byte window [offset, offset + cap). A missing or unreadable path is an
 // error result, never a crash. `content` is byte-exact.
-defn read_bytes(req: ReadRequest, cwd: String) [true][term.ok == true || term.ok == false] -> ReadOutcome {
+//
+// The postcondition states the real caller-facing guarantee (the window never
+// exceeds the file or the cap). It is documentation: `--verify-bodies` skips
+// aggregate-returning bodies ("type Custom(...) is outside the signed 64-bit
+// word model"), so the *checkable* form of the same invariant is the internal
+// `check`s below, which the prover does discharge.
+defn read_bytes(req: ReadRequest, cwd: String)
+    [true]
+    [ (term.ok == false && term.content == "" && term.total_bytes == 0 && term.truncated == false)
+      || (term.ok == true
+          && term.total_bytes >= 0
+          && term.content::Length <= term.total_bytes
+          && term.content::Length <= read_effective_cap(req.max_bytes)) ]
+    -> ReadOutcome
+{
     let full: String = read_resolve_path(req.path, cwd);
     let rd: Result<String, Int> = read_file(full);
     when is_err(rd) {
@@ -116,8 +139,13 @@ defn read_bytes(req: ReadRequest, cwd: String) [true][term.ok == true || term.ok
     when start >= total {
         term read_ok("", total, false);
     };
-    let end: Int = read_imin(total, start + read_effective_cap(req.max_bytes));
-    term read_ok(data[start:end], total, end < total);
+    let cap: Int = read_effective_cap(req.max_bytes);
+    check cap > 0;
+    let len: Int = read_window_len(total, start, cap);
+    // The bounded-read invariant, proven here (not just stated above).
+    check len >= 0;
+    check len <= total;
+    term read_ok(data[start:start + len], total, start + len < total);
 };
 
 // render_read — a one-line summary for the loop's tool result. On a capped

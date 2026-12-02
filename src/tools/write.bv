@@ -122,7 +122,19 @@ defn make_write_request(path: String, content: String)
 // write_bytes — the tool entry: write `req.content` to `req.path` (relative
 // to cwd), creating missing parent directories. On success the file holds
 // exactly `content`.
-defn write_bytes(req: WriteRequest, cwd: String) [true][term.ok == true || term.ok == false] -> WriteOutcome {
+//
+// The postcondition states the real guarantee (a failure writes nothing; a
+// success writes exactly the content bytes). It is documentation:
+// `--verify-bodies` skips aggregate-returning bodies, and `write_file`'s own
+// postcondition carries no bound on the written count, so this is not
+// dischargeable until that stdlib contract is strengthened (see the note in
+// the body).
+defn write_bytes(req: WriteRequest, cwd: String)
+    [true]
+    [ (term.ok == false && term.bytes_written == 0 && term.created_parents == false)
+      || (term.ok == true && term.bytes_written == req.content::Length) ]
+    -> WriteOutcome
+{
     let full: String = write_resolve_path(req.path, cwd);
     let parent: String = write_parent_dir(full);
     let made: Int = 0;
@@ -137,6 +149,11 @@ defn write_bytes(req: WriteRequest, cwd: String) [true][term.ok == true || term.
     when is_err(wr) {
         term write_fail("cannot write " + full + ": errno " + (unwrap_err(wr) as String));
     };
+    // No provable internal `check` here yet: `write_file`'s postcondition
+    // carries no bound on the written count (`is_ok(term) || is_err(term)`),
+    // so `written >= 0` / `written == req.content::Length` are stated in the
+    // postcondition above but not dischargeable until the stdlib contract is
+    // strengthened.
     term WriteOutcome { ok: true, bytes_written: unwrap(wr), created_parents: made > 0, error: "" };
 };
 
