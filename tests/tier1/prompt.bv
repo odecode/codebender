@@ -1,0 +1,98 @@
+// prompt — acceptance for issue #29: system prompt assembly.
+//
+// Pins the assembled prompt for a fixed (cwd, tool set, model id) against a
+// committed AGENTS.md fixture, the clean omission when no AGENTS.md is found,
+// the nearest-file walk, and the deterministic (pure) assembly.
+//
+// Deterministic: fixed fixture files, a fixed tool set, a fixed model id; no
+// absolute paths or timings are printed. The fixture root is addressed
+// repo-relative because the test binary runs from the repository root
+// (scripts/test.sh and CI both invoke from there).
+//
+// Fixture: tests/fixtures/prompt/repo/
+//   AGENTS.md            "# Fixture repo rules ..."
+//   sub/AGENTS.md        "# Fixture sub rules ..."   (nearer for cwd=sub)
+//   none/keep.txt        a directory with no AGENTS.md of its own
+
+import "../../src/agent/prompt.bv";
+import "../../src/agent/model_table.bv";
+
+const MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+const REPO_MD: String = "# Fixture repo rules\n\nAlways use tabs.\n";
+const SUB_MD: String = "# Fixture sub rules\n\nNested context wins.\n";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// contains_at — does `h` contain `needle` starting at/after byte `i`?
+defn contains_at(h: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i + needle::Length > h::Length { term false; };
+    when h[i:i + needle::Length] == needle { term true; };
+    term contains_at(h, needle, i + 1);
+};
+
+// contains — substring search (test-local; the harness tools have their own).
+defn contains(h: String, needle: String) [true][term == true || term == false] -> Bool {
+    when needle::Length == 0 { term true; };
+    term contains_at(h, needle, 0);
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let tools: List<ToolDoc> = registered_tools;
+
+    // 1. Tool catalogue: every registered tool appears with its argument shape.
+    println!("== catalogue ==");
+    println!(tool_catalogue(tools));
+    println!("all_tools=" + bstr(
+        contains(tool_catalogue(tools), "- `read`")
+        && contains(tool_catalogue(tools), "- `write`")
+        && contains(tool_catalogue(tools), "- `edit`")
+        && contains(tool_catalogue(tools), "- `bash`")
+        && contains(tool_catalogue(tools), "- `glob`")
+        && contains(tool_catalogue(tools), "- `grep`")));
+
+    // 2. Full prompt with a committed AGENTS.md at cwd.
+    println!("== prompt (repo) ==");
+    let p_repo: String = build_system_prompt("tests/fixtures/prompt/repo", tools, MODEL);
+    println!(p_repo);
+    println!("repo_includes_agents=" + bstr(contains(p_repo, REPO_MD)));
+
+    // 3. Nearest discovery: from a subdirectory the nearer AGENTS.md wins.
+    println!("== prompt (sub) ==");
+    let p_sub: String = build_system_prompt("tests/fixtures/prompt/repo/sub", tools, MODEL);
+    println!("sub_includes_sub=" + bstr(contains(p_sub, SUB_MD)));
+    println!("sub_excludes_repo=" + bstr(contains(p_sub, REPO_MD) == false));
+
+    // 4. Clean omission: no AGENTS.md found -> no repository-context section.
+    println!("== prompt (no agents) ==");
+    let p_none: String = assemble_system_prompt(tools, MODEL, "");
+    println!(p_none);
+    println!("none_has_repo_section=" + bstr(contains(p_none, "## Repository context")));
+
+    // 5. Discovery helper: nearest wins; a ceiling bounds the walk; missing is "".
+    println!("== discovery ==");
+    println!("nearest_sub=" + bstr(find_agents_md("tests/fixtures/prompt/repo/sub", "/") == SUB_MD));
+    println!("nearest_repo=" + bstr(find_agents_md("tests/fixtures/prompt/repo", "/") == REPO_MD));
+    println!("missing_at_ceiling=" + bstr(
+        find_agents_md("tests/fixtures/prompt/repo/none", "tests/fixtures/prompt/repo/none") == ""));
+    println!("walks_to_ceiling=" + bstr(
+        find_agents_md("tests/fixtures/prompt/repo/none", "tests/fixtures/prompt/repo") == REPO_MD));
+
+    // 6. Determinism: the same inputs produce byte-identical output; the model
+    //    id selects per-model conditioning (unknown id -> D4/D8 defaults).
+    println!("== determinism ==");
+    println!("stable=" + bstr(build_system_prompt("tests/fixtures/prompt/repo/sub", tools, MODEL) == p_sub));
+    println!("unknown_model_default=" + bstr(
+        contains(assemble_system_prompt(tools, "openrouter/unknown/model", ""), "edit dialect: str_replace")));
+
+    done = true;
+    term;
+};
