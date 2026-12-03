@@ -44,8 +44,10 @@ import "./agent/model_source.bv";
 // ── option types ─────────────────────────────────────────────────────────
 
 // ClientDefaults — where each option falls when `--flag` is absent. `cwd` is
-// the working directory a turn acts in; the session/wire paths are fixed /tmp
-// paths (override with `--session` / `--wire`).
+// the working directory a turn acts in; `session_path` is the session
+// *argument* (a bare id such as `default`, or a path) and `wire_path` is "" to
+// derive the wire sidecar beside the resolved session (see
+// `resolve_session_path` / `resolve_wire_path`).
 struct ClientDefaults {
     cwd: String;
     model_id: String;
@@ -138,18 +140,173 @@ defn live_endpoint()
 // ── defaults ─────────────────────────────────────────────────────────────
 
 // default_client_defaults — the options for a bare `codebender run` / `chat`.
+// The session argument is the default id `default` (resolved by the CLI to
+// `$HOME/.codebender/sessions/default.jsonl`); `wire_path` is "" so the wire
+// sidecar is derived beside it.
 defn default_client_defaults()
     [true]
     [term.max_steps > 0 && term.model_id::Length > 0
-        && term.session_path::Length > 0 && term.wire_path::Length > 0]
+        && term.session_path::Length > 0]
     -> ClientDefaults
 {
     term ClientDefaults {
         cwd: ".",
         model_id: default_model_id(),
-        session_path: "/tmp/codebender-session.jsonl",
-        wire_path: "/tmp/codebender-wire.jsonl",
+        session_path: "default",
+        wire_path: "",
         max_steps: default_max_steps(),
+    };
+};
+
+// ── session paths (pure resolution + directory setup) ────────────────────
+//
+// A session argument is either a **bare id** or a **path**:
+//
+//   * bare id — no '/' and not ending in ".jsonl": stored under the user's
+//               sessions directory as `<id>.jsonl`.
+//   * path    — contains '/' or ends in ".jsonl": used exactly as given.
+//
+// The default id is `default`, so a bare `codebender run` uses
+// `$HOME/.codebender/sessions/default.jsonl`. The wire sidecar always sits
+// beside the session: `<session>.wire.jsonl`.
+//
+// `resolve_session_path` and `wire_path_for` are pure functions of their
+// arguments, so the whole resolution is testable offline with a synthetic HOME
+// (tests/tier1/cli_session.bv). Only `home_dir` reads the environment and only
+// `ensure_session_dir` touches the filesystem; the CLI passes `home_dir()`.
+
+// home_dir — the user's home directory: `$HOME`, or `/tmp` when it is unset or
+// empty. The fallback is a writable absolute path, so a session path stays
+// absolute and usable even in a stripped environment.
+defn home_dir() [true][term::Length > 0] -> String {
+    term env_or("HOME", "/tmp");
+};
+
+// session_has_slash_at — does `s[i..n)` contain a '/'?
+defn session_has_slash_at(s: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= s::Length { term false; };
+    when byte_at(s, i) == 47 { term true; };
+    term session_has_slash_at(s, i + 1);
+};
+
+// session_has_slash — does `s` contain a '/'?
+defn session_has_slash(s: String) [true][term == true || term == false] -> Bool {
+    term session_has_slash_at(s, 0);
+};
+
+// session_eq_from — do `a[ai..]` and all of `b[bi..]` agree byte for byte?
+defn session_eq_from(a: String, ai: Int, b: String, bi: Int)
+    [ai >= 0 && bi >= 0][term == true || term == false]
+    -> Bool
+{
+    when bi >= b::Length { term true; };
+    when ai >= a::Length { term false; };
+    when byte_at(a, ai) != byte_at(b, bi) { term false; };
+    term session_eq_from(a, ai + 1, b, bi + 1);
+};
+
+// session_ends_with — does `s` end with `suffix`?
+defn session_ends_with(s: String, suffix: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    when suffix::Length > s::Length { term false; };
+    term session_eq_from(s, s::Length - suffix::Length, suffix, 0);
+};
+
+// session_arg_is_path — is `arg` a path rather than a bare session id? A path
+// contains '/' or ends in ".jsonl"; anything else is an id.
+defn session_arg_is_path(arg: String) [true][term == true || term == false] -> Bool {
+    when session_has_slash(arg) { term true; };
+    term session_ends_with(arg, ".jsonl");
+};
+
+// session_dir — the per-user sessions directory under `home`.
+defn session_dir(home: String) [home::Length > 0][term::Length > home::Length] -> String {
+    term home + "/.codebender/sessions";
+};
+
+// resolve_session_path — the session file for argument `arg` given `home`. A
+// path is returned verbatim; a bare id resolves to
+// `home + "/.codebender/sessions/" + id + ".jsonl"`. Pure: the only inputs are
+// `arg` and `home`.
+defn resolve_session_path(arg: String, home: String)
+    [arg::Length > 0 && home::Length > 0]
+    [term::Length > 0]
+    -> String
+{
+    when session_arg_is_path(arg) { term arg; };
+    term session_dir(home) + "/" + arg + ".jsonl";
+};
+
+// wire_path_for — the wire sidecar beside `session_path`:
+// `<session>.wire.jsonl`.
+defn wire_path_for(session_path: String)
+    [session_path::Length > 0]
+    [term::Length > session_path::Length]
+    -> String
+{
+    term session_path + ".wire.jsonl";
+};
+
+// resolve_wire_path — the wire path for a request: an explicit `--wire` value
+// verbatim, or the sidecar beside the resolved session when it is "".
+defn resolve_wire_path(wire_arg: String, session_path: String)
+    [session_path::Length > 0]
+    [term::Length > 0]
+    -> String
+{
+    when wire_arg::Length > 0 { term wire_arg; };
+    term wire_path_for(session_path);
+};
+
+// SESSION_EEXIST — mkdir(2)'s "already exists"; success for ensure_dir_one.
+const SESSION_EEXIST: Int = 0 - 17;
+
+// ensure_dir_one — create one directory, treating EEXIST as success.
+defn ensure_dir_one(dir: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<Int, Int>
+{
+    let r: Result<Int, Int> = create_dir(dir);
+    when is_ok(r) { term r; };
+    when unwrap_err(r) == SESSION_EEXIST { term Ok(0); };
+    term r;
+};
+
+// ensure_session_dir — create `home/.codebender/sessions` (and its parent) if
+// absent. Idempotent: an existing directory is success. The only side effect
+// in the resolution path.
+defn ensure_session_dir(home: String)
+    [home::Length > 0][is_ok(term) || is_err(term)]
+    -> Result<Int, Int>
+{
+    let base: Result<Int, Int> = ensure_dir_one(home + "/.codebender");
+    when is_err(base) { term base; };
+    term ensure_dir_one(session_dir(home));
+};
+
+// with_session_paths — a copy of `req` with the session and wire paths
+// resolved. Pure; no parsing, no I/O.
+defn with_session_paths(req: ClientRequest, session_path: String, wire_path: String)
+    [session_path::Length > 0 && wire_path::Length > 0]
+    [term.session_path == session_path && term.wire_path == wire_path
+        && term.prompt == req.prompt && term.raw == req.raw]
+    -> ClientRequest
+{
+    term ClientRequest {
+        cwd: req.cwd,
+        subcommand: req.subcommand,
+        prompt: req.prompt,
+        raw: req.raw,
+        session_path: session_path,
+        wire_path: wire_path,
+        model_id: req.model_id,
+        scripted_path: req.scripted_path,
+        max_steps: req.max_steps,
     };
 };
 
@@ -179,9 +336,6 @@ defn parse_run_args(args: List<String>, i: Int, sub: String, prompt: String,
         when session_path::Length == 0 {
             term Err("--session must be non-empty");
         };
-        when wire_path::Length == 0 {
-            term Err("--wire must be non-empty");
-        };
         term Ok(ClientRequest {
             cwd: "",
             subcommand: sub,
@@ -195,7 +349,9 @@ defn parse_run_args(args: List<String>, i: Int, sub: String, prompt: String,
         });
     };
     let a: String = args[i];
-    when a == "--raw" {
+    // `--json` is the documented name for the raw-JSONL output mode; `--raw`
+    // is kept as an alias for existing scripts and tests. Both set `raw`.
+    when a == "--json" || a == "--raw" {
         term parse_run_args(args, i + 1, sub, prompt, true, session_path, wire_path,
             model_id, scripted_path, max_steps);
     };
@@ -211,6 +367,7 @@ defn parse_run_args(args: List<String>, i: Int, sub: String, prompt: String,
     };
     when a == "--wire" {
         when i + 1 >= args.Count#() { term Err("--wire requires a value"); };
+        when args[i + 1]::Length == 0 { term Err("--wire must be non-empty"); };
         term parse_run_args(args, i + 2, sub, prompt, raw, session_path, args[i + 1],
             model_id, scripted_path, max_steps);
     };

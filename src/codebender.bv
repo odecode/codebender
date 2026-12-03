@@ -4,8 +4,8 @@
 //   version                         print the version
 //   help                            print usage
 //   argv                            echo raw argv (debug)
-//   run --prompt <text> [--raw]     one turn, events as readable text (--raw: JSONL)
-//   chat [--raw]                    one turn per stdin line
+//   run --prompt <text> [--json]     one turn, events as readable text (--json: JSONL)
+//   chat [--json]                    one turn per stdin line
 //
 // `run` and `chat` are the minimal client (issue #33): they parse their
 // arguments (src/client.bv), drive one turn of the loop (src/agent/loop.bv)
@@ -13,6 +13,11 @@
 // the resulting protocol events (src/agent/render.bv). The live endpoint is
 // configured by environment (client.bv) and the relay is supervised externally
 // (D9). `serve` is out of scope.
+//
+// Sessions (issue #50): `--session <id>` is a bare id (resolved under
+// `$HOME/.codebender/sessions/`) or a path (used verbatim); absent, the id
+// `default` is used. `--json` selects the raw-JSONL output mode; `--raw` is an
+// alias. The wire sidecar sits beside the session (`<session>.wire.jsonl`).
 
 import "std/cli.bv";
 import "std/result.bv";
@@ -40,8 +45,10 @@ defn print_help() -> Void {
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
-    println!("  run        one turn: run --prompt <text> [--raw] [--session <path>] [--model <id>] [--scripted <path>]");
-    println!("  chat       interactive: one turn per stdin line [--raw] [--session <path>] [--model <id>] [--scripted <path>]");
+    println!("  run        one turn: run --prompt <text> [--json] [--session <id>] [--model <id>] [--scripted <path>]");
+    println!("  chat       interactive: one turn per stdin line [--json] [--session <id>] [--model <id>] [--scripted <path>]");
+    println!("             --session <id>  bare id -> $HOME/.codebender/sessions/<id>.jsonl; a path is used verbatim (default id: default)");
+    println!("             --json          emit the raw JSONL event stream (alias: --raw)");
     term;
 };
 
@@ -81,6 +88,27 @@ defn emit_events(evs: List<Event>, raw: Bool) -> Void {
     term;
 };
 
+// resolve_request_paths — turn the parsed session *argument* into a concrete
+// session path and wire sidecar (src/client.bv). A bare id resolves under
+// `$HOME/.codebender/sessions/` and its directory is created on first use; a
+// path is used verbatim. `--wire` overrides the derived sidecar.
+defn resolve_request_paths(req: ClientRequest)
+    [req.session_path::Length > 0]
+    [is_ok(term) || is_err(term)]
+    -> Result<ClientRequest, String>
+{
+    let home: String = home_dir();
+    when session_arg_is_path(req.session_path) == false {
+        let dr: Result<Int, Int> = ensure_session_dir(home);
+        when is_err(dr) {
+            term Err("cannot create session directory: errno " + (unwrap_err(dr) as String));
+        };
+    };
+    let session: String = resolve_session_path(req.session_path, home);
+    let wire: String = resolve_wire_path(req.wire_path, session);
+    term Ok(with_session_paths(req, session, wire));
+};
+
 // run_command — the `run` subcommand: parse, run one turn, emit.
 defn run_command() -> Void {
     let args: List<String> = collect_args();
@@ -89,9 +117,22 @@ defn run_command() -> Void {
         println!("error: " + unwrap_err(pr));
         term;
     };
-    let req: ClientRequest = unwrap(pr);
-    // The parser rejects these (they are dead in practice), but restating them
-    // as guards is how the contract checker learns the loop's preconditions.
+    let parsed: ClientRequest = unwrap(pr);
+    // Establish `resolve_request_paths`'s precondition (a non-empty session
+    // argument). The parser already rejects the empty case, so this is dead in
+    // practice.
+    when parsed.session_path::Length == 0 {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    let rr: Result<ClientRequest, String> = resolve_request_paths(parsed);
+    when is_err(rr) {
+        println!("error: " + unwrap_err(rr));
+        term;
+    };
+    let req: ClientRequest = unwrap(rr);
+    // The resolver guarantees these; restating them as guards is how the
+    // contract checker learns the loop's preconditions.
     when req.max_steps <= 0 {
         println!("error: --max-steps must be positive");
         term;
@@ -129,9 +170,22 @@ defn chat_command() -> Void {
         println!("error: " + unwrap_err(pr));
         term;
     };
-    let req: ClientRequest = unwrap(pr);
-    // The parser rejects these (they are dead in practice), but restating them
-    // as guards is how the contract checker learns the loop's preconditions.
+    let parsed: ClientRequest = unwrap(pr);
+    // Establish `resolve_request_paths`'s precondition (a non-empty session
+    // argument). The parser already rejects the empty case, so this is dead in
+    // practice.
+    when parsed.session_path::Length == 0 {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    let rr: Result<ClientRequest, String> = resolve_request_paths(parsed);
+    when is_err(rr) {
+        println!("error: " + unwrap_err(rr));
+        term;
+    };
+    let req: ClientRequest = unwrap(rr);
+    // The resolver guarantees these; restating them as guards is how the
+    // contract checker learns the loop's preconditions.
     when req.max_steps <= 0 {
         println!("error: --max-steps must be positive");
         term;
