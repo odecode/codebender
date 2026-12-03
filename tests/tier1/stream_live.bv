@@ -1,0 +1,584 @@
+// stream_live — acceptance for issue #48: incremental SSE over a live socket.
+//
+// The module under test is src/model/stream_live.bv (L4). Ticket #48's criteria,
+// all exercised OFFLINE against a scripted loopback server (no relay, no key):
+//
+//   1. `scripts/test.sh tests/tier1/stream_live.bv` passes;
+//   2. deltas are surfaced ONE AT A TIME, IN ORDER — the test asserts the pull
+//      sequence, not just the final reply;
+//   3. a tool call split across fragments settles to the same `ChatReply` as
+//      `assemble` on the whole body (byte-for-byte on the assembled calls);
+//   4. a `.golden` pins the pulled sequence and the settled reply;
+//   5. a stalled peer is bounded by the read deadline.
+//
+// Plus the wire check: the server only answers the "good" stream when the
+// request body it received carries `"stream":true`, so the golden proves the
+// streaming envelope reached the wire.
+//
+// The server is a forked CHILD running a scripted accept/respond loop over
+// 127.0.0.1 (the stdlib has no threads; same pattern as tests/tier1/openai.bv
+// and tests/tier1/http_client.bv). Five exchanges, one connection each (the
+// client's `http_request` sends `Connection: close`):
+//
+//   1. raw, close-delimited SSE: three content deltas + finish + usage + [DONE],
+//      each event written on its own with a short pause, so three pulls surface
+//      one delta each;
+//   2. raw SSE with a tool call whose `arguments` are split across fragments;
+//   3. the SAME body framed `Transfer-Encoding: chunked`, one SSE event per
+//      chunk — the incremental chunk decoder in the module is what makes the
+//      deltas surface;
+//   4. the same body framed by `Content-Length`;
+//   5. a stall: one event, then the server holds the connection open. The client
+//      uses a short read deadline, so the next pull returns `Timeout` instead of
+//      hanging.
+//
+// The child exits with a raw exit(2), so no buffered output is flushed twice and
+// the parent's stdout is the only observable.
+import "std/net/socket.bv";
+import "std/net/bytes.bv";
+import "std/net/http.bv";
+import "std/net/evented.bv";
+import "std/result.bv";
+import { sleep_ms } from "std/os/time.bv";
+import "../../src/model/stream_live.bv";
+
+// TEST_PORT — high and uncommon; distinct from the other tier1 suites so they
+// never collide. SO_REUSEADDR (inside sock_bind_listen) covers a TIME_WAIT
+// rebind after a prior run.
+const TEST_PORT: Int = 39603;
+
+// ── Canned-stream builders ───────────────────────────────────────────────
+//
+// Each returns ONE chunk's JSON; `mk_sse` frames it. `json_quote` (reused from
+// openai.bv through stream_live.bv) handles escaping, so the canned arguments
+// survive verbatim.
+
+// mk_sse — frame one JSON chunk as `data: <payload>` + blank line. A payload of
+// "[DONE]" is the stream terminator, framed the same way.
+defn mk_sse(payload: String)
+    [true]
+    [term::Length >= payload::Length]
+    -> String
+{
+    term "data: " + payload + "\n\n";
+};
+
+// mk_text — a content-only delta.
+defn mk_text(s: String)
+    [true]
+    [term::Length >= s::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// mk_tool_open — the FIRST fragment of tool call `index`: id, type and
+// function.name, with an empty `arguments`.
+defn mk_tool_open(index: Int, id: String, name: String)
+    [index >= 0]
+    [term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// mk_tool_args — a LATER fragment of tool call `index`: only an arguments piece.
+defn mk_tool_args(index: Int, piece: String)
+    [index >= 0]
+    [term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// mk_finish — the terminal choice: empty delta, a `finish_reason`.
+defn mk_finish(reason: String)
+    [true]
+    [term::Length >= reason::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// mk_usage — an extra chunk carrying usage and no choice.
+defn mk_usage(uin: Int, uout: Int)
+    [uin >= 0 && uout >= 0]
+    [term::Length >= 0]
+    -> String
+{
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// ── List plumbing ────────────────────────────────────────────────────────
+
+// append — `xs` followed by `x`.
+defn append(xs: List<String>, x: String)
+    [true][term.Count#() == xs.Count#() + 1]
+    -> List<String>
+{
+    let a: List<String> = xs;
+    a <- x;
+    term a;
+};
+
+// join_from — concatenate `xs[i..n)` into `acc`.
+defn join_from(xs: List<String>, i: Int, acc: String)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= xs.Count#() { term acc; };
+    term join_from(xs, i + 1, acc + xs[i]);
+};
+
+// join — concatenate every element of `xs`.
+defn join(xs: List<String>)
+    [true][term::Length >= 0]
+    -> String
+{
+    term join_from(xs, 0, "");
+};
+
+// hex_digit — the lowercase hex string for a nibble. (An Int `as String` gives
+// its DECIMAL spelling, so the digit is spelled explicitly rather than encoded
+// as a byte value.)
+defn hex_digit(n: Int)
+    [n >= 0 && n <= 15]
+    [term::Length == 1]
+    -> String
+{
+    when n == 0 { term "0"; };
+    when n == 1 { term "1"; };
+    when n == 2 { term "2"; };
+    when n == 3 { term "3"; };
+    when n == 4 { term "4"; };
+    when n == 5 { term "5"; };
+    when n == 6 { term "6"; };
+    when n == 7 { term "7"; };
+    when n == 8 { term "8"; };
+    when n == 9 { term "9"; };
+    when n == 10 { term "a"; };
+    when n == 11 { term "b"; };
+    when n == 12 { term "c"; };
+    when n == 13 { term "d"; };
+    when n == 14 { term "e"; };
+    term "f";
+};
+
+// hex_size — the lowercase hex string for a chunk size (n >= 0).
+defn hex_size(n: Int)
+    [n >= 0]
+    [term::Length >= 0]
+    -> String
+{
+    let hi: Int = n / 16;
+    let lo: Int = n % 16;
+    when hi == 0 { term hex_digit(lo); };
+    term hex_size(hi) + hex_digit(lo);
+};
+
+// chunk_frame — HTTP/1.1 chunked framing for one payload: size line, payload,
+// CRLF.
+defn chunk_frame(payload: String)
+    [true]
+    [term::Length >= 0]
+    -> String
+{
+    term hex_size(payload::Length) + "\r\n" + payload + "\r\n";
+};
+
+// reply_key — a canonical string for a ChatReply, so two replies compare as
+// values (text, usage, and every call's id/name/args byte-for-byte).
+defn calls_key(calls: List<ToolCall>, i: Int, acc: String)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= calls.Count#() { term acc; };
+    term calls_key(calls, i + 1,
+        acc + "|" + calls[i].id + "," + calls[i].name + "," + calls[i].args);
+};
+
+defn reply_key(r: ChatReply)
+    [true][term::Length >= 0]
+    -> String
+{
+    term r.text + "#" + (r.usage_in as String) + "/" + (r.usage_out as String)
+        + calls_key(r.tool_calls, 0, "");
+};
+
+// replies_equal — do two ChatReply values agree byte-for-byte?
+defn replies_equal(a: ChatReply, b: ChatReply)
+    [true][term == true || term == false]
+    -> Bool
+{
+    term reply_key(a) == reply_key(b);
+};
+
+// ── scripted server plumbing ─────────────────────────────────────────────
+//
+// `out` is a reserved keyword, so the send buffer is a plain String.
+
+// send_text — send a String's payload bytes raw (MSG_NOSIGNAL).
+defn send_text(conn: Socket, text: String)
+    [conn.fd >= -4096]
+    [term >= -4096]
+    -> Int
+{
+    let count: Int = text::Length;
+    let data: Int = ((text as Data) as Int) + 8;
+    term SysCall#(44, conn.fd, data, count, 16384, 0, 0);
+};
+
+// read_request — read one complete request (headers + Content-Length body).
+defn read_request(conn: Socket)
+    [conn.fd >= -4096]
+    [term.status == HTTP_NEED_MORE || term.status == HTTP_COMPLETE]
+    -> HttpParse
+{
+    let buf: ByteBuf = buf_new(16384);
+    term fill_request(conn, buf, 0, 0);
+};
+
+// serve_events — write the head, then each SSE event on its own with a short
+// pause between writes (so the client's pull sees them arrive one at a time).
+defn serve_events(conn: Socket, head: String, events: List<String>)
+    [conn.fd >= -4096]
+    [term >= -4096]
+    -> Int
+{
+    let sent_head: Int = send_text(conn, head);
+    term serve_events_from(conn, events, 0, sent_head);
+};
+
+defn serve_events_from(conn: Socket, events: List<String>, i: Int, sent: Int)
+    [conn.fd >= -4096 && i >= 0]
+    [term >= -4096]
+    -> Int
+{
+    when i >= events.Count#() { term sent; };
+    let n: Int = send_text(conn, events[i]);
+    let _w: Int = sleep_ms(20);
+    term serve_events_from(conn, events, i + 1, n);
+};
+
+// SSE_HEAD — the streaming response head (no Content-Length: the body ends at
+// connection close, which is valid for our Connection: close request).
+const SSE_HEAD: String = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+
+// CHUNKED_HEAD — the same body framed Transfer-Encoding: chunked.
+const CHUNKED_HEAD: String = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+// ── the four scripted exchanges ──────────────────────────────────────────
+
+// server_text — accept, drain the request, verify `"stream":true` reached the
+// wire, and reply with the raw event list (or a loud marker when it did not).
+defn server_text(listener: Socket, good: List<String>, bad: List<String>)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let flagged: Bool = str_find(parsed.request.body, "\"stream\":true") >= 0;
+    let events: List<String> = bad;
+    when flagged { events = good; };
+    let sent: Int = serve_events(conn, SSE_HEAD, events);
+    let _c: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// server_tool — accept, drain the request, reply with the tool-call event list.
+defn server_tool(listener: Socket, events: List<String>)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let sent: Int = serve_events(conn, SSE_HEAD, events);
+    let _c: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// length_head — the streaming response head with an explicit Content-Length.
+defn length_head(n: Int)
+    [n >= 0]
+    [term::Length >= 0]
+    -> String
+{
+    term "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+        + (n as String) + "\r\n\r\n";
+};
+
+// server_length — accept, drain the request, and reply with the same events
+// framed by Content-Length (the third framing the module streams).
+defn server_length(listener: Socket, events: List<String>, body_len: Int)
+    [listener.fd >= -4096 && body_len >= 0]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let sent: Int = serve_events(conn, length_head(body_len), events);
+    let _c: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// server_chunked — accept, drain the request, and reply with the SAME events
+// framed chunked: one SSE event per HTTP chunk, written one at a time, then the
+// terminating zero chunk and an empty trailer.
+defn server_chunked(listener: Socket, events: List<String>)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let sent_head: Int = send_text(conn, CHUNKED_HEAD);
+    let sent: Int = serve_chunks(conn, events, 0, sent_head);
+    let done: Int = send_text(conn, "0\r\n\r\n");
+    let _c: Int = sock_close(conn);
+    term (sent > 0 && done > 0) as Int;
+};
+
+defn serve_chunks(conn: Socket, events: List<String>, i: Int, sent: Int)
+    [conn.fd >= -4096 && i >= 0]
+    [term >= -4096]
+    -> Int
+{
+    when i >= events.Count#() { term sent; };
+    let n: Int = send_text(conn, chunk_frame(events[i]));
+    let _w: Int = sleep_ms(20);
+    term serve_chunks(conn, events, i + 1, n);
+};
+
+// server_stall — accept, drain the request, send the head and ONE event, then
+// hold the connection open. The client's read deadline must cut the next pull.
+defn server_stall(listener: Socket, first: String)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let sent: Int = send_text(conn, SSE_HEAD + first);
+    let _w: Int = sleep_ms(500);
+    let _c: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// ── the pull driver ──────────────────────────────────────────────────────
+
+// drain_until — pull the stream to its terminal step, recording each meaningful
+// step as a label ("delta:...", "done", "timeout", "error:..."); `Pending`
+// (bytes that completed no event) is skipped: the meaningful pull SEQUENCE is
+// the deltas in order plus the terminal reason, and that sequence is stable
+// regardless of how TCP segments the bytes.
+defn drain_until(h: StreamHandle, acc: List<String>)
+    [true][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    let step: StreamStep = stream_next(h);
+    term match step {
+        StreamStep.Delta(t) => drain_until(h, append(acc, "delta:" + t)),
+        StreamStep.Done => append(acc, "done"),
+        StreamStep.Pending => drain_until(h, acc),
+        StreamStep.Timeout => append(acc, "timeout"),
+        StreamStep.Error(m) => append(acc, "error:" + m),
+    };
+};
+
+// print_steps — one line per recorded step. No contract: the only effect is a
+// stdout write, which the prover cannot observe (protocol.bv's `emit_event`).
+defn print_steps(prefix: String, steps: List<String>) -> Void {
+    foreach i in 0..steps.Count#() {
+        println!(prefix + steps[i]);
+    };
+    term;
+};
+
+// ── Pure envelope assertions (run by the interpreter) ────────────────────
+
+// 1: the streaming envelope is build_chat_request with exactly `stream:true`.
+test stream_envelope_is_chat_plus_stream {
+    let msgs: String = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    let non: String = build_chat_request("openai/gpt-4o", msgs, "[]");
+    let str: String = build_stream_request("openai/gpt-4o", msgs, "[]");
+    expect str == "{\"model\":\"openai/gpt-4o\",\"messages\":" + msgs
+        + ",\"tools\":[],\"tool_choice\":\"auto\",\"stream\":true}";
+    expect non == "{\"model\":\"openai/gpt-4o\",\"messages\":" + msgs
+        + ",\"tools\":[],\"tool_choice\":\"auto\",\"stream\":false}";
+};
+
+// chunk framing helper: the size line is the payload's byte length in hex.
+test chunk_framing_helper {
+    expect chunk_frame("hello") == "5\r\nhello\r\n";
+    expect chunk_frame("") == "0\r\n\r\n";
+    expect hex_size(255) == "ff";
+};
+
+// ── Pinned stdout (stream_live.golden) ───────────────────────────────────
+
+node main [beginprogram][true] {
+    // Canned event lists built BEFORE the fork so the child inherits them. The
+    // good text body is also the reference `assemble` settles.
+    let text_events: List<String> = [
+        mk_sse(mk_text("Hel")),
+        mk_sse(mk_text("lo, ")),
+        mk_sse(mk_text("world!")),
+        mk_sse(mk_finish("stop")),
+        mk_sse(mk_usage(11, 7)),
+        mk_sse("[DONE]")
+    ];
+    let text_body: String = join(text_events);
+
+    let tool_events: List<String> = [
+        mk_sse(mk_tool_open(0, "call_9", "edit")),
+        mk_sse(mk_tool_args(0, "{\"a\"")),
+        mk_sse(mk_tool_args(0, ":1,")),
+        mk_sse(mk_tool_args(0, "\"b\":2}")),
+        mk_sse(mk_finish("tool_calls")),
+        mk_sse(mk_usage(3, 4)),
+        mk_sse("[DONE]")
+    ];
+    let tool_body: String = join(tool_events);
+
+    // The loud marker the server sends when the request did NOT carry
+    // stream:true; if it ever appears, the golden changes visibly.
+    let bad_events: List<String> = [
+        mk_sse(mk_text("STREAM_FLAG_MISSING")),
+        mk_sse("[DONE]")
+    ];
+
+    let listener: Socket = sock_tcp();
+    let bound: Int = sock_bind_listen(listener, TEST_PORT, 8);
+    when bound != 0 {
+        endprogram 1;
+    };
+
+    // Fork the scripted server; the child serves five exchanges and exits with a
+    // raw exit(2), never a reactor unwind.
+    let pid: Int = SysCall#(57, 0, 0, 0, 0, 0, 0);
+    when pid == 0 {
+        let ok1: Int = server_text(listener, text_events, bad_events);
+        let ok2: Int = server_tool(listener, tool_events);
+        let ok3: Int = server_chunked(listener, text_events);
+        let ok4: Int = server_length(listener, text_events, text_body::Length);
+        let ok5: Int = server_stall(listener, text_events[0]);
+        let code: Int = (ok1 + ok2 + ok3 + ok4 + ok5) - 5;
+        SysCall#(60, code, 0, 0, 0, 0, 0);
+    };
+
+    let ep: ChatEndpoint = local_endpoint("127.0.0.1", TEST_PORT, "/v1/chat/completions");
+    let messages: String = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+
+    // 1. raw, close-delimited SSE: three deltas, one pull each.
+    println!("== raw ==");
+    let open1: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 3000);
+    when is_ok(open1) {
+        let h: StreamHandle = unwrap(open1);
+        print_steps("step ", drain_until(h, []));
+        let rep: ChatReply = unwrap(stream_reply(h));
+        let ref: ChatReply = unwrap(assemble(text_body));
+        println!("reply text=[" + rep.text + "] calls=" + (rep.tool_calls.Count#() as String)
+            + " in=" + (rep.usage_in as String) + " out=" + (rep.usage_out as String));
+        println!("matches_assemble=" + (replies_equal(rep, ref) as String));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open1) {
+        println!("open err=[" + unwrap_err(open1) + "]");
+    };
+
+    // 2. a tool call split across fragments settles to the same reply.
+    println!("== tools ==");
+    let open2: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 3000);
+    when is_ok(open2) {
+        let h: StreamHandle = unwrap(open2);
+        print_steps("step ", drain_until(h, []));
+        let rep: ChatReply = unwrap(stream_reply(h));
+        let ref: ChatReply = unwrap(assemble(tool_body));
+        println!("reply calls=" + (rep.tool_calls.Count#() as String));
+        foreach i in 0..rep.tool_calls.Count#() {
+            println!("call" + (i as String) + " id=[" + rep.tool_calls[i].id
+                + "] name=[" + rep.tool_calls[i].name + "] args=[" + rep.tool_calls[i].args + "]");
+        };
+        println!("matches_assemble=" + (replies_equal(rep, ref) as String));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open2) {
+        println!("open err=[" + unwrap_err(open2) + "]");
+    };
+
+    // 3. the same body, Transfer-Encoding: chunked, one event per chunk.
+    println!("== chunked ==");
+    let open3: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 3000);
+    when is_ok(open3) {
+        let h: StreamHandle = unwrap(open3);
+        print_steps("step ", drain_until(h, []));
+        let rep: ChatReply = unwrap(stream_reply(h));
+        let ref: ChatReply = unwrap(assemble(text_body));
+        println!("reply text=[" + rep.text + "]");
+        println!("matches_assemble=" + (replies_equal(rep, ref) as String));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open3) {
+        println!("open err=[" + unwrap_err(open3) + "]");
+    };
+
+    // 4. the same body framed by Content-Length.
+    println!("== length ==");
+    let open4: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 3000);
+    when is_ok(open4) {
+        let h: StreamHandle = unwrap(open4);
+        print_steps("step ", drain_until(h, []));
+        let rep: ChatReply = unwrap(stream_reply(h));
+        let ref: ChatReply = unwrap(assemble(text_body));
+        println!("reply text=[" + rep.text + "]");
+        println!("matches_assemble=" + (replies_equal(rep, ref) as String));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open4) {
+        println!("open err=[" + unwrap_err(open4) + "]");
+    };
+
+    // 5. a stalled peer: one event, then a hold. With a 150 ms budget the pull
+    //    after the delta MUST return the deadline, not hang.
+    println!("== stall ==");
+    let open5: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 150);
+    when is_ok(open5) {
+        let h: StreamHandle = unwrap(open5);
+        print_steps("step ", drain_until(h, []));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open5) {
+        println!("open err=[" + unwrap_err(open5) + "]");
+    };
+
+    let waited: Int = SysCall#(61, pid, 0, 0, 0, 0, 0);
+    endprogram 0;
+};
