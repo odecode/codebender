@@ -74,8 +74,9 @@ The compiler is slow, so the cost is **how often** you compile. Follow
 
 - Inner loop: `brievc check <file>` (type-check only, ~7 s) — iterate here.
 - Per change: `scripts/test.sh tests/tier1/<file>.bv` (~1 min).
-- Once, immediately before commit: `scripts/build.sh` + the full suite
-  (`scripts/test.sh -j` for the parallel run). Not between edits.
+- Once per ticket, immediately before commit: `scripts/build.sh` + the full
+  suite (`scripts/test.sh -j` for the parallel run). Not between edits, and
+  **not after committing** — cite the pre-commit run as the evidence.
 
 A test path compiles only that file and its imports; it does **not** require
 `scripts/build.sh` first. Rebuilding the whole harness binary per edit is the

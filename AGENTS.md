@@ -114,8 +114,10 @@ the heavy commands per edit.
   codegen or link. Iterate here until it is clean.
 - **Per change:** `scripts/test.sh tests/tier1/<file>.bv` — the one file you
   changed (~1 min).
-- **Once, immediately before commit:** `scripts/build.sh` (binary smoke) and the
-  full `scripts/test.sh`. Not between edits, and not "just to be safe".
+- **Once per ticket, immediately before commit:** `scripts/build.sh` (binary
+  smoke) and the full suite (`scripts/test.sh -j`). Cite that run in the commit
+  message / PR body. Do **not** run the full suite after committing — the
+  evidence is the pre-commit run, and a second run is pure waste.
 - A test path compiles **only that file and its imports**; it does not need
   `scripts/build.sh` first. Rebuilding the whole harness binary mid-iteration is
   the single biggest time sink.
