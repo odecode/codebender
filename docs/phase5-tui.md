@@ -2,7 +2,7 @@
 
 Phase 5's acceptance is the TUI. This note records what landed, how it is
 structured, and the exact commands that prove it on the pinned toolchain
-(`f8c35ac11`, `brievc 1.0.0`).
+(`3a9d7d9ff`, `brievc 1.0.0`).
 
 ## What landed
 
