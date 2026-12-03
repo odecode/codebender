@@ -1,0 +1,81 @@
+// term — acceptance for issue #51: the terminal wrapper
+// (src/agent/term.bv) over the new stdlib tty module.
+//
+// This runs with stdin NOT a terminal (brievc test runs the file as a program
+// with stdin closed and stdout a pipe), so it pins the NON-TTY FALLBACK:
+//   * is_tty() is false;
+//   * enter_raw() is a no-op returning the handle 0;
+//   * restore_raw(0) is harmless (the unconditional defer is safe);
+//   * size() is the fixed 24x80 default.
+// The ANSI helpers are pure, so their exact byte sequences are pinned as hex —
+// a pipe and the golden see exactly what a real terminal would receive. The
+// live raw-mode + real-size path needs a pty and is covered by the stdlib test
+// tests/tty_smoke.rs (briev repo); it is deliberately not attempted here.
+//
+// Deterministic: no timings, no host paths, no terminal required.
+//
+// Build/run against the fixed stdlib (the harness pin does not yet carry
+// lib/std/os/tty.bv — see the ticket):
+//   BRIEV_STDLIB_PATH=/home/otto/code/briev-wt-51/lib scripts/test.sh tests/tier1/term.bv
+import "../../src/agent/term.bv";
+import "std/io.bv";
+
+// nib — one lowercase hex digit for 0..15.
+defn nib(v: Int) [v >= 0 && v < 16][term::Length == 1] -> String {
+    when v < 10 { term (v as String); };
+    when v == 10 { term "a"; };
+    when v == 11 { term "b"; };
+    when v == 12 { term "c"; };
+    when v == 13 { term "d"; };
+    when v == 14 { term "e"; };
+    term "f";
+};
+
+// hex_at — accumulate the lowercase hex of s[i..] into acc.
+defn hex_at(s: String, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= s::Length { term acc; };
+    let b: Int = byte_at(s, i);
+    term hex_at(s, i + 1, acc + nib(b / 16) + nib(b % 16));
+};
+
+// hex — the lowercase hex of a String's bytes ("" -> "").
+defn hex(s: String) [true][term::Length == s::Length * 2] -> String {
+    term hex_at(s, 0, "");
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── non-tty fallback ─────────────────────────────────────────────────
+    println!("is_tty=" + (is_tty() as String));
+    let saved: Int = enter_raw();
+    println!("enter_raw=" + (saved as String));
+    // The unconditional defer pattern: harmless when saved == 0.
+    defer {
+        restore_raw(saved);
+    };
+    let sz: TermSize = size();
+    println!("size=" + (sz.rows as String) + "x" + (sz.cols as String));
+    println!("rows=" + (rows() as String));
+    println!("cols=" + (cols() as String));
+
+    // ── exact ANSI bytes (hex) ───────────────────────────────────────────
+    println!("clear_screen=" + hex(clear_screen()));
+    println!("home=" + hex(home()));
+    println!("clear_line=" + hex(clear_line()));
+    println!("erase_to_end=" + hex(erase_to_end()));
+    println!("bold=" + hex(bold()));
+    println!("dim=" + hex(dim()));
+    println!("reset=" + hex(reset()));
+    println!("move_to_3_7=" + hex(move_to(3, 7)));
+    println!("move_to_1_1=" + hex(move_to(1, 1)));
+    println!("cursor_up_2=" + hex(cursor_up(2)));
+    let cu0: String = cursor_up(0);
+    println!("cursor_up_0_len=" + (cu0::Length as String));
+
+    done = true;
+    term;
+};
