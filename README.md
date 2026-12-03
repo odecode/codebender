@@ -12,53 +12,123 @@ an external local relay terminates ([docs/tls-relay.md](docs/tls-relay.md)).
 
 ## Status
 
-Phases 0–5 are complete on the pinned toolchain:
+**Phases 0–5 are complete** on the pinned toolchain (`toolchain.toml`:
+`brievc 1.0.0` @ `3a9d7d9ff`):
 
 - **0 — scaffold.** Toolchain pin, the `version`/`help`/`argv` CLI, and the test harness.
 - **1 — network core.** The HTTP/1.1 client and SSE framing, added upstream and consumed through the pin.
 - **2 — TLS relay.** `scripts/relay.sh` supervises an external relay; the harness speaks plain HTTP to loopback.
-- **3 — model client and event protocol.** `src/model/openai.bv` (non-streaming chat), `src/model/stream.bv` (SSE delta assembly), and the JSONL event contract `src/agent/protocol.bv`.
-- **4 — agent loop and minimal client.** `src/agent/loop.bv` (the turn loop), the six tools, prompt assembly, session persistence, and the `run` / `chat` client (`src/client.bv`, `src/agent/render.bv`). Events render as readable text; `--raw` emits the JSONL unchanged.
-- **5 — interactive TUI.** `src/agent/tui.bv` — a full-screen streaming transcript and inline tool activity over the #49 pull/step API, with a pure frame builder (golden-testable headlessly) and a thin key loop over `src/agent/term.bv`. `codebender tui`; a pipe degrades to plain frames. See [docs/phase5-tui.md](docs/phase5-tui.md).
+- **3 — model client and event protocol.** `src/model/openai.bv` (non-streaming chat), `src/model/stream.bv` (SSE delta assembly), `src/model/stream_live.bv` (incremental SSE over a socket, pull API), and the JSONL event contract `src/agent/protocol.bv`.
+- **4 — agent loop and minimal client.** `src/agent/loop.bv` (the turn loop, with a pull/step API), the six tools, prompt assembly, session persistence, and the `run` / `chat` client (`src/client.bv`, `src/agent/render.bv`). Events render as readable text; `--json` emits the raw JSONL.
+- **5 — interactive TUI.** `src/agent/tui.bv` — a full-screen streaming transcript with inline tool activity, over the pull/step API, with a pure frame builder (golden-testable headlessly) and a thin raw-mode key loop over `src/agent/term.bv`. `codebender tui`; a pipe degrades to plain frames. See [docs/phase5-tui.md](docs/phase5-tui.md).
 
 Next is **Phase 6** — hardening, performance, evaluation. See
 [ROADMAP.md](ROADMAP.md) for the plan and [DESIGN.md](DESIGN.md) for the
 architecture.
 
-## Build and run
+## Prerequisites
+
+- **Rust / cargo** and a C toolchain (`clang`/LLVM) to build the Briev compiler.
+- The **pinned Briev checkout** — repo, branch, and commit in
+  [`toolchain.toml`](toolchain.toml). The build scripts resolve it at
+  `../briev-synced-main` by default.
+- For live model calls: **`stunnel`** (the relay) and an API key.
+
+## Build
 
 ```bash
-# Requires the pinned Briev checkout (see toolchain.toml).
-scripts/build.sh
-./build/codebender version
-./build/codebender help
+# 1. Fetch the pinned Briev checkout (the repo/branch/commit from toolchain.toml)
+#    and build the compiler. Do this once per pin.
+git clone --branch codebender https://github.com/odecode/brief-lang.git ../briev-synced-main
+git -C ../briev-synced-main checkout 3a9d7d9ff6feeda2e43a969ff7f6335b370b2aca
+(cd ../briev-synced-main && cargo build --release --bin brievc)
 
-# One turn against a live model (needs the TLS relay; see docs/tls-relay.md).
-./build/codebender run --prompt "explain src/agent/loop.bv"
+# 2. Confirm the checkout matches the pin, then build the harness.
+scripts/pin-check.sh
+scripts/build.sh            # -> build/codebender
 
-# Raw JSONL for scripts.
-./build/codebender run --prompt "..." --raw
-
-# Interactive: one turn per stdin line.
-./build/codebender chat
-
-# Full-screen TUI (raw mode on a terminal; plain frames through a pipe).
-./build/codebender tui
-
-# Tests
-scripts/test.sh
+./build/codebender version  # smoke
 ```
 
 Toolchain paths are overridable: `BRIEVC`, `BRIEV_STDLIB_PATH`, `BRIEV_ROOT`.
+
+## Run
+
+```bash
+./build/codebender help
+```
+
+### Live model (needs the relay and a key)
+
+```bash
+scripts/relay.sh start                    # stunnel: loopback 8443 -> openrouter.ai
+export CODEBENDER_API_KEY=sk-or-...       # bearer token; keep it out of logs
+
+./build/codebender run --prompt "explain src/agent/loop.bv"   # one turn
+./build/codebender chat                    # one turn per stdin line
+./build/codebender serve                   # JSONL events over stdio (for scripts / front ends)
+./build/codebender tui                     # full-screen TUI
+```
+
+The relay config is `~/.config/codebender/relay.conf` (see
+`scripts/relay.conf.example`). Endpoint overrides: `CODEBENDER_RELAY_PORT`,
+`CODEBENDER_CONNECT_HOST`, `CODEBENDER_HOST`, `CODEBENDER_PATH`.
+
+### The TUI
+
+```bash
+./build/codebender tui
+```
+
+- **On a terminal:** full-screen; raw mode; the transcript streams assistant
+  text as it arrives, with tool calls/results inline; a status line shows the
+  model, session, step and token counts. Scroll with `j`/`k` (or arrows); quit
+  with `q` or Ctrl-D. The terminal is restored on every exit path.
+- **Through a pipe / in tests:** degrades to plain, deterministic frames (no raw
+  mode, fixed size).
+- Rendering is a **pure function of state**, so frames are golden-testable
+  headlessly. Details: [docs/phase5-tui.md](docs/phase5-tui.md).
+
+### Offline (no network, no key)
+
+Use `--scripted <path>` to drive a turn from a canned SSE body:
+
+```bash
+./build/codebender run  --prompt hi --scripted tests/fixtures/serve/text.jsonl
+./build/codebender tui  --scripted tests/fixtures/serve/text.jsonl
+```
+
+### Output modes
+
+- default — readable text (`[assistant] …`, `[turn_end] …`);
+- `--json` (alias `--raw`) — the raw JSONL event stream, one object per line.
+
+### Sessions
+
+`--session <id>`: a bare id resolves to `~/.codebender/sessions/<id>.jsonl`
+(created on first use); a path is used verbatim. The verbatim wire log sits
+beside it as `<session>.wire.jsonl`.
+
+## Tests
+
+```bash
+scripts/test.sh                       # all tests (serial)
+scripts/test.sh -j                    # parallel (bounded by min(nproc, 4))
+scripts/test.sh tests/tier1/tui.bv    # one test
+```
+
+A test path compiles **only that file and its imports**, so the fast inner loop
+is `brievc check <file>` (~7 s) or a single-file test; run the full suite once,
+before committing.
 
 ## Layout
 
 ```
 src/
-  codebender.bv     entry point / CLI dispatch
-  agent/            event protocol, audit log, bounded execution, model table
-  model/            OpenAI-compatible client, streaming (SSE) assembly
-  tools/            edit (str_replace, exact + fail-fast)
+  codebender.bv     entry point / CLI dispatch (run / chat / serve / tui)
+  agent/            turn loop, event protocol, session, TUI, terminal, audit, bounded execution
+  model/            OpenAI-compatible client, streaming (SSE) assembly, live socket client
+  tools/            read, write, edit (str_replace), glob, grep, bash
 tests/tier1/        *.bv tests with .golden stdout pins
 scripts/            build / test / pin-check / relay (bash plumbing)
 docs/               design notes, stdlib gaps, the upstream-bug process
