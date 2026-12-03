@@ -140,6 +140,14 @@ defn read_key() [true][term >= -4096] -> Int {
     term read_byte(TTY_STDIN);
 };
 
+// flush — push buffered stdout out now. The stdlib buffers stdout (64 KiB) and
+// flushes only at capacity or program end, so a live front end must flush after
+// each frame or nothing repaints until the buffer fills. Returns the flushed
+// byte count (0 when the buffer was already empty).
+defn flush() [true][term >= 0] -> Int {
+    term stdout_flush();
+};
+
 // ── ANSI / ECMA-48 sequences ─────────────────────────────────────────────
 // The exact bytes a terminal interprets. Every return is a pure literal (SGR
 // parameters are interpolated), so a golden test can pin them.

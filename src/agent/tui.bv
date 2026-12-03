@@ -471,9 +471,11 @@ defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
 {
     when ansi {
         print!(render_frame(st, cols, rows));
+        let _f: Int = flush();
         term;
     };
     print!(render_frame_plain(st, cols, rows));
+    let _f: Int = flush();
     term;
 };
 
