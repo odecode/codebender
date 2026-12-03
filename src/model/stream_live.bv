@@ -16,7 +16,9 @@
 //
 // THE REQUEST ENVELOPE is `build_chat_request` (#8) with exactly one byte
 // different: `"stream":true`. That keeps the D3 verbatim wire log honest — the
-// caller logs what it sent, and the loop (#49) is the caller.
+// caller logs what it sent, and the loop (#49) is the caller. The decoded
+// response bytes are retained on the handle (`stream_raw`), so the caller can
+// log the raw SSE body verbatim too (#49).
 //
 // FRAMING. The response body may be framed three ways:
 //   * `Transfer-Encoding: chunked` — decoded INCREMENTALLY with the stdlib's
@@ -103,8 +105,9 @@ enum StreamStep {
 // assembler is #9's, so the settled reply matches `assemble`). `queue` holds
 // content pieces a single read produced beyond the one already returned;
 // `remaining` is Content-Length bytes still expected (-1 when the body is
-// close-delimited); `raw` is the undecoded chunk-framing tail; `done`/`err` are
-// sticky terminal state; `deadline_ms` is the per-call read budget.
+// close-delimited); `raw` is the undecoded chunk-framing tail; `raw_body` is the
+// decoded SSE bytes received so far (the D3 verbatim response, #49); `done`/`err`
+// are sticky terminal state; `deadline_ms` is the per-call read budget.
 //
 // State writes go through the methods (the interpreter does not support free-
 // defn field assignment — the same ownership note as std/net/sse.bv and
@@ -117,6 +120,7 @@ obj StreamHandle {
     chunked: Bool;
     remaining: Int;
     raw: String;
+    raw_body: String;
     done: Bool;
     err: String;
     deadline_ms: Int;
@@ -124,6 +128,7 @@ obj StreamHandle {
     defn set_queue(v: List<String>) [true][queue.Count#() == v.Count#()] { queue = v; };
     defn set_remaining(v: Int) [true][remaining == v] { remaining = v; };
     defn set_raw(v: String) [true][raw == v] { raw = v; };
+    defn set_raw_body(v: String) [true][raw_body == v] { raw_body = v; };
     defn set_done(v: Bool) [true][done == v] { done = v; };
     defn set_err(v: String) [true][err == v] { err = v; };
 };
@@ -320,6 +325,8 @@ defn pump_chunked(h: StreamHandle, piece: String)
         term -1;
     };
     h.set_raw(dc.tail);
+    // D3 (#49): the decoded SSE bytes are the verbatim response body.
+    h.set_raw_body(h.raw_body + dc.payload);
     let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
     when h.err::Length > 0 { term -1; };
     when dc.status == 1 { term 1; };
@@ -493,6 +500,7 @@ defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json:
         chunked: chunked,
         remaining: remaining,
         raw: "",
+        raw_body: "",
         done: false,
         err: "",
         deadline_ms: deadline_ms,
@@ -503,6 +511,8 @@ defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json:
         h.set_raw(fresh_string(leftover));
     };
     when !chunked {
+        // D3 (#49): body bytes that rode the head read are part of the response.
+        h.set_raw_body(leftover);
         let _a: Int = absorb(h, sse_feed(h.sse, leftover), 0);
     };
     when h.err::Length > 0 {
@@ -583,6 +593,8 @@ defn stream_next(h: StreamHandle) -> StreamStep {
     };
 
     when !h.chunked {
+        // D3 (#49): every decoded body byte is retained verbatim.
+        h.set_raw_body(h.raw_body + piece);
         let _a: Int = absorb(h, sse_feed(h.sse, piece), 0);
         when h.err::Length > 0 { term StreamStep.Error(h.err); };
         when h.remaining >= 0 {
@@ -601,6 +613,16 @@ defn stream_next(h: StreamHandle) -> StreamStep {
 };
 
 // ── Settling and teardown ────────────────────────────────────────────────
+
+// stream_raw — the raw SSE bytes received so far: the DECODED body (chunk
+// framing stripped), which is the verbatim response the D3 sidecar records
+// (#49). Empty before any body byte arrives.
+defn stream_raw(h: StreamHandle)
+    [true][term == h.raw_body]
+    -> String
+{
+    term h.raw_body;
+};
 
 // stream_reply — the settled reply: the assembler's `asm_finish` (#9), so it is
 // byte-for-byte the `ChatReply` `assemble` yields for the whole body. Err only

@@ -298,12 +298,13 @@ node main [done == false][done == true] {
 
     // D3: the sidecar holds each call's raw request and raw response verbatim.
     // The request is rebuilt from the transcript prefix the loop actually sent;
-    // the response is the scripted SSE body exactly.
+    // the response is the scripted SSE body exactly. Since #49 the loop streams,
+    // so the envelope is the streaming one (`"stream":true`).
     let wire: String = lb_read(LB_WIRE);
-    let want0: String = build_chat_request(model_meta(LB_MODEL).api_id,
+    let want0: String = build_stream_request(model_meta(LB_MODEL).api_id,
         messages_to_openai_json([tr.messages[0], tr.messages[1]]),
         tools_to_openai_json(tools));
-    let want1: String = build_chat_request(model_meta(LB_MODEL).api_id,
+    let want1: String = build_stream_request(model_meta(LB_MODEL).api_id,
         messages_to_openai_json([tr.messages[0], tr.messages[1], tr.messages[2], tr.messages[3]]),
         tools_to_openai_json(tools));
     println!("== wire ==");

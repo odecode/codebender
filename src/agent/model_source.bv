@@ -1,11 +1,11 @@
-// model_source.bv — the injectable model seam, as data (issue #32; DESIGN.md
-// §3). The turn loop must be testable offline with no network and no callback:
-// Briev function-typed parameters are broken (upstream #202), so the model is
-// selected by a value, not a function.
+// model_source.bv — the injectable model seam, as data (issues #32, #49;
+// DESIGN.md §3). The turn loop must be testable offline with no network and no
+// callback: Briev function-typed parameters are broken (upstream #202), so the
+// model is selected by a value, not a function.
 //
-//   enum ModelSource {
-//       Live(ChatEndpoint, String),   // endpoint + api key
-//       Scripted(List<String>),       // raw response bodies, one per call
+//   enum ModelSource {                    // the non-streaming seam
+//       Live(ChatEndpoint, String),       // endpoint + api key
+//       Scripted(List<String>),           // raw response bodies, one per call
 //   }
 //
 //   * Live     -> openai.chat(...) (non-streaming) and its verbatim exchange.
@@ -13,6 +13,23 @@
 //                 (SSE) into a ChatReply; `index` is the number of model calls
 //                 already made this turn, so the script advances one body per
 //                 call and "exhausted" is an explicit Err, never a silent stop.
+//
+// The streaming seam (#49) mirrors it so the loop can pull a turn one step at a
+// time (src/model/stream_live.bv, #48):
+//
+//   enum StreamSource { Live(ChatEndpoint, String), Scripted(List<String>) }
+//   enum StreamCall   { Idle, Live(StreamHandle), Scripted(ScriptedStream) }
+//
+//   * `stream_call_open` opens one call (a live socket, or a canned body parsed
+//     into a pullable cursor);
+//   * `stream_call_next` pulls one step (`Delta`/`Done`/`Pending`/`Timeout`/
+//     `Error`) — a scripted body is fed through the SAME incremental assembler
+//     the socket drives, so deltas surface identically offline;
+//   * `stream_call_reply` settles the neutral `Reply`; `stream_call_response`
+//     is the raw SSE bytes for the D3 log; `stream_call_close` tears down.
+//
+// `model_call` stays for the non-streaming path; `to_stream_source` converts a
+// `ModelSource` to its streaming view.
 //
 // This module is the boundary between the model client (L4, whose `ToolCall` /
 // `ChatReply` / `ChatExchange` types it consumes) and the agent layer. It maps
@@ -27,14 +44,16 @@
 // `pad_zeros`), which is upstream briev-lang#203. The boundary does not depend
 // on that feature.
 //
-// Layering (DESIGN.md §4): L5 agent on L4 model (openai.bv / stream.bv) and
-// std/result.bv. It owns no policy; the caller chooses the source and the
-// transcript fragments.
+// Layering (DESIGN.md §4): L5 agent on L4 model (openai.bv / stream.bv /
+// stream_live.bv) and std/result.bv. It owns no policy; the caller chooses the
+// source and the transcript fragments.
 //
-// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden).
+// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden) and
+// tests/tier1/loop_step.bv (+ .golden).
 
 import "../model/openai.bv";
 import "../model/stream.bv";
+import "../model/stream_live.bv";
 import "std/result.bv";
 
 // ── neutral value types (loop-facing) ────────────────────────────────────
@@ -147,5 +166,231 @@ defn model_call(src: ModelSource, index: Int, model: String, messages_json: Stri
     term match src {
         ModelSource.Live(ep, key) => live_call(ep, key, model, messages_json, tools_json),
         ModelSource.Scripted(bodies) => scripted_call(bodies, index, request),
+    };
+};
+
+// ── the streaming seam (#49) ─────────────────────────────────────────────
+//
+// The turn loop pulls a turn one step at a time so a front end renders deltas
+// as they arrive. `model_call` above stays for callers that want one settled
+// reply; the streaming path below mirrors it:
+//
+//   StreamSource.Live(ep, key)   -> a live socket handle (#48)
+//   StreamSource.Scripted(bodies) -> a canned SSE body, fed through the SAME
+//                                    incremental assembler path
+//
+// `stream_call_open` opens one call; `stream_call_next` pulls one step
+// (`Delta`/`Done`/`Pending`/`Timeout`/`Error`); `stream_call_reply` settles the
+// neutral `Reply`; `stream_call_response` is the raw SSE bytes for the D3 log;
+// `stream_call_close` tears down. No callbacks (#202).
+
+// StreamSource — where a streaming reply comes from. Mirrors `ModelSource`.
+enum StreamSource {
+    Live(ChatEndpoint, String),
+    Scripted(List<String>),
+};
+
+// model_source_live — is `src` a live source?
+defn model_source_live(src: ModelSource)
+    [true][term == true || term == false]
+    -> Bool
+{
+    term match src {
+        ModelSource.Live(_, _) => true,
+        ModelSource.Scripted(_) => false,
+    };
+};
+
+// stream_source_live — is `src` a live source?
+defn stream_source_live(src: StreamSource)
+    [true][term == true || term == false]
+    -> Bool
+{
+    term match src {
+        StreamSource.Live(_, _) => true,
+        StreamSource.Scripted(_) => false,
+    };
+};
+
+// to_stream_source — the streaming view of `src`. The variant is preserved, so
+// a live source stays live and a scripted source stays scripted.
+defn to_stream_source(src: ModelSource)
+    [true][stream_source_live(term) == model_source_live(src)]
+    -> StreamSource
+{
+    term match src {
+        ModelSource.Live(ep, key) => StreamSource.Live(ep, key),
+        ModelSource.Scripted(bodies) => StreamSource.Scripted(bodies),
+    };
+};
+
+// ScriptedStream — the incremental cursor over a canned SSE body. `body` is the
+// raw body (the D3 response); `events` is the parsed framing; `cursor` is the
+// next event; `asm` is the SAME assembler the live path drives, so a scripted
+// delta surfaces one pull at a time exactly as a socket delta would.
+obj ScriptedStream {
+    body: String;
+    events: List<SseEvent>;
+    cursor: Int;
+    asm: ChatAssembler;
+    done: Bool;
+    err: String;
+
+    defn set_cursor(v: Int) [true][cursor == v] { cursor = v; };
+    defn set_done(v: Bool) [true][done == v] { done = v; };
+    defn set_err(v: String) [true][err == v] { err = v; };
+};
+
+// StreamCall — an open streaming model call, pullable one step at a time.
+// `Idle` is the between-calls state (no socket, no body).
+enum StreamCall {
+    Idle,
+    Live(StreamHandle),
+    Scripted(ScriptedStream),
+};
+
+// delta_text — the text of an `AssistantDelta`, or "" for any other event.
+defn delta_text(e: Event)
+    [true][term::Length >= 0]
+    -> String
+{
+    term match e {
+        AssistantDelta(t) => t,
+        _ => "",
+    };
+};
+
+// open_live_call — open a live socket stream and wrap it.
+defn open_live_call(ep: ChatEndpoint, key: String, model: String, messages_json: String, tools_json: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<StreamCall, String>
+{
+    let r: Result<StreamHandle, String> = stream_open(ep, key, model, messages_json, tools_json);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    term Ok(StreamCall.Live(unwrap(r)));
+};
+
+// open_scripted_call — parse `bodies[index]` into a pullable cursor. An
+// exhausted script is an explicit Err, never a silent stop.
+defn open_scripted_call(bodies: List<String>, index: Int)
+    [index >= 0][is_ok(term) || is_err(term)]
+    -> Result<StreamCall, String>
+{
+    when index >= bodies.Count#() { term Err("scripted model exhausted"); };
+    let body: String = bodies[index];
+    let s: ScriptedStream = ScriptedStream {
+        body: body,
+        events: sse_parse(body),
+        cursor: 0,
+        asm: asm_new(),
+        done: false,
+        err: "",
+    };
+    term Ok(StreamCall.Scripted(s));
+};
+
+// stream_call_open — open one streaming model call from `src`. `index` is the
+// number of calls already made this turn (the Scripted cursor).
+defn stream_call_open(src: StreamSource, index: Int, model: String, messages_json: String, tools_json: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<StreamCall, String>
+{
+    when index < 0 { term Err("negative call index"); };
+    term match src {
+        StreamSource.Live(ep, key) => open_live_call(ep, key, model, messages_json, tools_json),
+        StreamSource.Scripted(bodies) => open_scripted_call(bodies, index),
+    };
+};
+
+// scripted_next — one pull from a scripted cursor: feed the next framed event
+// through the assembler and return the delta it produced, or `Done` at the end.
+// No contract: the only observable is the step value (like `stream_next`).
+defn scripted_next(s: ScriptedStream) -> StreamStep {
+    when s.err::Length > 0 { term StreamStep.Error(s.err); };
+    when s.done { term StreamStep.Done; };
+    when s.cursor >= s.events.Count#() {
+        s.set_done(true);
+        term StreamStep.Done;
+    };
+    let e: SseEvent = s.events[s.cursor];
+    s.set_cursor(s.cursor + 1);
+    when e.kind == SSE_DONE {
+        s.set_done(true);
+        term StreamStep.Done;
+    };
+    let r: Result<List<Event>, String> = asm_feed(s.asm, e.data);
+    when is_err(r) {
+        s.set_err("malformed_chunk: " + unwrap_err(r));
+        term StreamStep.Error(s.err);
+    };
+    let es: List<Event> = unwrap(r);
+    when es.Count#() > 0 {
+        term StreamStep.Delta(delta_text(es[0]));
+    };
+    term StreamStep.Pending;
+};
+
+// stream_call_next — one pull from an open call. No contract: the only
+// observable is the step value (like `stream_next`).
+defn stream_call_next(c: StreamCall) -> StreamStep {
+    term match c {
+        StreamCall.Idle => StreamStep.Error("no_open_call"),
+        StreamCall.Live(h) => stream_next(h),
+        StreamCall.Scripted(s) => scripted_next(s),
+    };
+};
+
+// live_reply — settle a live handle into the neutral `Reply`.
+defn live_reply(h: StreamHandle)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<Reply, String>
+{
+    let r: Result<ChatReply, String> = stream_reply(h);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    term Ok(from_chat_reply(unwrap(r)));
+};
+
+// scripted_reply — settle a scripted cursor into the neutral `Reply`.
+defn scripted_reply(s: ScriptedStream)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<Reply, String>
+{
+    when s.err::Length > 0 { term Err(s.err); };
+    term Ok(from_chat_reply(asm_finish(s.asm)));
+};
+
+// stream_call_reply — the settled neutral `Reply` of an open call.
+defn stream_call_reply(c: StreamCall)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<Reply, String>
+{
+    term match c {
+        StreamCall.Idle => Err("no_open_call"),
+        StreamCall.Live(h) => live_reply(h),
+        StreamCall.Scripted(s) => scripted_reply(s),
+    };
+};
+
+// stream_call_response — the raw SSE bytes received (D3). A scripted call is
+// the canned body exactly; a live call is the accumulated decoded SSE bytes.
+defn stream_call_response(c: StreamCall)
+    [true][term::Length >= 0]
+    -> String
+{
+    term match c {
+        StreamCall.Live(h) => stream_raw(h),
+        StreamCall.Scripted(s) => s.body,
+        StreamCall.Idle => "",
+    };
+};
+
+// stream_call_close — release an open call's socket. Always called.
+defn stream_call_close(c: StreamCall)
+    [true][term >= -4096]
+    -> Int
+{
+    term match c {
+        StreamCall.Live(h) => stream_close(h),
+        _ => 0,
     };
 };

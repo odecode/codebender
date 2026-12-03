@@ -1,4 +1,5 @@
-// loop.bv — the turn loop (issue #32; DESIGN.md §3, the heart of the harness).
+// loop.bv — the turn loop (issues #32, #49; DESIGN.md §3, the heart of the
+// harness).
 //
 // One turn = one user input -> a sequence of model calls and tool executions ->
 // a settled assistant message:
@@ -16,34 +17,53 @@
 //       if steps >= max_steps: break
 //     persist(session, history)
 //
+// PULL/STEP API (#49). The loop is driven one step at a time so a front end
+// renders deltas as they arrive, not only after the turn settles:
+//
+//   st   = turn_begin(cfg, history, user_text)   # append user msg, build state
+//   loop:
+//     step = turn_next(st)     # ONE streaming read or ONE tool dispatch
+//     render(step.events)      # the delta(s) THIS step produced
+//     st = step.state
+//   until step.done
+//
+// `turn_next` opens the model call through the streaming client (#48,
+// `stream_call_open`/`stream_call_next` in src/agent/model_source.bv), so an
+// `AssistantDelta` surfaces the moment the model streams it. The caller pulls;
+// there is no callback (function-typed params are broken upstream #202).
+// `run_turn` is a thin driver over `turn_begin`/`turn_next`, so existing
+// callers are unchanged.
+//
 // Design rules this module implements (DESIGN §3):
 //
 //   * THE TRANSCRIPT IS THE STATE. The turn appends typed `Message`s to the
 //     session JSONL (src/agent/session.bv) as it goes and returns the full
-//     transcript; there is no hidden mutable context.
+//     transcript; there is no hidden mutable context. `TurnState` is the
+//     explicit, caller-visible state; nothing else mutates.
 //   * TOOLS ARE PURE FUNCTIONS of (args, cwd) -> result (src/tools/*.bv). The
 //     loop owns all state; a tool never sees the transcript.
 //   * EVERY MODEL CALL IS LOGGED VERBATIM (D3): the request body and the raw
-//     response body are appended to a `<...>.wire.jsonl` sidecar, one
+//     SSE bytes received are appended to a `<...>.wire.jsonl` sidecar, one
 //     {"request":...,"response":...} object per call.
 //   * BOUNDED: `max_steps` bounds the model calls in one turn (default 16,
 //     `default_max_steps`), and each tool's own caps bound its output. A tool
 //     error, an unknown tool, and unparseable args are fed back to the model as
 //     a tool result with ok=false — never fatal.
 //
-// The model is injectable AS DATA, not as a callback: function-typed parameters
-// are broken upstream (#202), so the seam is `model_source.ModelSource`
-// (`Live(endpoint, key)` or `Scripted(bodies)`), consumed by
-// src/agent/model_source.bv. The loop also RETURNS its protocol `Event`s as a
-// `List<Event>` (src/agent/protocol.bv); it does not write them to stdout, so a
-// front end or a test owns the wire output.
+// The model is injectable AS DATA, not as a callback: the seam is
+// `model_source.ModelSource` (`Live(endpoint, key)` or `Scripted(bodies)`),
+// consumed by src/agent/model_source.bv; the streaming view is
+// `model_source.StreamSource`. The loop RETURNS its protocol `Event`s
+// (src/agent/protocol.bv); it does not write them to stdout, so a front end or
+// a test owns the wire output.
 //
 // Layering (DESIGN.md §4): L5 agent. Depends on the sibling agent modules
 // (session, prompt, protocol, request, model_source) and the pure tools
 // (read/write/edit/bash/glob/grep). It calls DOWN into the model layer only
 // through model_source.
 //
-// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden).
+// Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden) for the
+// settled turn and tests/tier1/loop_step.bv (+ .golden) for the step sequence.
 
 import "std/json.bv";
 import "std/result.bv";
@@ -115,15 +135,6 @@ struct TurnResult {
     persisted: Bool;
 };
 
-// DispatchState — the accumulator threaded through one assistant turn's tool
-// calls: the transcript with tool results appended, the events, and whether
-// every session append landed.
-struct DispatchState {
-    messages: List<Message>;
-    events: List<Event>;
-    persisted: Bool;
-};
-
 // ── list builders (pure; the arrow push is the only term) ────────────────
 
 // push_message — `ms` followed by `m`.
@@ -144,16 +155,6 @@ defn push_event(events: List<Event>, e: Event)
     let acc: List<Event> = events;
     acc <- e;
     term acc;
-};
-
-// push_delta — an `AssistantDelta` for `text` when it is non-empty, unchanged
-// otherwise (a tool-call-only reply has no text to render).
-defn push_delta(events: List<Event>, text: String)
-    [true][term.Count#() >= events.Count#()]
-    -> List<Event>
-{
-    when text::Length == 0 { term events; };
-    term push_event(events, Event.AssistantDelta(text));
 };
 
 // push_call_events_at — append one `ToolCall` event per call from `i`.
@@ -372,32 +373,6 @@ defn dispatch_tool(cwd: String, name: String, args: String)
     term tool_fail("error: unknown tool \"" + name + "\"");
 };
 
-// dispatch_all — dispatch every call from `i`, appending a tool message (and a
-// ToolResult event) for each. A failed session append is recorded in
-// `persisted`, not raised: the in-memory transcript stays authoritative.
-defn dispatch_all(session_path: String, cwd: String, msgs: List<Message>,
-                  events: List<Event>, calls: List<ToolCall>, i: Int)
-    [i >= 0 && session_path != ""][term.messages.Count#() >= msgs.Count#()]
-    -> DispatchState
-{
-    check session_path != "";
-    when i >= calls.Count#() {
-        term DispatchState { messages: msgs, events: events, persisted: true };
-    };
-    let call: ToolCall = calls[i];
-    let run: ToolRun = dispatch_tool(cwd, call.name, call.args);
-    let tm: Message = tool_msg(run.text, call.id);
-    let landed: Bool = append_message(session_path, tm);
-    let msgs1: List<Message> = push_message(msgs, tm);
-    let evs1: List<Event> = push_event(events, Event.ToolResult(call.id, run.ok, run.text));
-    let rest: DispatchState = dispatch_all(session_path, cwd, msgs1, evs1, calls, i + 1);
-    term DispatchState {
-        messages: rest.messages,
-        events: rest.events,
-        persisted: landed && rest.persisted,
-    };
-};
-
 // ── turn assembly ────────────────────────────────────────────────────────
 
 // make_turn_config — assemble the system prompt (prompt.bv) and package the
@@ -460,71 +435,294 @@ defn append_wire(path: String, request: String, response: String)
     term append_line(path, line);
 };
 
-// loop_run — one turn's model/tool loop. `steps` is the number of model calls
-// already made (also the Scripted cursor); `tin`/`tout` are the running token
-// totals. Terminates at "stop" (no tool calls), "max_steps" (the bound), or
-// "error" (the model call failed).
-defn loop_run(cfg: TurnConfig, msgs: List<Message>, events: List<Event>,
-              steps: Int, tin: Int, tout: Int, persisted: Bool)
-    [steps >= 0 && cfg.session_path != "" && cfg.wire_path != ""]
-    [term.steps >= steps]
-    -> TurnResult
+// safe_append_message — `append_message` with a total precondition. The loop's
+// paths come from a validated `TurnConfig`, but the compiler cannot see that
+// through the state object, so the empty case is handled explicitly.
+defn safe_append_message(path: String, m: Message)
+    [true][term == true || term == false]
+    -> Bool
 {
-    when steps >= cfg.max_steps {
-        let evs: List<Event> = push_event(events, Event.TurnEnd("max_steps", tin, tout));
-        term turn_result(msgs, evs, steps, tin, tout, persisted, true, "max_steps", "");
-    };
-
-    let mjson: String = messages_to_openai_json(msgs);
-    let tjson: String = tools_to_openai_json(cfg.tools);
-    let mr: Result<ModelExchange, String> = model_call(cfg.source, steps, cfg.api_model, mjson, tjson);
-    when is_err(mr) {
-        let msg: String = unwrap_err(mr);
-        let e1: List<Event> = push_event(events, Event.ErrorEvent(msg));
-        let e2: List<Event> = push_event(e1, Event.TurnEnd("error", tin, tout));
-        term turn_result(msgs, e2, steps, tin, tout, persisted, false, "error", msg);
-    };
-
-    let ex: ModelExchange = unwrap(mr);
-    when append_wire(cfg.wire_path, ex.request, ex.response) == false {
-        let msg: String = "cannot write wire log " + cfg.wire_path;
-        let e1: List<Event> = push_event(events, Event.ErrorEvent(msg));
-        let e2: List<Event> = push_event(e1, Event.TurnEnd("error", tin, tout));
-        term turn_result(msgs, e2, steps, tin, tout, persisted, false, "error", msg);
-    };
-
-    let tin2: Int = tin + ex.reply.usage_in;
-    let tout2: Int = tout + ex.reply.usage_out;
-    let calls: List<ToolCall> = to_session_calls(ex.reply.calls, 0, []);
-    let am: Message = assistant_calls(ex.reply.text, calls);
-    let landed: Bool = append_message(cfg.session_path, am);
-    let persisted2: Bool = persisted && landed;
-    let msgs1: List<Message> = push_message(msgs, am);
-    let evs1: List<Event> = push_delta(events, ex.reply.text);
-    let evs2: List<Event> = push_call_events(evs1, calls);
-    let steps2: Int = steps + 1;
-
-    when calls.Count#() == 0 {
-        let evs3: List<Event> = push_event(evs2, Event.TurnEnd("stop", tin2, tout2));
-        term turn_result(msgs1, evs3, steps2, tin2, tout2, persisted2, true, "stop", "");
-    };
-
-    let dr: DispatchState = dispatch_all(cfg.session_path, cfg.cwd, msgs1, evs2, calls, 0);
-    let persisted3: Bool = persisted2 && dr.persisted;
-    when steps2 >= cfg.max_steps {
-        let evs3: List<Event> = push_event(dr.events, Event.TurnEnd("max_steps", tin2, tout2));
-        term turn_result(dr.messages, evs3, steps2, tin2, tout2, persisted3, true, "max_steps", "");
-    };
-    term loop_run(cfg, dr.messages, dr.events, steps2, tin2, tout2, persisted3);
+    when path == "" { term false; };
+    term append_message(path, m);
 };
 
-// run_turn — run one turn: append `user_text` to `history` (prepending the
-// system message when the transcript is empty), then loop until the model stops
-// or `max_steps` is reached. The returned `messages` is the full transcript.
-defn run_turn(cfg: TurnConfig, history: List<Message>, user_text: String)
+// safe_append_wire — `append_wire` with a total precondition (see above).
+defn safe_append_wire(path: String, request: String, response: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    when path == "" { term false; };
+    term append_wire(path, request, response);
+};
+
+// ── the step machine (issue #49) ─────────────────────────────────────────
+//
+// A turn is driven one step at a time so a front end renders deltas as they
+// arrive. `turn_begin` appends the user message and returns the explicit
+// `TurnState`; `turn_next` advances by ONE streaming read or ONE tool dispatch
+// and returns the events that step produced, the advanced state, and a `done`
+// flag (with the stop reason once done). `run_turn` is a thin driver over the
+// two, so existing callers are unchanged. No callbacks (upstream #202).
+
+// Phase — where the step machine is. STREAM: a model call is open (or about to
+// open); DISPATCH: the settled reply's tool calls are being run. The settled
+// state is the `done` flag, not a phase.
+const PHASE_STREAM: Int = 0;
+const PHASE_DISPATCH: Int = 1;
+
+// TurnState — the explicit state of an in-progress turn. The transcript is the
+// state (DESIGN §3): `messages` is authoritative and is appended as the turn
+// advances; there is no hidden mutable context. `call` is the open streaming
+// model call (Idle between calls), `calls`/`call_index` are the tool calls
+// awaiting dispatch, and `phase` is the step machine's position.
+obj TurnState {
+    cfg: TurnConfig;
+    src: StreamSource;
+    messages: List<Message>;
+    events: List<Event>;
+    steps: Int;
+    tokens_in: Int;
+    tokens_out: Int;
+    persisted: Bool;
+    call: StreamCall;
+    request: String;
+    phase: Int;
+    calls: List<ToolCall>;
+    call_index: Int;
+    reason: String;
+    error: String;
+    ok: Bool;
+    done: Bool;
+
+    defn set_call(v: StreamCall) [true][call == v] { call = v; };
+    defn set_request(v: String) [true][request == v] { request = v; };
+    defn set_phase(v: Int) [true][phase == v] { phase = v; };
+    defn set_calls(v: List<ToolCall>) [true][calls.Count#() == v.Count#()] { calls = v; };
+    defn set_call_index(v: Int) [true][call_index == v] { call_index = v; };
+    defn set_events(v: List<Event>) [true][events.Count#() == v.Count#()] { events = v; };
+    defn set_messages(v: List<Message>) [true][messages.Count#() == v.Count#()] { messages = v; };
+    defn set_steps(v: Int) [true][steps == v] { steps = v; };
+    defn set_tokens(uin: Int, uout: Int) [true][tokens_in == uin && tokens_out == uout] {
+        tokens_in = uin;
+        tokens_out = uout;
+    };
+    defn set_persisted(v: Bool) [true][persisted == v] { persisted = v; };
+    defn set_done(v: Bool) [true][done == v] { done = v; };
+    defn set_reason(v: String) [true][reason == v] { reason = v; };
+    defn set_error(v: String) [true][error == v] { error = v; };
+    defn set_ok(v: Bool) [true][ok == v] { ok = v; };
+};
+
+// TurnStep — one advance: `events` are the events THIS step produced (the delta
+// to render), `state` is the advanced state, and `done`/`reason` are the settled
+// flag and stop reason (reason is "" until done).
+struct TurnStep {
+    events: List<Event>;
+    state: TurnState;
+    done: Bool;
+    reason: String;
+};
+
+// append_events_from — append `src[i..n)` onto `dst`.
+defn append_events_from(dst: List<Event>, src: List<Event>, i: Int)
+    [i >= 0][term.Count#() >= dst.Count#()]
+    -> List<Event>
+{
+    when i >= src.Count#() { term dst; };
+    dst <- src[i];
+    term append_events_from(dst, src, i + 1);
+};
+
+// append_events — `dst` followed by every event of `src`, in order.
+defn append_events(dst: List<Event>, src: List<Event>)
+    [true][term.Count#() >= dst.Count#()]
+    -> List<Event>
+{
+    term append_events_from(dst, src, 0);
+};
+
+// one_event — a one-element event list.
+defn one_event(e: Event)
+    [true][term.Count#() == 1]
+    -> List<Event>
+{
+    let es: List<Event> = [];
+    term push_event(es, e);
+};
+
+// emit — append `new_evs` to the state's accumulated events and return them
+// (the step's delta).
+defn emit(st: TurnState, new_evs: List<Event>)
+    [true][term.Count#() == new_evs.Count#()]
+    -> List<Event>
+{
+    st.set_events(append_events(st.events, new_evs));
+    term new_evs;
+};
+
+// call_is_idle — is no streaming call open?
+defn call_is_idle(c: StreamCall)
+    [true][term == true || term == false]
+    -> Bool
+{
+    term match c {
+        StreamCall.Idle => true,
+        _ => false,
+    };
+};
+
+// finish_turn — settle the turn with `reason` (no error).
+defn finish_turn(st: TurnState, reason: String)
+    [true][term.done == true && term.reason == reason]
+    -> TurnStep
+{
+    let evs: List<Event> = emit(st, one_event(Event.TurnEnd(reason, st.tokens_in, st.tokens_out)));
+    st.set_done(true);
+    st.set_reason(reason);
+    st.set_error("");
+    term TurnStep { events: evs, state: st, done: true, reason: reason };
+};
+
+// fail_turn — settle the turn on a model/transport/wire error. `ok` becomes
+// false; a tool error never reaches here (it is a normal result).
+defn fail_turn(st: TurnState, msg: String)
+    [true][term.done == true && term.state.ok == false]
+    -> TurnStep
+{
+    let e1: List<Event> = emit(st, one_event(Event.ErrorEvent(msg)));
+    let e2: List<Event> = emit(st, one_event(Event.TurnEnd("error", st.tokens_in, st.tokens_out)));
+    st.set_done(true);
+    st.set_reason("error");
+    st.set_error(msg);
+    st.set_ok(false);
+    term TurnStep { events: append_events(e1, e2), state: st, done: true, reason: "error" };
+};
+
+// delta_step — one streamed content piece.
+defn delta_step(st: TurnState, t: String)
+    [true][term.state.steps >= st.steps]
+    -> TurnStep
+{
+    let evs: List<Event> = emit(st, one_event(Event.AssistantDelta(t)));
+    term TurnStep { events: evs, state: st, done: false, reason: "" };
+};
+
+// pending_step — a read that completed no event.
+defn pending_step(st: TurnState)
+    [true][term.state.steps >= st.steps]
+    -> TurnStep
+{
+    let none: List<Event> = [];
+    term TurnStep { events: none, state: st, done: false, reason: "" };
+};
+
+// settle_step — the stream ended: settle the reply, log the D3 wire, append the
+// assistant message, and either finish (no tool calls) or move to dispatch.
+defn settle_step(st: TurnState)
+    [true][term.state.steps >= st.steps]
+    -> TurnStep
+{
+    let rr: Result<Reply, String> = stream_call_reply(st.call);
+    when is_err(rr) {
+        term fail_turn(st, unwrap_err(rr));
+    };
+    let reply: Reply = unwrap(rr);
+    when safe_append_wire(st.cfg.wire_path, st.request, stream_call_response(st.call)) == false {
+        term fail_turn(st, "cannot write wire log " + st.cfg.wire_path);
+    };
+    let _c: Int = stream_call_close(st.call);
+    st.set_call(StreamCall.Idle);
+    st.set_tokens(st.tokens_in + reply.usage_in, st.tokens_out + reply.usage_out);
+    let calls: List<ToolCall> = to_session_calls(reply.calls, 0, []);
+    let am: Message = assistant_calls(reply.text, calls);
+    let landed: Bool = safe_append_message(st.cfg.session_path, am);
+    st.set_persisted(st.persisted && landed);
+    st.set_messages(push_message(st.messages, am));
+    st.set_steps(st.steps + 1);
+    let evs: List<Event> = emit(st, push_call_events([], calls));
+    when calls.Count#() == 0 {
+        term finish_turn(st, "stop");
+    };
+    st.set_calls(calls);
+    st.set_call_index(0);
+    st.set_phase(PHASE_DISPATCH);
+    term TurnStep { events: evs, state: st, done: false, reason: "" };
+};
+
+// read_step — one pull from the open stream, dispatching what it settled.
+defn read_step(st: TurnState)
+    [true][term.state.steps >= st.steps]
+    -> TurnStep
+{
+    let step: StreamStep = stream_call_next(st.call);
+    term match step {
+        StreamStep.Delta(t) => delta_step(st, t),
+        StreamStep.Pending => pending_step(st),
+        StreamStep.Timeout => fail_turn(st, "stream_timeout"),
+        StreamStep.Error(m) => fail_turn(st, m),
+        StreamStep.Done => settle_step(st),
+    };
+};
+
+// stream_step — open the next model call when none is open (bounded by
+// `max_steps`), then pull one read.
+defn stream_step(st: TurnState)
+    [true][term.state.steps >= st.steps]
+    -> TurnStep
+{
+    when call_is_idle(st.call) {
+        when st.steps >= st.cfg.max_steps {
+            term finish_turn(st, "max_steps");
+        };
+        let mjson: String = messages_to_openai_json(st.messages);
+        let tjson: String = tools_to_openai_json(st.cfg.tools);
+        let request: String = build_stream_request(st.cfg.api_model, mjson, tjson);
+        let opened: Result<StreamCall, String> =
+            stream_call_open(st.src, st.steps, st.cfg.api_model, mjson, tjson);
+        when is_err(opened) {
+            term fail_turn(st, unwrap_err(opened));
+        };
+        st.set_call(unwrap(opened));
+        st.set_request(request);
+    };
+    term read_step(st);
+};
+
+// dispatch_step — run the next pending tool call, or, when all are run, bound
+// the turn or return to streaming.
+defn dispatch_step(st: TurnState)
+    [true][term.state.steps >= st.steps]
+    -> TurnStep
+{
+    when st.call_index >= st.calls.Count#() {
+        when st.steps >= st.cfg.max_steps {
+            term finish_turn(st, "max_steps");
+        };
+        st.set_phase(PHASE_STREAM);
+        let no_calls: List<ToolCall> = [];
+        st.set_calls(no_calls);
+        st.set_call_index(0);
+        let none: List<Event> = [];
+        term TurnStep { events: none, state: st, done: false, reason: "" };
+    };
+    let call: ToolCall = st.calls[st.call_index];
+    let run: ToolRun = dispatch_tool(st.cfg.cwd, call.name, call.args);
+    let tm: Message = tool_msg(run.text, call.id);
+    let landed: Bool = safe_append_message(st.cfg.session_path, tm);
+    st.set_persisted(st.persisted && landed);
+    st.set_messages(push_message(st.messages, tm));
+    let evs: List<Event> = emit(st, one_event(Event.ToolResult(call.id, run.ok, run.text)));
+    st.set_call_index(st.call_index + 1);
+    term TurnStep { events: evs, state: st, done: false, reason: "" };
+};
+
+// turn_begin — start a turn: append `user_text` to `history` (prepending the
+// system message when the transcript is empty) and return the explicit state.
+defn turn_begin(cfg: TurnConfig, history: List<Message>, user_text: String)
     [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
-    [term.steps >= 0 && term.messages.Count#() >= history.Count#()]
-    -> TurnResult
+    [term.steps == 0 && term.steps >= 0 && term.messages.Count#() >= history.Count#()
+        && term.done == false && term.ok == true]
+    -> TurnState
 {
     let msgs0: List<Message> = history;
     let persisted0: Bool = true;
@@ -536,5 +734,69 @@ defn run_turn(cfg: TurnConfig, history: List<Message>, user_text: String)
     let um: Message = user_msg(user_text);
     let persisted1: Bool = persisted0 && append_message(cfg.session_path, um);
     let msgs1: List<Message> = push_message(msgs0, um);
-    term loop_run(cfg, msgs1, [], 0, 0, 0, persisted1);
+    term TurnState {
+        cfg: cfg,
+        src: to_stream_source(cfg.source),
+        messages: msgs1,
+        events: [],
+        steps: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        persisted: persisted1,
+        call: StreamCall.Idle,
+        request: "",
+        phase: PHASE_STREAM,
+        calls: [],
+        call_index: 0,
+        reason: "",
+        error: "",
+        ok: true,
+        done: false,
+    };
+};
+
+// turn_next — advance the turn by ONE streaming read or ONE tool dispatch.
+// `events` are the events this step produced; `done` is true once the turn has
+// settled, with `reason` set.
+defn turn_next(state: TurnState)
+    [true][term.state.steps >= state.steps]
+    -> TurnStep
+{
+    when state.done {
+        term TurnStep { events: [], state: state, done: true, reason: state.reason };
+    };
+    when state.phase == PHASE_DISPATCH {
+        term dispatch_step(state);
+    };
+    term stream_step(state);
+};
+
+// turn_result_from — package a settled state.
+defn turn_result_from(st: TurnState)
+    [st.steps >= 0][term.steps == st.steps && term.reason == st.reason && term.ok == st.ok]
+    -> TurnResult
+{
+    term turn_result(st.messages, st.events, st.steps, st.tokens_in, st.tokens_out,
+        st.persisted, st.ok, st.reason, st.error);
+};
+
+// drive — pull `turn_next` until the turn settles.
+defn drive(st: TurnState)
+    [st.steps >= 0][term.steps >= 0]
+    -> TurnResult
+{
+    when st.done { term turn_result_from(st); };
+    let step: TurnStep = turn_next(st);
+    term drive(step.state);
+};
+
+// run_turn — run one turn end to end. A thin driver over `turn_begin` /
+// `turn_next`, so existing callers are unchanged.
+defn run_turn(cfg: TurnConfig, history: List<Message>, user_text: String)
+    [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
+    [term.steps >= 0 && term.messages.Count#() >= history.Count#()]
+    -> TurnResult
+{
+    let st: TurnState = turn_begin(cfg, history, user_text);
+    term drive(st);
 };

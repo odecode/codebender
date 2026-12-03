@@ -1,0 +1,30 @@
+== text steps ==
+step0 done=false events=1
+  {"type":"assistant_delta","text":"Hel"}
+step1 done=false events=1
+  {"type":"assistant_delta","text":"lo, "}
+step2 done=false events=1
+  {"type":"assistant_delta","text":"world!"}
+step3 done=false events=0
+step4 done=false events=0
+step5 done=true events=1
+  {"type":"turn_end","reason":"stop","tokens":{"in":11,"out":7}}
+incremental=true
+text_result: ok=true reason=stop steps=1 in=11 out=7
+== tool steps ==
+step0 done=false events=0
+step1 done=false events=0
+step2 done=false events=0
+step3 done=false events=1
+  {"type":"tool_call","id":"call_r","name":"read","args":{"path":"AGENTS.md"}}
+step4 done=false events=1
+  {"type":"tool_result","id":"call_r","ok":true,"output":"ok: read 64 of 64 bytes\u000a# Loop fixture rules\u000a\u000aOnly edit the target file the user names.\u000a"}
+step5 done=false events=0
+step6 done=false events=1
+  {"type":"assistant_delta","text":"Read the fixture."}
+step7 done=false events=0
+step8 done=false events=0
+step9 done=true events=1
+  {"type":"turn_end","reason":"stop","tokens":{"in":20,"out":5}}
+tool_result_before_end=true
+tool_result: ok=true reason=stop steps=2 in=20 out=5
