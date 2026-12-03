@@ -82,10 +82,15 @@ struct ToolRun {
 };
 
 // TurnConfig — everything a turn needs, assembled once. `system_prompt` is the
-// output of prompt.bv; the loop does not re-assemble it per call.
+// output of prompt.bv; the loop does not re-assemble it per call. `model_id` is
+// the harness's internal id (prompt conditioning, the model table); `api_model`
+// is the provider's WIRE id sent in the request (model_table.bv resolves it —
+// the two differ, e.g. `openrouter/deepseek/deepseek-v4.1-flash` ->
+// `deepseek/deepseek-v4.1-flash`).
 struct TurnConfig {
     cwd: String;
     model_id: String;
+    api_model: String;
     system_prompt: String;
     tools: List<ToolDoc>;
     source: ModelSource;
@@ -403,13 +408,18 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
     [max_steps > 0 && session_path != "" && wire_path != ""]
     [term.max_steps == max_steps && term.max_steps > 0
         && term.session_path == session_path && term.wire_path == wire_path
+        && term.model_id == model_id && term.api_model::Length > 0
         && term.system_prompt::Length > 0]
     -> TurnConfig
 {
     let sp: String = build_system_prompt(cwd, tools, model_id);
+    // The wire id comes from the model table (the internal id and the provider
+    // slug differ); an unknown id resolves to itself.
+    let api_model: String = model_meta(model_id).api_id;
     term TurnConfig {
         cwd: cwd,
         model_id: model_id,
+        api_model: api_model,
         system_prompt: sp,
         tools: tools,
         source: source,
@@ -467,7 +477,7 @@ defn loop_run(cfg: TurnConfig, msgs: List<Message>, events: List<Event>,
 
     let mjson: String = messages_to_openai_json(msgs);
     let tjson: String = tools_to_openai_json(cfg.tools);
-    let mr: Result<ModelExchange, String> = model_call(cfg.source, steps, cfg.model_id, mjson, tjson);
+    let mr: Result<ModelExchange, String> = model_call(cfg.source, steps, cfg.api_model, mjson, tjson);
     when is_err(mr) {
         let msg: String = unwrap_err(mr);
         let e1: List<Event> = push_event(events, Event.ErrorEvent(msg));
