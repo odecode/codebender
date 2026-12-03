@@ -17,7 +17,7 @@
 //
 // The server is a forked CHILD running a scripted accept/respond loop over
 // 127.0.0.1 (the stdlib has no threads; same pattern as tests/tier1/openai.bv
-// and tests/tier1/http_client.bv). Five exchanges, one connection each (the
+// and tests/tier1/http_client.bv). Seven exchanges, one connection each (the
 // client's `http_request` sends `Connection: close`):
 //
 //   1. raw, close-delimited SSE: three content deltas + finish + usage + [DONE],
@@ -30,7 +30,13 @@
 //   4. the same body framed by `Content-Length`;
 //   5. a stall: one event, then the server holds the connection open. The client
 //      uses a short read deadline, so the next pull returns `Timeout` instead of
-//      hanging.
+//      hanging;
+//   6. the SAME chunked response written in ONE send — head and body ride the
+//      same read, so the decoder must consume the leftover the head read left
+//      in the handle (#48);
+//   7. the same coalesced body with the peer kept open (RFC-default keep-alive),
+//      so a client that waits for another recv would sit until its deadline;
+//      the body is complete in hand and must settle at once.
 //
 // The child exits with a raw exit(2), so no buffered output is flushed twice and
 // the parent's stdout is the only observable.
@@ -190,6 +196,25 @@ defn chunk_frame(payload: String)
     -> String
 {
     term hex_size(payload::Length) + "\r\n" + payload + "\r\n";
+};
+
+// frame_all — every event's chunk framing, concatenated.
+defn frame_all(events: List<String>, i: Int, acc: String)
+    [i >= 0][term::Length >= 0]
+    -> String
+{
+    when i >= events.Count#() { term acc; };
+    term frame_all(events, i + 1, acc + chunk_frame(events[i]));
+};
+
+// coalesced_body — the WHOLE chunked body as one String: every event framed,
+// then the terminating zero chunk and an empty trailer. Sent in a single write
+// so the body rides the same read as the response head (#48).
+defn coalesced_body(events: List<String>)
+    [true][term::Length >= 0]
+    -> String
+{
+    term frame_all(events, 0, "") + "0\r\n\r\n";
 };
 
 // reply_key — a canonical string for a ChatReply, so two replies compare as
@@ -392,6 +417,47 @@ defn server_stall(listener: Socket, first: String)
     term (sent > 0) as Int;
 };
 
+// server_coalesced — accept, drain the request, and write the WHOLE chunked
+// response (head + every framed event + zero chunk) in ONE send, so the body
+// rides the same read as the head. Regression for #48: the leftover the head
+// read left in the handle must be decoded, never stranded.
+defn server_coalesced(listener: Socket, events: List<String>)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let sent: Int = send_text(conn, CHUNKED_HEAD + coalesced_body(events));
+    let _c: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
+// server_coalesced_keepalive — the same one-write coalesced body, but the peer
+// keeps the connection open (RFC-default keep-alive). A client that waits for
+// another recv would sit until its deadline even though the complete body is
+// already in hand.
+defn server_coalesced_keepalive(listener: Socket, events: List<String>)
+    [listener.fd >= -4096]
+    [term >= 0]
+    -> Int
+{
+    let conn: Socket = sock_accept(listener);
+    let parsed: HttpParse = read_request(conn);
+    when parsed.status != HTTP_COMPLETE {
+        let _c: Int = sock_close(conn);
+        term 0;
+    };
+    let sent: Int = send_text(conn, CHUNKED_HEAD + coalesced_body(events));
+    let _w: Int = sleep_ms(500);
+    let _c: Int = sock_close(conn);
+    term (sent > 0) as Int;
+};
+
 // ── the pull driver ──────────────────────────────────────────────────────
 
 // drain_until — pull the stream to its terminal step, recording each meaningful
@@ -481,8 +547,8 @@ node main [beginprogram][true] {
         endprogram 1;
     };
 
-    // Fork the scripted server; the child serves five exchanges and exits with a
-    // raw exit(2), never a reactor unwind.
+    // Fork the scripted server; the child serves seven exchanges and exits with
+    // a raw exit(2), never a reactor unwind.
     let pid: Int = SysCall#(57, 0, 0, 0, 0, 0, 0);
     when pid == 0 {
         let ok1: Int = server_text(listener, text_events, bad_events);
@@ -490,7 +556,9 @@ node main [beginprogram][true] {
         let ok3: Int = server_chunked(listener, text_events);
         let ok4: Int = server_length(listener, text_events, text_body::Length);
         let ok5: Int = server_stall(listener, text_events[0]);
-        let code: Int = (ok1 + ok2 + ok3 + ok4 + ok5) - 5;
+        let ok6: Int = server_coalesced(listener, text_events);
+        let ok7: Int = server_coalesced_keepalive(listener, text_events);
+        let code: Int = (ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7) - 7;
         SysCall#(60, code, 0, 0, 0, 0, 0);
     };
 
@@ -577,6 +645,44 @@ node main [beginprogram][true] {
     };
     when is_err(open5) {
         println!("open err=[" + unwrap_err(open5) + "]");
+    };
+
+    // 6. the same chunked body, but head AND body written in ONE send, so the
+    //    body rides the head read. The decoder must consume the leftover the
+    //    head read left in the handle (#48).
+    println!("== chunked_coalesced ==");
+    let open6: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 3000);
+    when is_ok(open6) {
+        let h: StreamHandle = unwrap(open6);
+        print_steps("step ", drain_until(h, []));
+        let rep: ChatReply = unwrap(stream_reply(h));
+        let ref: ChatReply = unwrap(assemble(text_body));
+        println!("reply text=[" + rep.text + "]");
+        println!("matches_assemble=" + (replies_equal(rep, ref) as String));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open6) {
+        println!("open err=[" + unwrap_err(open6) + "]");
+    };
+
+    // 7. the same coalesced body with the peer kept open (RFC-default
+    //    keep-alive). A client that waits for another recv would sit until the
+    //    deadline; the complete body is in hand and must settle at once. The
+    //    300 ms budget is far below the server's 500 ms hold, so a regression to
+    //    "wait for a recv" surfaces as `timeout`, not as a lucky deadline.
+    println!("== chunked_coalesced_keepalive ==");
+    let open7: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 300);
+    when is_ok(open7) {
+        let h: StreamHandle = unwrap(open7);
+        print_steps("step ", drain_until(h, []));
+        let rep: ChatReply = unwrap(stream_reply(h));
+        let ref: ChatReply = unwrap(assemble(text_body));
+        println!("reply text=[" + rep.text + "]");
+        println!("matches_assemble=" + (replies_equal(rep, ref) as String));
+        let _c: Int = stream_close(h);
+    };
+    when is_err(open7) {
+        println!("open err=[" + unwrap_err(open7) + "]");
     };
 
     let waited: Int = SysCall#(61, pid, 0, 0, 0, 0, 0);

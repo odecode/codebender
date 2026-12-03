@@ -302,6 +302,30 @@ defn dechunk(raw: String)
     term Dechunk { payload: payload, tail: tail, status: 0, msg: "" };
 };
 
+// pump_chunked — fold `piece` into the handle's chunk-framing tail, decode every
+// complete chunk it now holds, and feed the decoded payload to the SSE parser.
+// `piece` is the newly received bytes; pass "" to re-run the decoder over framing
+// already in hand (a body that rode the head read, #48). Owns the tail: the
+// decoder returns a fresh copy, and storing it releases the previous `raw`.
+// Returns 0 (need more framing), 1 (final chunk seen), or -1 (malformed chunk,
+// with `h.err` set).
+defn pump_chunked(h: StreamHandle, piece: String)
+    [true][term == 0 || term == 1 || term == -1]
+    -> Int
+{
+    h.set_raw(h.raw + piece);
+    let dc: Dechunk = dechunk(h.raw);
+    when dc.status == 2 {
+        h.set_err("malformed_chunk: " + dc.msg);
+        term -1;
+    };
+    h.set_raw(dc.tail);
+    let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
+    when h.err::Length > 0 { term -1; };
+    when dc.status == 1 { term 1; };
+    term 0;
+};
+
 // ── Request building ─────────────────────────────────────────────────────
 
 // build_stream_request — the streaming envelope. Identical to
@@ -505,6 +529,21 @@ defn stream_next(h: StreamHandle) -> StreamStep {
         term StreamStep.Delta(qh.head);
     };
     when h.done { term StreamStep.Done; };
+    // Chunk framing already in hand (a body that rode the head read, or a tail
+    // left by a previous recv): decode it before blocking on another recv, so a
+    // complete body that arrived with the head is surfaced without waiting for
+    // bytes that will never come (#48).
+    when h.chunked && h.raw::Length > 0 {
+        let pc: Int = pump_chunked(h, "");
+        when pc == -1 { term StreamStep.Error(h.err); };
+        when pc == 1 { term finish(h); };
+        when h.queue.Count#() > 0 {
+            let qh: QHead = q_take(h.queue);
+            h.set_queue(qh.rest);
+            term StreamStep.Delta(qh.head);
+        };
+        when h.done { term StreamStep.Done; };
+    };
     when h.remaining == 0 { term finish(h); };
     when h.sock.fd < 0 {
         h.set_err("socket_closed");
@@ -538,16 +577,9 @@ defn stream_next(h: StreamHandle) -> StreamStep {
     buf_free(full);
 
     when h.chunked {
-        h.set_raw(h.raw + piece);
-        let dc: Dechunk = dechunk(h.raw);
-        when dc.status == 2 {
-            h.set_err("malformed_chunk: " + dc.msg);
-            term StreamStep.Error(h.err);
-        };
-        h.set_raw(dc.tail);
-        let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
-        when h.err::Length > 0 { term StreamStep.Error(h.err); };
-        when dc.status == 1 { term finish(h); };
+        let pc: Int = pump_chunked(h, piece);
+        when pc == -1 { term StreamStep.Error(h.err); };
+        when pc == 1 { term finish(h); };
     };
 
     when !h.chunked {
