@@ -1,0 +1,161 @@
+// cli_session — session-id resolution and the --json / --raw output mode
+// (issue #50).
+//
+// `--session <id>` is a bare id or a path (src/client.bv):
+//
+//   * bare id — no '/' and not ending ".jsonl": resolves to
+//               `$HOME/.codebender/sessions/<id>.jsonl`;
+//   * path    — contains '/' or ends ".jsonl": used exactly as given;
+//   * absent  — the default id `default`, resolved the same way.
+//
+// The wire sidecar sits beside the session (`<session>.wire.jsonl`).
+//
+// Resolution is a pure function of (arg, home), so this fixture pins it with a
+// synthetic home and never touches the real `$HOME`. The one side effect —
+// creating the sessions directory on first use — is exercised under a fixed
+// `/tmp` home; it is idempotent, so repeated runs are deterministic.
+//
+// The `--json` / `--raw` equivalence is pinned twice: both flags select the raw
+// renderer through the parser, and `render_raw(evs)` is byte-for-byte
+// `event_line` over the stream.
+//
+// Hermetic: fixed synthetic paths, no timings, no network, no run ids.
+
+import "../../src/client.bv";
+import "../../src/agent/render.bv";
+import "../../src/agent/protocol.bv";
+import "std/result.bv";
+import "std/os/fs.bv";
+
+// SESS_HOME — the synthetic HOME the resolution is pinned against. Never the
+// real one: `resolve_session_path` is pure.
+const SESS_HOME: String = "/home/test";
+
+// SESS_REAL_HOME — the fixed /tmp home for the one filesystem side effect.
+const SESS_REAL_HOME: String = "/tmp/cb-cli-session-home";
+
+// bstr — Bool -> "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// cs_defaults — the parser defaults for this fixture (the documented default
+// session id, and "" so the wire sidecar is derived).
+defn cs_defaults()
+    [true][term.max_steps > 0 && term.session_path::Length > 0]
+    -> ClientDefaults
+{
+    term ClientDefaults {
+        cwd: ".",
+        model_id: "test-model",
+        session_path: "default",
+        wire_path: "",
+        max_steps: 8,
+    };
+};
+
+// cs_flag — parse `args` and report which output mode it selected: "raw" when
+// the raw renderer is chosen, "readable" otherwise, "err" when parsing fails.
+defn cs_flag(args: List<String>) [true][term::Length >= 0] -> String {
+    let pr: Result<ClientRequest, String> = parse_args(args, cs_defaults());
+    when is_err(pr) { term "err"; };
+    let r: ClientRequest = unwrap(pr);
+    when r.raw { term "raw"; };
+    term "readable";
+};
+
+// cs_eexist — did creating the directory report EEXIST (i.e. it already
+// exists)? Used to prove `ensure_session_dir` actually made the directory.
+defn cs_eexist(r: Result<Int, Int>) [true][term == true || term == false] -> Bool {
+    when is_ok(r) { term false; };
+    term unwrap_err(r) == (0 - 17);
+};
+
+// cs_made_or_exists — did `create_dir` succeed or report EEXIST? Used to set up
+// the synthetic home idempotently.
+defn cs_made_or_exists(r: Result<Int, Int>) [true][term == true || term == false] -> Bool {
+    when is_ok(r) { term true; };
+    term unwrap_err(r) == (0 - 17);
+};
+
+// cs_raw_at — fold `evs[i..n)` into `acc`, appending each `event_line`.
+defn cs_raw_at(evs: List<Event>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= evs.Count#() { term acc; };
+    term cs_raw_at(evs, i + 1, acc + event_line(evs[i]));
+};
+
+// cs_raw — the reference JSONL for `evs` (what `--json`/`--raw` must emit).
+defn cs_raw(evs: List<Event>) [true][term::Length >= 0] -> String {
+    term cs_raw_at(evs, 0, "");
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── 1. Pure resolution against a synthetic HOME ──────────────────────
+    println!("== resolve ==");
+    println!("bare=" + resolve_session_path("foo", SESS_HOME));
+    println!("default_id=" + resolve_session_path("default", SESS_HOME));
+    println!("path_abs=" + resolve_session_path("/tmp/x.jsonl", SESS_HOME));
+    println!("path_rel=" + resolve_session_path("nested/foo", SESS_HOME));
+    println!("path_jsonl=" + resolve_session_path("foo.jsonl", SESS_HOME));
+    println!("arg_bare_is_path=" + bstr(session_arg_is_path("foo")));
+    println!("arg_abs_is_path=" + bstr(session_arg_is_path("/tmp/x.jsonl")));
+    println!("arg_rel_is_path=" + bstr(session_arg_is_path("nested/foo")));
+    println!("arg_jsonl_is_path=" + bstr(session_arg_is_path("foo.jsonl")));
+
+    // ── 2. Wire sidecar beside the session ───────────────────────────────
+    let sess: String = resolve_session_path("foo", SESS_HOME);
+    println!("== wire ==");
+    println!("wire_for=" + wire_path_for(sess));
+    println!("wire_derived=" + resolve_wire_path("", sess));
+    println!("wire_explicit=" + resolve_wire_path("/tmp/w.jsonl", sess));
+
+    // ── 3. The default id the CLI falls back to ──────────────────────────
+    let defs: ClientDefaults = cs_defaults();
+    println!("== default ==");
+    println!("defaults_session_arg=" + defs.session_path);
+    println!("defaults_resolved=" + resolve_session_path(defs.session_path, SESS_HOME));
+
+    // ── 4. Directory created on first use (fixed /tmp home) ──────────────
+    println!("== dir ==");
+    // The synthetic home must exist (the real `$HOME` always does); creating it
+    // is idempotent, so repeated runs are deterministic.
+    println!("home_ready=" + bstr(cs_made_or_exists(create_dir(SESS_REAL_HOME))));
+    let d1: Result<Int, Int> = ensure_session_dir(SESS_REAL_HOME);
+    println!("ensure_ok=" + bstr(is_ok(d1)));
+    let ex: Result<Int, Int> = create_dir(session_dir(SESS_REAL_HOME));
+    println!("sessions_dir_exists=" + bstr(cs_eexist(ex)));
+    let d2: Result<Int, Int> = ensure_session_dir(SESS_REAL_HOME);
+    println!("ensure_idempotent=" + bstr(is_ok(d2)));
+
+    // ── 5. --json and --raw select the same raw mode ─────────────────────
+    let json_args: List<String> = ["run", "--prompt", "hi", "--json"];
+    let raw_args: List<String> = ["run", "--prompt", "hi", "--raw"];
+    let plain_args: List<String> = ["run", "--prompt", "hi"];
+    println!("== flags ==");
+    println!("json_mode=" + cs_flag(json_args));
+    println!("raw_mode=" + cs_flag(raw_args));
+    println!("plain_mode=" + cs_flag(plain_args));
+
+    // ── 6. Raw output is event_line, byte-for-byte ───────────────────────
+    let evs: List<Event> = [
+        AssistantDelta("hi"),
+        ToolCall("call_1", "read", "{\"path\":\"a\"}"),
+        ToolResult("call_1", true, "ok"),
+        TurnEnd("stop", 3, 1),
+        ErrorEvent("boom")
+    ];
+    let raw: String = render_raw(evs);
+    println!("== raw ==");
+    print!(raw);
+    println!("raw_matches_event_line=" + bstr(raw == cs_raw(evs))
+        + " bytes=" + (raw::Length as String));
+
+    done = true;
+    term;
+};

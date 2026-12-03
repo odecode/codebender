@@ -1,0 +1,33 @@
+== resolve ==
+bare=/home/test/.codebender/sessions/foo.jsonl
+default_id=/home/test/.codebender/sessions/default.jsonl
+path_abs=/tmp/x.jsonl
+path_rel=nested/foo
+path_jsonl=foo.jsonl
+arg_bare_is_path=false
+arg_abs_is_path=true
+arg_rel_is_path=true
+arg_jsonl_is_path=true
+== wire ==
+wire_for=/home/test/.codebender/sessions/foo.jsonl.wire.jsonl
+wire_derived=/home/test/.codebender/sessions/foo.jsonl.wire.jsonl
+wire_explicit=/tmp/w.jsonl
+== default ==
+defaults_session_arg=default
+defaults_resolved=/home/test/.codebender/sessions/default.jsonl
+== dir ==
+home_ready=true
+ensure_ok=true
+sessions_dir_exists=true
+ensure_idempotent=true
+== flags ==
+json_mode=raw
+raw_mode=raw
+plain_mode=readable
+== raw ==
+{"type":"assistant_delta","text":"hi"}
+{"type":"tool_call","id":"call_1","name":"read","args":{"path":"a"}}
+{"type":"tool_result","id":"call_1","ok":true,"output":"ok"}
+{"type":"turn_end","reason":"stop","tokens":{"in":3,"out":1}}
+{"type":"error","message":"boom"}
+raw_matches_event_line=true bytes=265
