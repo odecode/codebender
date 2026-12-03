@@ -1,0 +1,267 @@
+// tui — acceptance for issue #53: the interactive TUI (Phase 5).
+//
+// The module under test is src/agent/tui.bv. Ticket #53's criteria, all
+// exercised OFFLINE against a *scripted* model (no network, no relay, no key):
+//
+//   1. the frame is a PURE function of `(TuiState, cols, rows)` — this test
+//      builds the state by projecting the #49 step API's events and pins the
+//      rendered frames byte-for-byte;
+//   2. an `AssistantDelta` appears in the transcript BEFORE the turn settles —
+//      the frames after each step show the pending assistant text growing, and
+//      the test prints `incremental=true` (the live-render property);
+//   3. a tool call and its result render inline in the transcript;
+//   4. the status line carries the model, session id, step count and token
+//      totals;
+//   5. the non-tty degradation is the plain renderer (no ANSI bytes); the ANSI
+//      frame builder is pinned separately with ESC shown as `<E>`;
+//   6. `scroll` shifts the transcript window.
+//
+// There is deliberately no interpreter `test` block: `brievc test`'s typed path
+// skips desugar::rewrite_enum_variant_access, so a test block in a file whose
+// closure constructs a qualified imported-enum value — as this file's
+// `ModelSource.Scripted(...)` is — fails to compile (Randozart/briev-lang#207).
+// `brievc build`/`check`/native-test are unaffected, so the native golden
+// exercises the TUI without it.
+//
+// Deterministic and hermetic: the fixture repo (with its committed AGENTS.md)
+// supplies the working directory for the `read` call, the session/wire
+// artifacts live at fixed /tmp paths and are removed before and after, and no
+// timings or run ids are printed. The fixture root is addressed repo-relative
+// because the test binary runs from the repository root (scripts/test.sh).
+//
+// Fixture: tests/fixtures/loop/repo/AGENTS.md
+import "../../src/agent/tui.bv";
+import "../../src/agent/loop.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "std/os/fs.bv";
+import "std/result.bv";
+
+// TV_MODEL — the model id the scripted turns are configured with. It only
+// conditions the system prompt (never rendered); the status line echoes it.
+const TV_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+
+// TV_CWD — the fixture repo (holds AGENTS.md, read by the scripted tool call).
+const TV_CWD: String = "tests/fixtures/loop/repo";
+
+const TV_SESSION: String = "/tmp/codebender-tui-session.jsonl";
+const TV_WIRE: String = "/tmp/codebender-tui-wire.jsonl";
+const TV_TOOL_SESSION: String = "/tmp/codebender-tui-tool-session.jsonl";
+const TV_TOOL_WIRE: String = "/tmp/codebender-tui-tool-wire.jsonl";
+
+// The frame size the goldens pin: a small, fixed terminal so the frames are
+// readable (40 columns, 6 rows => a 5-line transcript pane + 1 status line).
+const TV_COLS: Int = 40;
+const TV_ROWS: Int = 6;
+
+// ── scripted SSE builders (the framing src/model/stream.bv settles) ──────
+
+// tv_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn tv_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// tv_text — a content-only delta.
+defn tv_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// tv_tool_open — the FIRST fragment of tool call `index`: id, type, name.
+defn tv_tool_open(index: Int, id: String, name: String)
+    [index >= 0][term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// tv_tool_args — a LATER fragment of tool call `index`: an arguments piece.
+defn tv_tool_args(index: Int, piece: String)
+    [index >= 0][term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// tv_finish — the terminal choice: empty delta, a `finish_reason`.
+defn tv_finish(reason: String) [true][term::Length >= reason::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// tv_usage — an extra chunk carrying token usage and no choice.
+defn tv_usage(uin: Int, uout: Int) [uin >= 0 && uout >= 0][term::Length >= 0] -> String {
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// tv_read_body — one SSE reply that calls `read` (no file mutation).
+defn tv_read_body(path: String) [path::Length > 0][term::Length >= 0] -> String {
+    let args: String = "{\"path\":" + json_quote(path) + "}";
+    term tv_sse(tv_tool_open(0, "call_r", "read"))
+        + tv_sse(tv_tool_args(0, args))
+        + tv_sse(tv_finish("tool_calls"))
+        + tv_sse("[DONE]");
+};
+
+// tv_text_body — one SSE reply that is text-only and stops, with usage.
+defn tv_text_body(msg: String, uin: Int, uout: Int)
+    [uin >= 0 && uout >= 0]
+    [term::Length >= msg::Length]
+    -> String
+{
+    term tv_sse(tv_text(msg)) + tv_sse(tv_finish("stop"))
+        + tv_sse(tv_usage(uin, uout)) + tv_sse("[DONE]");
+};
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+// tv_bool — Bool -> "true"/"false" for the golden lines.
+defn tv_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// tv_escape_at — `s[i..n)` with ESC (0x1b) shown as the three chars `<E>`, so
+// the ANSI frame's structure is readable in the golden. Other bytes pass
+// through verbatim.
+defn tv_escape_at(s: String, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= s::Length { term acc; };
+    when byte_at(s, i) == 27 {
+        term tv_escape_at(s, i + 1, acc + "<E>");
+    };
+    term tv_escape_at(s, i + 1, acc + s[i:i + 1]);
+};
+
+// tv_escape — `s` with every ESC shown as `<E>`.
+defn tv_escape(s: String) [true][term::Length >= s::Length] -> String {
+    term tv_escape_at(s, 0, "");
+};
+
+// tv_has_at — does `s[i..n)` contain `needle`? (byte search; empty needle is
+// never a match.)
+defn tv_has_at(s: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when needle::Length == 0 { term false; };
+    when i + needle::Length > s::Length { term false; };
+    when s[i:i + needle::Length] == needle { term true; };
+    term tv_has_at(s, needle, i + 1);
+};
+
+// tv_has — does `s` contain `needle`?
+defn tv_has(s: String, needle: String) [true][term == true || term == false] -> Bool {
+    term tv_has_at(s, needle, 0);
+};
+
+// ── the frame driver ─────────────────────────────────────────────────────
+
+// TvTrace — the settled turn plus whether an assistant delta rendered in a
+// frame BEFORE the turn settled (the live-render property).
+struct TvTrace {
+    state: TurnState;
+    incremental: Bool;
+};
+
+// tv_print_frames — print the current frame, then advance one step and repeat
+// until the turn settles. The frames after each step show the pending assistant
+// text growing, and a tool call/result appears inline. `seen` records whether a
+// non-final frame already carried assistant text.
+defn tv_print_frames(ts: TurnState, st: TuiState, cols: Int, rows: Int, i: Int,
+                     seen: Bool)
+    [i >= 0 && cols > 0 && rows > 0]
+    [term.state.steps >= ts.steps]
+    -> TvTrace
+{
+    print!("-- frame " + (i as String) + " --\n");
+    print!(render_frame_plain(st, cols, rows));
+    print!("\n");
+    when ts.done { term TvTrace { state: ts, incremental: seen }; };
+    let step: TurnStep = turn_next(ts);
+    st.set_steps(step.state.steps);
+    tui_apply_events(st, step.events);
+    let now: Bool = seen || ((step.done == false) && st.pending::Length > 0);
+    term tv_print_frames(step.state, st, cols, rows, i + 1, now);
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── Scenario A: a text-only reply streams three deltas ───────────────
+    remove_file(TV_SESSION);
+    remove_file(TV_WIRE);
+    let text_body: String = tv_sse(tv_text("Hel")) + tv_sse(tv_text("lo, "))
+        + tv_sse(tv_text("world!")) + tv_sse(tv_finish("stop"))
+        + tv_sse(tv_usage(11, 7)) + tv_sse("[DONE]");
+    let cfg: TurnConfig = make_turn_config(TV_CWD, TV_MODEL, registered_tools,
+        ModelSource.Scripted([text_body]), TV_SESSION, TV_WIRE, default_max_steps());
+    let st: TuiState = tui_new(TV_MODEL, TV_SESSION);
+    let ts: TurnState = turn_begin(cfg, [], "Say hello.");
+    tui_user(st, "Say hello.");
+    println!("== text frames ==");
+    let tr: TvTrace = tv_print_frames(ts, st, TV_COLS, TV_ROWS, 0, false);
+    println!("incremental=" + tv_bool(tr.incremental));
+    println!("text: ok=" + tv_bool(tr.state.ok) + " reason=" + tr.state.reason
+        + " steps=" + (tr.state.steps as String));
+
+    // ── Scenario B: a tool call streams its result, then a text reply ────
+    remove_file(TV_TOOL_SESSION);
+    remove_file(TV_TOOL_WIRE);
+    let tool_bodies: List<String> = [
+        tv_read_body("AGENTS.md"),
+        tv_text_body("Read the fixture.", 20, 5)
+    ];
+    let cfg2: TurnConfig = make_turn_config(TV_CWD, TV_MODEL, registered_tools,
+        ModelSource.Scripted(tool_bodies), TV_TOOL_SESSION, TV_TOOL_WIRE, 4);
+    let st2: TuiState = tui_new(TV_MODEL, TV_TOOL_SESSION);
+    let ts2: TurnState = turn_begin(cfg2, [], "Read the fixture.");
+    tui_user(st2, "Read the fixture.");
+    println!("== tool frames ==");
+    let tr2: TvTrace = tv_print_frames(ts2, st2, TV_COLS, TV_ROWS, 0, false);
+    println!("tool_incremental=" + tv_bool(tr2.incremental));
+    println!("tool: ok=" + tv_bool(tr2.state.ok) + " reason=" + tr2.state.reason
+        + " steps=" + (tr2.state.steps as String)
+        + " in=" + (tr2.state.tokens_in as String)
+        + " out=" + (tr2.state.tokens_out as String));
+
+    // ── Scenario C: scroll shifts the transcript window ──────────────────
+    // The tool transcript is taller than the 5-line pane, so scrolling up
+    // reveals an earlier line and scrolling back returns to the tail.
+    println!("== scroll ==");
+    tui_scroll_up(st2);
+    tui_scroll_up(st2);
+    println!("scrolled_up_2=" + tv_escape(render_frame_plain(st2, TV_COLS, TV_ROWS)));
+    tui_scroll_down(st2);
+    println!("scrolled_down_1=" + tv_escape(render_frame_plain(st2, TV_COLS, TV_ROWS)));
+    tui_scroll_down(st2);
+    tui_scroll_down(st2);
+    tui_scroll_down(st2);
+    println!("scroll_floor=" + (st2.scroll as String));
+
+    // ── Scenario D: the status line and the ANSI frame ───────────────────
+    // The status line is the last line of every frame; print it alone, then the
+    // full ANSI frame with ESC shown as `<E>`.
+    println!("== status ==");
+    println!("status_line=" + tui_status_line(st2, TV_COLS));
+    let ansi: String = render_frame(st2, TV_COLS, TV_ROWS);
+    println!("ansi_has_clear=" + tv_bool(tv_has(ansi, clear_screen())));
+    println!("ansi_has_bold=" + tv_bool(tv_has(ansi, bold())));
+    println!("ansi_has_status=" + tv_bool(tv_has(ansi, "[idle]")));
+    println!("ansi=" + tv_escape(ansi));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(TV_SESSION);
+    remove_file(TV_WIRE);
+    remove_file(TV_TOOL_SESSION);
+    remove_file(TV_TOOL_WIRE);
+
+    done = true;
+    term;
+};

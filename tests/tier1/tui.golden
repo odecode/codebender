@@ -1,0 +1,157 @@
+== text frames ==
+-- frame 0 --
+[user] Say hello.
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 1 --
+[user] Say hello.
+[assistant] Hel
+
+
+
+[streaming] model=openrouter/deepseek/de
+-- frame 2 --
+[user] Say hello.
+[assistant] Hello, 
+
+
+
+[streaming] model=openrouter/deepseek/de
+-- frame 3 --
+[user] Say hello.
+[assistant] Hello, world!
+
+
+
+[streaming] model=openrouter/deepseek/de
+-- frame 4 --
+[user] Say hello.
+[assistant] Hello, world!
+
+
+
+[streaming] model=openrouter/deepseek/de
+-- frame 5 --
+[user] Say hello.
+[assistant] Hello, world!
+
+
+
+[streaming] model=openrouter/deepseek/de
+-- frame 6 --
+[user] Say hello.
+[assistant] Hello, world!
+[turn_end] stop in=11 out=7
+
+
+[idle] model=openrouter/deepseek/deepsee
+incremental=true
+text: ok=true reason=stop steps=1
+== tool frames ==
+-- frame 0 --
+[user] Read the fixture.
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 1 --
+[user] Read the fixture.
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 2 --
+[user] Read the fixture.
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 3 --
+[user] Read the fixture.
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 4 --
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+
+
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 5 --
+# Loop fixture rules
+
+Only edit the target file the user names
+.
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 6 --
+# Loop fixture rules
+
+Only edit the target file the user names
+.
+
+[idle] model=openrouter/deepseek/deepsee
+-- frame 7 --
+
+Only edit the target file the user names
+.
+
+[assistant] Read the fixture.
+[streaming] model=openrouter/deepseek/de
+-- frame 8 --
+
+Only edit the target file the user names
+.
+
+[assistant] Read the fixture.
+[streaming] model=openrouter/deepseek/de
+-- frame 9 --
+
+Only edit the target file the user names
+.
+
+[assistant] Read the fixture.
+[streaming] model=openrouter/deepseek/de
+-- frame 10 --
+Only edit the target file the user names
+.
+
+[assistant] Read the fixture.
+[turn_end] stop in=20 out=5
+[idle] model=openrouter/deepseek/deepsee
+tool_incremental=true
+tool: ok=true reason=stop steps=2 in=20 out=5
+== scroll ==
+scrolled_up_2=# Loop fixture rules
+
+Only edit the target file the user names
+.
+
+[idle] model=openrouter/deepseek/deepsee
+scrolled_down_1=
+Only edit the target file the user names
+.
+
+[assistant] Read the fixture.
+[idle] model=openrouter/deepseek/deepsee
+scroll_floor=0
+== status ==
+status_line=[idle] model=openrouter/deepseek/deepsee
+ansi_has_clear=true
+ansi_has_bold=true
+ansi_has_status=true
+ansi=<E>[2J<E>[HOnly edit the target file the user names<E>[K
+.<E>[K
+<E>[K
+[assistant] Read the fixture.<E>[K
+[turn_end] stop in=20 out=5<E>[K
+<E>[1m[idle] model=openrouter/deepseek/deepsee<E>[0m

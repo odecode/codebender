@@ -402,7 +402,7 @@ defn parse_args(args: List<String>, defaults: ClientDefaults)
         term Err("no subcommand");
     };
     let sub: String = args[0];
-    when sub != "run" && sub != "chat" && sub != "serve" {
+    when sub != "run" && sub != "chat" && sub != "serve" && sub != "tui" {
         term Err("unknown subcommand: " + sub);
     };
     let pr: Result<ClientRequest, String> = parse_run_args(args, 1, sub, "", false,
