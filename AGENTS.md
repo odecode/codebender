@@ -124,6 +124,14 @@ the heavy commands per edit.
 - If a full suite is unavoidable, run it with `scripts/test.sh -j` (parallel;
   see the script) rather than serially.
 
+## Stop when done
+
+When the deliverable is implemented, its test passes, and the PR is open with
+the evidence, **stop**. Do not re-read your own diff, re-run suites, or polish
+comments afterward. Independent review is the **verifier's** job (the author is
+never the verifier); post-PR polishing is wasted time and re-triggers slow
+compiles. If you are tempted to review, that is the signal you are finished.
+
 ## Layout and layering
 
 Bottom-up, strictly: platform → encoding → crypto → transport → model → agent →

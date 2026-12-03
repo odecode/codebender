@@ -86,6 +86,9 @@ iterating wastes minutes per edit.
 ## Verification
 
 - The verifier works from a **clean checkout** at the pinned toolchain.
+- **The implementer stops when the PR is open.** Do not review your own diff,
+  re-run suites, or polish after the PR — independent review is the verifier's
+  job (see `AGENTS.md` §"Stop when done").
 - Acceptance is re-run, not read. Output is captured.
 - A failing verification returns the issue to In Progress with a reason — never
   silently fixed by the verifier.
