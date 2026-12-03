@@ -7,6 +7,7 @@
 //   run --prompt <text> [--json]     one turn, events as readable text (--json: JSONL)
 //   chat [--json]                    one turn per stdin line
 //   serve [--scripted <path>]        JSONL events over stdio, one turn per stdin line
+//   tui [--scripted <path>]          full-screen TUI; plain frames when not a tty
 //
 // `run` and `chat` are the minimal client (issue #33): they parse their
 // arguments (src/client.bv), drive one turn of the loop (src/agent/loop.bv)
@@ -32,6 +33,7 @@ import "std/os/fs.bv";
 import "./client.bv";
 import "./agent/model_source.bv";
 import "./agent/render.bv";
+import "./agent/tui.bv";
 
 let done: Bool = false;
 
@@ -43,6 +45,7 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
     when cmd == "run" { term true; };
     when cmd == "chat" { term true; };
     when cmd == "serve" { term true; };
+    when cmd == "tui" { term true; };
     term false;
 };
 
@@ -56,6 +59,7 @@ defn print_help() -> Void {
     println!("  run        one turn: run --prompt <text> [--json] [--session <id>] [--model <id>] [--scripted <path>]");
     println!("  chat       interactive: one turn per stdin line [--json] [--session <id>] [--model <id>] [--scripted <path>]");
     println!("  serve      JSONL events over stdio: one turn per stdin line [--json implied] [--session <id>] [--model <id>] [--scripted <path>]");
+    println!("  tui        full-screen transcript; a tty gets the raw-mode key loop, a pipe gets plain frames [--session <id>] [--model <id>] [--scripted <path>]");
     println!("             --session <id>  bare id -> $HOME/.codebender/sessions/<id>.jsonl; a path is used verbatim (default id: default)");
     println!("             --json          emit the raw JSONL event stream (alias: --raw)");
     term;
@@ -310,6 +314,102 @@ defn serve_command() -> Void {
     term;
 };
 
+// tui_command — the `tui` subcommand (issue #53): the full-screen front end.
+// Parse the same options as `run`/`chat`, resolve the session, and load a
+// scripted source when asked. On a terminal it runs the raw-mode key loop
+// (`tui_interactive`); otherwise — a pipe, a test, CI — it runs the same turns
+// through the plain frame renderer (`tui_run_lines`): no raw mode, a fixed
+// size, one deterministic frame per step.
+defn tui_command() -> Void {
+    let args: List<String> = collect_args();
+    let pr: Result<ClientRequest, String> = parse_args(args, default_client_defaults());
+    when is_err(pr) {
+        println!("error: " + unwrap_err(pr));
+        term;
+    };
+    let parsed: ClientRequest = unwrap(pr);
+    // Establish `resolve_request_paths`'s precondition (a non-empty session
+    // argument). The parser already rejects the empty case, so this is dead in
+    // practice.
+    when parsed.session_path::Length == 0 {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    let rr: Result<ClientRequest, String> = resolve_request_paths(parsed);
+    when is_err(rr) {
+        println!("error: " + unwrap_err(rr));
+        term;
+    };
+    let req: ClientRequest = unwrap(rr);
+    // The resolver guarantees these; restating them as guards is how the
+    // contract checker learns the loop's preconditions.
+    when req.max_steps <= 0 {
+        println!("error: --max-steps must be positive");
+        term;
+    };
+    when req.session_path == "" {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    when req.wire_path == "" {
+        println!("error: --wire must be non-empty");
+        term;
+    };
+
+    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let bodies: List<String> = [];
+    let scripted: Bool = false;
+    when req.scripted_path::Length > 0 {
+        let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
+        when is_err(sr) {
+            println!("error: " + unwrap_err(sr));
+            term;
+        };
+        bodies = unwrap(sr);
+        source = ModelSource.Scripted(bodies);
+        scripted = true;
+    };
+
+    let cfg: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
+        source, req.session_path, req.wire_path, req.max_steps);
+    // Restate the loop's preconditions on the config the TUI driver takes; the
+    // resolver and parser guarantee them, but the checker sees them here.
+    when cfg.max_steps <= 0 {
+        println!("error: --max-steps must be positive");
+        term;
+    };
+    when cfg.session_path == "" {
+        println!("error: --session must be non-empty");
+        term;
+    };
+    when cfg.wire_path == "" {
+        println!("error: --wire must be non-empty");
+        term;
+    };
+    let st: TuiState = tui_new(req.model_id, req.session_path);
+
+    // A terminal gets the live key loop; `size()` is the real window there.
+    when is_tty() {
+        let sz: TermSize = size();
+        let _live: TuiState = tui_interactive(cfg, source, bodies, scripted, st,
+            sz.cols, sz.rows);
+        term;
+    };
+
+    // Not a terminal: degrade to plain, deterministic frames. One turn per
+    // non-blank stdin line, like `chat`. `size()` is the fixed 24x80 fallback.
+    let linesr: Result<List<String>, Int> = read_lines("/dev/stdin");
+    when is_err(linesr) {
+        println!("error: cannot read stdin (errno " + (unwrap_err(linesr) as String) + ")");
+        term;
+    };
+    let lines: List<String> = unwrap(linesr);
+    let sz2: TermSize = size();
+    let _plain: TuiState = tui_run_lines(cfg, source, bodies, scripted, lines, st,
+        sz2.cols, sz2.rows, false);
+    term;
+};
+
 node main [done == false][done == true] {
     let cmd: String = entry_cmd();
     when cmd == "version" {
@@ -326,6 +426,9 @@ node main [done == false][done == true] {
     };
     when cmd == "serve" {
         serve_command();
+    };
+    when cmd == "tui" {
+        tui_command();
     };
     when cmd == "help" || is_known(cmd) == false {
         print_help();

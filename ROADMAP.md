@@ -72,16 +72,23 @@ and a tool call byte-for-byte. Then a live OpenRouter call.
 **Acceptance:** a scripted model drives a real edit of a real file and the
 result matches a golden transcript; `chat` shows a live turn.
 
-## Phase 5 — Interactive TUI (Track A)
+## Phase 5 — Interactive TUI (Track A) ✅ (2026-12-03)
 
 - A Briev TUI (raw mode, ANSI, tty): a **streaming transcript** and **visible tool
   activity** — v1 scope (D10). Diff view, session browser, and a model picker come
   later; early development uses a single model.
 - `cli.bv` — `run` / `chat` / `serve`, session ids, `--json` output.
 - Session storage under `~/.codebender/sessions/`.
+- `src/agent/tui.bv` (issue #53): a pure frame builder
+  (`render_frame` / `render_frame_plain`) over a `TuiState`, plus a thin I/O loop
+  (`tui_drive`) that pulls the #49 step API so deltas render as they arrive. The
+  `tui` subcommand degrades to plain, deterministic frames when stdout is not a
+  terminal. Detail and evidence: [docs/phase5-tui.md](docs/phase5-tui.md).
 
 **Acceptance:** `codebender run --prompt "..."` streams a well-formed JSONL
-transcript end-to-end, and the TUI renders a live session.
+transcript end-to-end, and the TUI renders a live session. ✅
+(`run --json` validated line-by-line with `jq`; the TUI's live-render property
+and frames are pinned by `tests/tier1/tui.bv` + `.golden`.)
 
 ## Phase 6 — Hardening, performance, evaluation
 

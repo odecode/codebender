@@ -1,0 +1,697 @@
+// tui.bv — the interactive TUI (issue #53; DESIGN.md §2, ROADMAP Phase 5).
+//
+// The Phase 5 front end: a full-screen terminal UI over the turn loop. It
+// consumes the SAME protocol events (src/agent/protocol.bv) every other front
+// end does, but drives the turn through the #49 pull/step API
+// (`turn_begin`/`turn_next`, src/agent/loop.bv) so an `AssistantDelta` shows up
+// in the transcript the moment the model streams it — the turn is never
+// buffered to completion before the first paint.
+//
+// RENDERING IS PURE. The frame is a pure function of `(TuiState, cols, rows)`:
+//
+//   render_frame(st, cols, rows)        -> the full-screen ANSI frame
+//   render_frame_plain(st, cols, rows)  -> the same frame as plain lines
+//
+// Both are total and deterministic — no timestamps, no host paths, no run ids —
+// so a headless test pins the exact bytes (tests/tier1/tui.bv + .golden). The
+// I/O loop (`tui_drive`) only reads keys and prints frames; it owns no layout.
+//
+// NON-TTY FALLBACK. With stdout not a terminal (a pipe, a test, CI) the live
+// key loop is skipped and the caller uses the plain renderer: no raw mode, a
+// fixed size, one deterministic frame per step. This is the degradation
+// term.bv's fallback already implies — a pipe that ignores the ANSI sequences
+// loses nothing, and the plain renderer never emits them at all.
+//
+// THE TRANSCRIPT IS THE STATE. `TuiState` is the display model: completed
+// transcript `blocks` (user / assistant / tool call / tool result / turn end,
+// each one display block), the in-progress assistant `pending` text the deltas
+// accumulate into, the current input line, and the status counters. The turn
+// loop's own transcript (src/agent/session.bv) stays authoritative for the
+// model; this state is a projection of the events, rebuilt as they arrive.
+//
+// LAYOUT. `rows - 1` transcript lines, then one status line: the status is
+// pinned to the bottom row and the transcript window is top-aligned and padded
+// so a frame has a fixed height. `scroll` counts lines scrolled UP from the
+// newest line (0 = follow the tail). Lines are hard-wrapped to `cols` bytes
+// (byte wrap, not word wrap — v1; see D10).
+//
+// KEY LOOP (live tty only, `tui_interactive`): 'q', Ctrl-C and Ctrl-D quit;
+// 'j'/'k' and the arrow keys scroll; Enter submits the input line; DEL edits
+// it. Single-threaded and blocking: a key pressed while a model call is in
+// flight is handled after the turn settles (the stdlib tty lane has no
+// non-blocking input; docs/phase5-tui.md records the scope).
+//
+// Layering (DESIGN.md §4): L6 interface, on L5 agent (loop.bv, protocol.bv,
+// session.bv, model_source.bv) and L1 platform (term.bv). It talks to no model
+// directly — the loop does.
+
+import "./protocol.bv";
+import "./loop.bv";
+import "./session.bv";
+import "./model_source.bv";
+import "./term.bv";
+
+// ── layout constants ─────────────────────────────────────────────────────
+
+// The transcript pane must leave the status line one row; a frame needs at
+// least two rows.
+const TUI_MIN_ROWS: Int = 2;
+
+// ── the display state ────────────────────────────────────────────────────
+
+// TuiState — the pure display model. The frame builders read it; the event
+// handlers and the key loop mutate it. Every field is either a display block,
+// the pending delta text, or a status counter.
+obj TuiState {
+    blocks: List<String>;
+    pending: String;
+    input: String;
+    model: String;
+    session: String;
+    status: String;
+    steps: Int;
+    tokens_in: Int;
+    tokens_out: Int;
+    scroll: Int;
+    quit: Bool;
+
+    defn set_blocks(v: List<String>) [true][blocks.Count#() == v.Count#()] { blocks = v; };
+    defn set_pending(v: String) [true][pending == v] { pending = v; };
+    defn set_input(v: String) [true][input == v] { input = v; };
+    defn set_status(v: String) [true][status == v] { status = v; };
+    defn set_steps(v: Int) [true][steps == v] { steps = v; };
+    defn set_tokens(uin: Int, uout: Int) [true][tokens_in == uin && tokens_out == uout] {
+        tokens_in = uin;
+        tokens_out = uout;
+    };
+    defn set_scroll(v: Int) [true][scroll == v] { scroll = v; };
+    defn set_quit(v: Bool) [true][quit == v] { quit = v; };
+};
+
+// tui_new — a fresh state for `model` and `session`. The transcript is empty,
+// the status is "idle", and the view follows the tail (`scroll` 0).
+defn tui_new(model: String, session: String)
+    [true]
+    [term.model == model && term.session == session && term.blocks.Count#() == 0
+        && term.pending::Length == 0 && term.scroll == 0 && term.quit == false]
+    -> TuiState
+{
+    term TuiState {
+        blocks: [],
+        pending: "",
+        input: "",
+        model: model,
+        session: session,
+        status: "idle",
+        steps: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        scroll: 0,
+        quit: false,
+    };
+};
+
+// ── list / string plumbing (pure) ────────────────────────────────────────
+// The `tui_` prefix avoids a root-namespace collision: the loop's import
+// closure pulls std/string.bv (via the model client), which exports `join`,
+// `lines`, `truncate` and friends.
+
+// tui_push_str — `xs` followed by `s`.
+defn tui_push_str(xs: List<String>, s: String)
+    [true][term.Count#() == xs.Count#() + 1]
+    -> List<String>
+{
+    let acc: List<String> = xs;
+    acc <- s;
+    term acc;
+};
+
+// tui_append_all — every element of `src` appended to `dst`, from `j`.
+defn tui_append_all(dst: List<String>, src: List<String>, j: Int)
+    [j >= 0][term.Count#() >= dst.Count#()]
+    -> List<String>
+{
+    when j >= src.Count#() { term dst; };
+    dst <- src[j];
+    term tui_append_all(dst, src, j + 1);
+};
+
+// tui_take_at — up to `count` elements of `xs` from index `i`, accumulated into
+// `acc`. Total: a `start` past the end yields fewer than `count` (or none).
+defn tui_take_at(xs: List<String>, i: Int, count: Int, acc: List<String>)
+    [i >= 0 && count >= 0]
+    [term.Count#() >= acc.Count#() && term.Count#() <= count]
+    -> List<String>
+{
+    when i >= xs.Count#() { term acc; };
+    when acc.Count#() >= count { term acc; };
+    acc <- xs[i];
+    term tui_take_at(xs, i + 1, count, acc);
+};
+
+// tui_take — up to `count` elements of `xs` from `start`. Total, so the
+// window's slice needs no bound proof: the walk stops at the end of `xs`.
+defn tui_take(xs: List<String>, start: Int, count: Int)
+    [start >= 0 && count >= 0]
+    [term.Count#() <= count]
+    -> List<String>
+{
+    term tui_take_at(xs, start, count, []);
+};
+
+// tui_pad_to — `xs` padded with empty lines until it has `n` elements.
+defn tui_pad_to(xs: List<String>, n: Int)
+    [n >= 0][term.Count#() >= xs.Count#()]
+    -> List<String>
+{
+    when xs.Count#() >= n { term xs; };
+    let acc: List<String> = xs;
+    acc <- "";
+    term tui_pad_to(acc, n);
+};
+
+// tui_imax — the larger of a and b.
+defn tui_imax(a: Int, b: Int) [true][term >= a && term >= b] -> Int {
+    when a >= b { term a; };
+    term b;
+};
+
+// tui_pane_rows — the transcript pane height for a `rows`-tall terminal,
+// floored so the frame builders always have at least one transcript row.
+defn tui_pane_rows(rows: Int) [rows > 0][term >= rows] -> Int {
+    term tui_imax(rows, TUI_MIN_ROWS);
+};
+
+// tui_clamp_start — the window's first index `end - pane`, floored at 0. The
+// post bounds the start so `tui_take`'s walk begins in range.
+defn tui_clamp_start(end: Int, pane: Int)
+    [end >= 0 && pane >= 0]
+    [term >= 0 && term <= end]
+    -> Int
+{
+    when end - pane < 0 { term 0; };
+    term end - pane;
+};
+
+// tui_clamp_scroll — `v` clamped to [0, max]. The post bounds the scroll
+// offset, which is what makes the window's slice arithmetic provable.
+defn tui_clamp_scroll(v: Int, max: Int) [max >= 0][term >= 0 && term <= max] -> Int {
+    when v < 0 { term 0; };
+    when v > max { term max; };
+    term v;
+};
+
+// tui_truncate — `s` capped to `cols` bytes. The only place a line is clipped;
+// wrapping keeps display lines within `cols`, the status line is capped here.
+defn tui_truncate(s: String, cols: Int) [cols >= 0][term::Length <= cols] -> String {
+    when s::Length <= cols { term s; };
+    term s[0:cols];
+};
+
+// tui_ok_word — the display word for a tool result's `ok`.
+defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
+    when ok { term "ok"; };
+    term "error";
+};
+
+// tui_wrap_at — hard-wrap `s[i..n)` to `cols`-byte lines, breaking on a
+// newline and whenever the current line reaches `cols`. `acc` collects the
+// completed lines; `cur` is the line in progress.
+defn tui_wrap_at(s: String, i: Int, cols: Int, cur: String, acc: List<String>)
+    [i >= 0 && cols > 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= s::Length {
+        acc <- cur;
+        term acc;
+    };
+    let b: Int = byte_at(s, i);
+    when b == 10 {
+        acc <- cur;
+        term tui_wrap_at(s, i + 1, cols, "", acc);
+    };
+    when cur::Length >= cols {
+        acc <- cur;
+        term tui_wrap_at(s, i, cols, "", acc);
+    };
+    term tui_wrap_at(s, i + 1, cols, cur + s[i:i + 1], acc);
+};
+
+// tui_wrap — `s` as display lines of at most `cols` bytes. Always at least one
+// line (an empty string yields [""]).
+defn tui_wrap(s: String, cols: Int) [cols > 0][term.Count#() >= 1] -> List<String> {
+    term tui_wrap_at(s, 0, cols, "", []);
+};
+
+// ── the display model (pure) ─────────────────────────────────────────────
+
+// tui_lines_from — every block `blocks[i..n)` wrapped to `cols` and appended
+// to `acc`, in order.
+defn tui_lines_from(blocks: List<String>, i: Int, cols: Int, acc: List<String>)
+    [i >= 0 && cols > 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= blocks.Count#() { term acc; };
+    term tui_lines_from(blocks, i + 1, cols,
+        tui_append_all(acc, tui_wrap(blocks[i], cols), 0));
+};
+
+// tui_display_lines — the whole transcript as display lines: every completed
+// block, then the in-progress assistant text (marked the same way it will be
+// once it settles, so the prefix appears exactly once).
+defn tui_display_lines(st: TuiState, cols: Int)
+    [cols > 0][term.Count#() >= 0]
+    -> List<String>
+{
+    let lines: List<String> = tui_lines_from(st.blocks, 0, cols, []);
+    when st.pending::Length == 0 { term lines; };
+    term tui_append_all(lines, tui_wrap("[assistant] " + st.pending, cols), 0);
+};
+
+// tui_window — the `rows - 1` display lines a frame shows. A short transcript
+// is top-aligned and padded; a long one is a window `scroll` lines up from the
+// newest line, clamped so it never runs past either end.
+defn tui_window(st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0]
+    [term.Count#() == rows - 1]
+    -> List<String>
+{
+    let all: List<String> = tui_display_lines(st, cols);
+    let pane: Int = rows - 1;
+    let n: Int = all.Count#();
+    when n > pane {
+        let max_scroll: Int = n - pane;
+        let s: Int = tui_clamp_scroll(st.scroll, max_scroll);
+        let end: Int = n - s;
+        let start: Int = tui_clamp_start(end, pane);
+        term tui_take(all, start, pane);
+    };
+    term tui_pad_to(all, pane);
+};
+
+// tui_status_line — the bottom line: status, model, step and token counters,
+// session id, then the live input buffer when one is being typed. Capped to
+// `cols`.
+defn tui_status_line(st: TuiState, cols: Int)
+    [cols > 0][term::Length <= cols]
+    -> String
+{
+    let base: String = "[" + st.status + "] model=" + st.model
+        + " steps=" + (st.steps as String)
+        + " in=" + (st.tokens_in as String) + " out=" + (st.tokens_out as String)
+        + " session=" + st.session;
+    let full: String = base;
+    when st.input::Length > 0 {
+        full = base + " | > " + st.input;
+    };
+    term tui_truncate(full, cols);
+};
+
+// ── the frame builders (pure) ────────────────────────────────────────────
+
+// tui_ansi_lines_at — each display line followed by erase-to-end and a newline,
+// accumulated into `acc`. The cursor is assumed to be homed by `clear_screen`.
+defn tui_ansi_lines_at(xs: List<String>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= xs.Count#() { term acc; };
+    term tui_ansi_lines_at(xs, i + 1, acc + xs[i] + erase_to_end() + "\n");
+};
+
+// tui_plain_lines_at — each display line followed by a newline.
+defn tui_plain_lines_at(xs: List<String>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= xs.Count#() { term acc; };
+    term tui_plain_lines_at(xs, i + 1, acc + xs[i] + "\n");
+};
+
+// render_frame — the full-screen ANSI frame: clear, then the transcript window
+// (each line erased to the right margin), then the status line in bold. A pure
+// function of `(st, cols, rows)`; the exact bytes a terminal receives.
+defn render_frame(st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0]
+    [term::Length >= 0]
+    -> String
+{
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    term clear_screen() + tui_ansi_lines_at(win, 0, "")
+        + bold() + tui_status_line(st, cols) + reset();
+};
+
+// render_frame_plain — the degraded, non-tty frame: the same transcript window
+// and status line as plain text, with no escape sequences. This is what a
+// pipe, a test, or CI sees.
+defn render_frame_plain(st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0]
+    [term::Length >= 0]
+    -> String
+{
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    term tui_plain_lines_at(win, 0, "") + tui_status_line(st, cols);
+};
+
+// ── event -> state (the pure half of the live path) ──────────────────────
+
+// tui_flush — settle the in-progress assistant text into a completed block.
+// Idempotent: a second call with nothing pending does nothing. No contract: the
+// only effect is a state write the prover cannot observe (protocol.bv's
+// `emit_event` is the same shape). A free function cannot name `TuiState`'s
+// fields bare in a postcondition — that is an `obj`-method affordance.
+defn tui_flush(st: TuiState) -> Void {
+    when st.pending::Length > 0 {
+        st.set_blocks(tui_push_str(st.blocks, "[assistant] " + st.pending));
+        st.set_pending("");
+    };
+    term;
+};
+
+// tui_user — record the user's message as a transcript block.
+defn tui_user(st: TuiState, text: String) -> Void {
+    st.set_blocks(tui_push_str(st.blocks, "[user] " + text));
+    st.set_pending("");
+    term;
+};
+
+// tui_on_delta — accumulate a streamed assistant fragment and mark the turn
+// streaming. This is the live path: each `AssistantDelta` grows `pending`.
+defn tui_on_delta(st: TuiState, text: String) -> Void {
+    st.set_pending(st.pending + text);
+    st.set_status("streaming");
+    term;
+};
+
+// tui_on_tool_call — settle the assistant prose, then record the call.
+defn tui_on_tool_call(st: TuiState, name: String, args: String) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[tool] " + name + " " + args));
+    term;
+};
+
+// tui_on_tool_result — record a tool result (ok or error) inline.
+defn tui_on_tool_result(st: TuiState, ok: Bool, body: String) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[result " + tui_ok_word(ok) + "] " + body));
+    term;
+};
+
+// tui_on_turn_end — settle the turn: the transcript gains a turn_end block and
+// the status returns to idle with the settled token totals.
+defn tui_on_turn_end(st: TuiState, reason: String, tin: Int, tout: Int) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[turn_end] " + reason
+        + " in=" + (tin as String) + " out=" + (tout as String)));
+    st.set_status("idle");
+    st.set_tokens(tin, tout);
+    term;
+};
+
+// tui_on_error — record a protocol error and mark the status error.
+defn tui_on_error(st: TuiState, msg: String) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[error] " + msg));
+    st.set_status("error");
+    term;
+};
+
+// tui_apply_event — project one protocol event onto the display state. The
+// single mapping from the wire events to the transcript.
+defn tui_apply_event(st: TuiState, e: Event) -> Void {
+    match e {
+        AssistantDelta(t) => tui_on_delta(st, t),
+        ToolCall(id, name, args) => tui_on_tool_call(st, name, args),
+        ToolResult(id, ok, body) => tui_on_tool_result(st, ok, body),
+        TurnEnd(reason, tin, tout) => tui_on_turn_end(st, reason, tin, tout),
+        ErrorEvent(msg) => tui_on_error(st, msg),
+    };
+    term;
+};
+
+// tui_apply_events — apply a step's events in order.
+defn tui_apply_events(st: TuiState, evs: List<Event>) -> Void {
+    foreach i in 0..evs.Count#() {
+        tui_apply_event(st, evs[i]);
+    };
+    term;
+};
+
+// ── scroll (pure) ────────────────────────────────────────────────────────
+
+// tui_scroll_up — scroll the transcript one line up (toward older lines).
+defn tui_scroll_up(st: TuiState) -> Void {
+    st.set_scroll(st.scroll + 1);
+    term;
+};
+
+// tui_scroll_down — scroll one line down (toward the newest line), never past
+// the bottom.
+defn tui_scroll_down(st: TuiState) -> Void {
+    st.set_scroll(tui_imax(st.scroll - 1, 0));
+    term;
+};
+
+// ── the I/O driver (the thin half) ───────────────────────────────────────
+
+// TuiTurn — the outcome of one driven turn: the loop state (settled
+// transcript, ok, reason) and the advanced display state.
+struct TuiTurn {
+    loop: TurnState;
+    tui: TuiState;
+};
+
+// tui_draw — print one frame: the full-screen ANSI frame on a tty, the plain
+// frame otherwise. The only effect is a stdout write, so the post is vacuous;
+// the pre is `render_frame`'s, restated so the caller proves it.
+defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
+    [cols > 0 && rows > 0]
+    [true]
+    -> Void
+{
+    when ansi {
+        print!(render_frame(st, cols, rows));
+        term;
+    };
+    print!(render_frame_plain(st, cols, rows));
+    term;
+};
+
+// tui_pump — pull `turn_next` until the turn settles, projecting each step's
+// events and redrawing after every step. This is the live path: the frame is
+// painted per step, not once at the end.
+defn tui_pump(ts: TurnState, st: TuiState, cols: Int, rows: Int, ansi: Bool)
+    [cols > 0 && rows > 0][term.loop.steps >= ts.steps]
+    -> TuiTurn
+{
+    when ts.done { term TuiTurn { loop: ts, tui: st }; };
+    let step: TurnStep = turn_next(ts);
+    st.set_steps(step.state.steps);
+    tui_apply_events(st, step.events);
+    tui_draw(st, cols, rows, ansi);
+    term tui_pump(step.state, st, cols, rows, ansi);
+};
+
+// tui_drive — start a turn with `user_text` and drive it to settlement through
+// the step API, redrawing after each step.
+defn tui_drive(cfg: TurnConfig, history: List<Message>, user_text: String,
+               st: TuiState, cols: Int, rows: Int, ansi: Bool)
+    [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""
+        && cols > 0 && rows > 0]
+    [term.loop.steps >= 0]
+    -> TuiTurn
+{
+    st.set_input("");
+    tui_user(st, user_text);
+    let ts: TurnState = turn_begin(cfg, history, user_text);
+    term tui_pump(ts, st, cols, rows, ansi);
+};
+
+// ── the scripted / non-tty session driver ────────────────────────────────
+
+// tui_slice_str_from — `xs[i..n)` as a fresh list.
+defn tui_slice_str_from(xs: List<String>, i: Int, acc: List<String>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= xs.Count#() { term acc; };
+    acc <- xs[i];
+    term tui_slice_str_from(xs, i + 1, acc);
+};
+
+// tui_slice_from — the tail of `xs` from index `i`. A scripted source is
+// re-indexed from 0 per turn, so the consumed prefix is dropped.
+defn tui_slice_from(xs: List<String>, i: Int)
+    [i >= 0][term.Count#() <= xs.Count#()]
+    -> List<String>
+{
+    term tui_slice_str_from(xs, i, []);
+};
+
+// tui_run_lines_at — run one turn per non-blank line from `lines[i..n)`,
+// rendering each frame. `consumed` is how many scripted bodies earlier turns
+// used (the scripted cursor); `history` threads the transcript.
+defn tui_run_lines_at(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                      scripted: Bool, lines: List<String>, i: Int, consumed: Int,
+                      history: List<Message>, st: TuiState, cols: Int, rows: Int,
+                      ansi: Bool)
+    [i >= 0 && consumed >= 0 && cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.steps >= 0]
+    -> TuiState
+{
+    when i >= lines.Count#() { term st; };
+    let line: String = lines[i];
+    when line::Length == 0 {
+        term tui_run_lines_at(base, source, bodies, scripted, lines, i + 1, consumed,
+            history, st, cols, rows, ansi);
+    };
+    let turn_src: ModelSource = source;
+    when scripted {
+        turn_src = ModelSource.Scripted(tui_slice_from(bodies, consumed));
+    };
+    let cfg: TurnConfig = make_turn_config(base.cwd, base.model_id, base.tools, turn_src,
+        base.session_path, base.wire_path, base.max_steps);
+    let tt: TuiTurn = tui_drive(cfg, history, line, st, cols, rows, ansi);
+    term tui_run_lines_at(base, source, bodies, scripted, lines, i + 1,
+        consumed + tt.loop.steps, tt.loop.messages, tt.tui, cols, rows, ansi);
+};
+
+// tui_run_lines — the whole non-tty / scripted session: one turn per non-blank
+// line, in order, each frame rendered as the step arrives.
+defn tui_run_lines(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                   scripted: Bool, lines: List<String>, st: TuiState,
+                   cols: Int, rows: Int, ansi: Bool)
+    [cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.steps >= 0]
+    -> TuiState
+{
+    term tui_run_lines_at(base, source, bodies, scripted, lines, 0, 0, [], st,
+        cols, rows, ansi);
+};
+
+// ── the live key loop (tty only) ─────────────────────────────────────────
+//
+// Raw mode is process-global, so it is entered once and restored on every exit
+// path via the `defer` term.bv documents. The loop is blocking: it reads one
+// key, acts, and redraws. A turn runs to settlement between key reads.
+
+// TUI_KEY_* — the control bytes the loop acts on. A printable letter is
+// compared by its ASCII value; an arrow key is ESC '[' then 'A'/'B'.
+const TUI_KEY_CTRL_C: Int = 3;
+const TUI_KEY_CTRL_D: Int = 4;
+const TUI_KEY_CR: Int = 13;
+const TUI_KEY_LF: Int = 10;
+const TUI_KEY_DEL: Int = 127;
+const TUI_KEY_ESC: Int = 27;
+const TUI_KEY_Q: Int = 113;
+const TUI_KEY_J: Int = 106;
+const TUI_KEY_K: Int = 107;
+const TUI_KEY_BRACKET: Int = 91;
+const TUI_KEY_UP: Int = 65;
+const TUI_KEY_DOWN: Int = 66;
+
+// tui_append_char — `s` followed by the one byte `b` (a printable key).
+defn tui_append_char(s: String, b: Int) [b >= 0][term::Length >= s::Length] -> String {
+    term s + (b as Char as String);
+};
+
+// TuiSubmit — the advanced session cursor after one submitted turn: how many
+// scripted bodies are consumed and the transcript so far. The key loop threads
+// these; the display state advances in place.
+struct TuiSubmit {
+    consumed: Int;
+    history: List<Message>;
+};
+
+// tui_submit — run one turn from the current input line and return the advanced
+// cursor. An empty input is a no-op (no empty user message).
+defn tui_submit(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                scripted: Bool, consumed: Int, history: List<Message>,
+                st: TuiState, cols: Int, rows: Int)
+    [consumed >= 0 && cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.consumed >= consumed]
+    -> TuiSubmit
+{
+    let text: String = st.input;
+    when text::Length == 0 {
+        term TuiSubmit { consumed: consumed, history: history };
+    };
+    let turn_src: ModelSource = source;
+    when scripted {
+        turn_src = ModelSource.Scripted(tui_slice_from(bodies, consumed));
+    };
+    let cfg: TurnConfig = make_turn_config(base.cwd, base.model_id, base.tools, turn_src,
+        base.session_path, base.wire_path, base.max_steps);
+    let tt: TuiTurn = tui_drive(cfg, history, text, st, cols, rows, true);
+    term TuiSubmit {
+        consumed: consumed + tt.loop.steps,
+        history: tt.loop.messages,
+    };
+};
+
+// tui_key_loop — the blocking key loop: draw, read one key, act, repeat.
+defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                  scripted: Bool, st: TuiState, cols: Int, rows: Int,
+                  consumed: Int, history: List<Message>)
+    [consumed >= 0 && cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.steps >= 0]
+    -> TuiState
+{
+    when st.quit { term st; };
+    tui_draw(st, cols, rows, true);
+    let k: Int = read_key();
+    when k < 0 { term st; };
+    when k == TUI_KEY_CTRL_C || k == TUI_KEY_CTRL_D { term st; };
+    when k == TUI_KEY_Q { term st; };
+    when k == TUI_KEY_K {
+        tui_scroll_up(st);
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    };
+    when k == TUI_KEY_J {
+        tui_scroll_down(st);
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    };
+    when k == TUI_KEY_ESC {
+        let a: Int = read_key();
+        let b: Int = read_key();
+        when a == TUI_KEY_BRACKET && b == TUI_KEY_UP { tui_scroll_up(st); };
+        when a == TUI_KEY_BRACKET && b == TUI_KEY_DOWN { tui_scroll_down(st); };
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    };
+    when k == TUI_KEY_DEL {
+        when st.input::Length > 0 {
+            st.set_input(st.input[0:st.input::Length - 1]);
+        };
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    };
+    when k == TUI_KEY_CR || k == TUI_KEY_LF {
+        let sub: TuiSubmit = tui_submit(base, source, bodies, scripted, consumed,
+            history, st, cols, rows);
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows,
+            sub.consumed, sub.history);
+    };
+    when k >= 32 && k < TUI_KEY_DEL {
+        st.set_input(tui_append_char(st.input, k));
+    };
+    term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+};
+
+// tui_interactive — the live tty entry: enter raw mode (restored on every exit
+// path via `defer`), then run the key loop.
+defn tui_interactive(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                     scripted: Bool, st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.steps >= 0]
+    -> TuiState
+{
+    let saved: Int = enter_raw();
+    defer {
+        restore_raw(saved);
+    };
+    term tui_key_loop(base, source, bodies, scripted, st, cols, rows, 0, []);
+};

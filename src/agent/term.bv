@@ -37,7 +37,7 @@
 // misclassified as a script, synthesizing a `script_main` that collides with
 // the importing program's `node main` (upstream #209).
 
-import { isatty, winsize, size_rows, size_cols, raw_enter, raw_restore }
+import { isatty, winsize, size_rows, size_cols, raw_enter, raw_restore, read_byte }
     from "std/os/tty.bv";
 import { is_ok } from "std/result.bv";
 
@@ -123,6 +123,21 @@ defn restore_raw(saved: Int) -> Void {
         let r: Result<Int, Int> = raw_restore(TTY_STDIN, saved);
     };
     term;
+};
+
+// ── key input ────────────────────────────────────────────────────────────
+
+// KEY_EOF — read_key's end-of-input sentinel. A byte is 0..255, so -1 is free
+// (the same sentinel std/os/tty.bv's `read_byte` returns).
+const KEY_EOF: Int = -1;
+
+// read_key — read ONE blocking byte from stdin (a keypress in raw mode). A
+// blocking read returns as soon as one byte arrives; with stdin not a terminal
+// it is a plain read from the pipe. Returns the byte (0..255), KEY_EOF (-1) at
+// end of input, or the raw negative errno on error. Pair with `enter_raw` for
+// single-key semantics; a line-oriented caller may ignore raw mode.
+defn read_key() [true][term >= -4096] -> Int {
+    term read_byte(TTY_STDIN);
 };
 
 // ── ANSI / ECMA-48 sequences ─────────────────────────────────────────────
