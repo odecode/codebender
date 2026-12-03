@@ -1,0 +1,625 @@
+// stream_live.bv — an incremental model call over a LIVE socket (L4 model).
+//
+// Issue #48. The missing wiring between the transport and the assembler:
+// `openai.chat` (#8) sets `stream:false` and reads a whole body; `stream.assemble`
+// (#9) turns a COMPLETE SSE body into one `ChatReply`. Neither can render a token
+// the moment it arrives. This module drives the socket incrementally and exposes
+// a PULL API — the front end asks for the next step, the module never calls back
+// (Briev function-typed params are broken: upstream briev-lang#202).
+//
+//   h = stream_open(ep, key, model, messages_json, tools_json)   # connect, send, read head
+//   loop:
+//     step = stream_next(h)        # one delta / done / pending / timeout / error
+//     render(step)
+//   reply = stream_reply(h)        # the settled ChatReply (asm_finish)
+//   stream_close(h)                # always
+//
+// THE REQUEST ENVELOPE is `build_chat_request` (#8) with exactly one byte
+// different: `"stream":true`. That keeps the D3 verbatim wire log honest — the
+// caller logs what it sent, and the loop (#49) is the caller.
+//
+// FRAMING. The response body may be framed three ways:
+//   * `Transfer-Encoding: chunked` — decoded INCREMENTALLY with the stdlib's
+//     split-safe chunk scanner (std/net/http_client.bv, PR #185): each recv may
+//     end mid size-line, mid chunk, or mid trailer.
+//   * `Content-Length: N` — bounded at N body bytes.
+//   * neither — the body is delimited by connection close (HTTP/1.1 for a
+//     `Connection: close` request, which `http_request` always sends).
+// The decoded bytes go to std/net/sse.bv, which buffers a partial `data:` line
+// across recvs (framing is on bytes, so an SSE event split across TCP reads is
+// safe). This module never buffers the whole body: it streams.
+//
+// BOUNDED. A stalled peer cannot hang the caller: every read is guarded by a
+// poll(2) deadline (the `src/agent/bounded.bv` house pattern — a raw poll lane
+// with a monotonic budget). `stream_open` uses `DEFAULT_READ_DEADLINE_MS`;
+// `stream_open_ms` takes an explicit budget for tests and short-lived callers.
+// A read past the budget returns `Timeout`, never blocks.
+//
+// SETTLING. `stream_reply` reuses `asm_finish` (#9), so a streamed reply is the
+// same `ChatReply` `assemble` produces from the whole body, tool-call fragments
+// included (the assembler keys them by `index`, concatenates `arguments` in
+// arrival order, and keeps the JSON verbatim).
+//
+// Layering (DESIGN.md §4): L4 model, on L3 transport (std/net/http_client.bv,
+// std/net/socket.bv, std/net/evented.bv, std/net/sse.bv), L2 std/json.bv and
+// std/result.bv. It reaches the clock through std/os/time and poll through
+// std/os/poll — no policy; the caller owns the endpoint, key, transcript and
+// deadline.
+//
+// Verified on the pinned toolchain: tests/tier1/stream_live.bv (+ .golden),
+// against a scripted loopback SSE server.
+
+import "std/net/http_client.bv";
+import "std/net/socket.bv";
+import "std/net/bytes.bv";
+import "std/net/http.bv";
+import "std/net/evented.bv";
+import "std/net/sse.bv";
+import "std/os/poll.bv";
+import { now_ns } from "std/os/time.bv";
+import "std/result.bv";
+import "std/json.bv";
+import "./openai.bv";
+import "./stream.bv";
+
+// ── Limits and defaults ──────────────────────────────────────────────────
+
+// DEFAULT_READ_DEADLINE_MS — the budget `stream_open` gives a single model call
+// (headers + every `stream_next`). 30 s is long enough for a cold provider and
+// short enough that a dead relay surfaces as `Timeout` rather than a hang.
+const DEFAULT_READ_DEADLINE_MS: Int = 30000;
+
+// STREAM_READ_CAP — the largest single recv. An SSE event is small; this bounds
+// one socket read without bounding the stream.
+const STREAM_READ_CAP: Int = 65536;
+
+// STREAM_HEAD_CAP — the largest head (status line + headers) accepted before the
+// connection is abandoned as a runaway.
+const STREAM_HEAD_CAP: Int = 65536;
+
+// ── The pull-step value ──────────────────────────────────────────────────
+
+// StreamStep — what one `stream_next` call settled.
+//
+//   Delta(t)  an assistant content piece, exactly as it arrived (one pull = one
+//             piece, in order; multiple pieces that share a TCP segment are
+//             queued and returned on later pulls).
+//   Done      the stream terminated: `data: [DONE]`, or connection close after
+//             the framing ended.
+//   Pending   bytes arrived but completed no event yet — call again.
+//   Timeout   the read deadline elapsed with no bytes; the peer stalled.
+//   Error(m)  a transport or protocol failure (`m` is a stable message).
+enum StreamStep {
+    Delta(String),
+    Done,
+    Pending,
+    Timeout,
+    Error(String),
+};
+
+// ── The handle ───────────────────────────────────────────────────────────
+
+// StreamHandle — the live call's state. `sse`/`asm` accumulate across pulls (the
+// assembler is #9's, so the settled reply matches `assemble`). `queue` holds
+// content pieces a single read produced beyond the one already returned;
+// `remaining` is Content-Length bytes still expected (-1 when the body is
+// close-delimited); `raw` is the undecoded chunk-framing tail; `done`/`err` are
+// sticky terminal state; `deadline_ms` is the per-call read budget.
+//
+// State writes go through the methods (the interpreter does not support free-
+// defn field assignment — the same ownership note as std/net/sse.bv and
+// src/model/stream.bv).
+obj StreamHandle {
+    sock: Socket;
+    sse: SseParser;
+    asm: ChatAssembler;
+    queue: List<String>;
+    chunked: Bool;
+    remaining: Int;
+    raw: String;
+    done: Bool;
+    err: String;
+    deadline_ms: Int;
+
+    defn set_queue(v: List<String>) [true][queue.Count#() == v.Count#()] { queue = v; };
+    defn set_remaining(v: Int) [true][remaining == v] { remaining = v; };
+    defn set_raw(v: String) [true][raw == v] { raw = v; };
+    defn set_done(v: Bool) [true][done == v] { done = v; };
+    defn set_err(v: String) [true][err == v] { err = v; };
+};
+
+// QHead — a popped content piece and the queue that remains.
+struct QHead {
+    head: String;
+    rest: List<String>;
+};
+
+// SplitHead — the result of draining the response head: `ok` with the whole
+// accumulated text, or a stable error `msg`.
+struct SplitHead {
+    ok: Bool;
+    text: String;
+    msg: String;
+};
+
+// Dechunk — one pass of incremental chunked decoding: `payload` is the data this
+// pass completed, `tail` is the unconsumed framing to keep, `status` is
+// 0 (need more) / 1 (final chunk + trailer seen) / 2 (malformed, `msg` set).
+struct Dechunk {
+    payload: String;
+    tail: String;
+    status: Int;
+    msg: String;
+};
+
+// ── Small helpers ────────────────────────────────────────────────────────
+
+// ms_between — whole milliseconds from a to b (both monotonic nanoseconds). No
+// precondition: the callers read a monotonic clock, but the compiler cannot
+// discharge `b >= a` and the intent is a plain subtraction (bounded.bv shape).
+defn ms_between(a: Int, b: Int) [true][term == (b - a) / 1000000] -> Int {
+    term (b - a) / 1000000;
+};
+
+// poll_readable — wait up to `timeout_ms` for `fd` to become readable. Returns
+// > 0 (that many ready slots), -2 on timeout, or another negative on failure.
+// A thin local lane over std/os/poll.bv (no Policy: the caller owns the budget).
+defn poll_readable(fd: Int, timeout_ms: Int)
+    [fd >= -4096 && timeout_ms >= 0]
+    [term >= -3]
+    -> Int
+{
+    let psr: Result<PollSet, Int> = poll_new(1);
+    when is_err(psr) { term -1; };
+    let ps: PollSet = unwrap(psr);
+    poll_set(ps, 0, fd, 1);
+    let n: Int = poll_wait(ps, timeout_ms);
+    poll_free(ps);
+    when n == 0 { term -2; };
+    when n < 0 { term -3; };
+    term n;
+};
+
+// read_room — how many bytes one recv may ask for: the whole cap when the body
+// is close-delimited (`remaining` < 0), else no more than the Content-Length
+// still expected. Always at least 1 (a zero `remaining` is handled before any
+// read, by the caller).
+defn read_room(remaining: Int)
+    [true][term >= 1]
+    -> Int
+{
+    when remaining >= 1 && remaining < STREAM_READ_CAP { term remaining; };
+    term STREAM_READ_CAP;
+};
+
+// q_take — pop the first queued content piece. Requires a non-empty queue.
+defn q_take(q: List<String>)
+    [q.Count#() > 0]
+    [term.rest.Count#() == q.Count#() - 1]
+    -> QHead
+{
+    let rest: List<String> = [];
+    foreach i in 1..q.Count#() {
+        rest <- q[i];
+    };
+    term QHead { head: q[0], rest: rest };
+};
+
+// absorb_done — mark the stream terminal (a `[DONE]` event or the framing end).
+defn absorb_done(h: StreamHandle) [true][h.done == true] -> Bool {
+    h.set_done(true);
+    term true;
+};
+
+// absorb — fold one framed SSE event into the handle: `[DONE]` sets `done`; any
+// other event is fed to the assembler, whose assistant deltas are appended to the
+// queue. A malformed chunk is an explicit error (sets `err`, returns -1). Tail
+// recursion over `i`; 0 on success.
+defn absorb(h: StreamHandle, evs: List<SseEvent>, i: Int)
+    [i >= 0]
+    [term == 0 || term == -1]
+    -> Int
+{
+    when i >= evs.Count#() { term 0; };
+    let e: SseEvent = evs[i];
+    when e.kind == SSE_DONE {
+        let _d: Bool = absorb_done(h);
+        term absorb(h, evs, i + 1);
+    };
+    let r: Result<List<Event>, String> = asm_feed(h.asm, e.data);
+    when is_err(r) {
+        h.set_err("malformed_chunk: " + unwrap_err(r));
+        term -1;
+    };
+    let es: List<Event> = unwrap(r);
+    let q: List<String> = h.queue;
+    foreach j in 0..es.Count#() {
+        let t: String = match es[j] {
+            AssistantDelta(x) => x,
+            _ => "",
+        };
+        q <- t;
+    };
+    h.set_queue(q);
+    term absorb(h, evs, i + 1);
+};
+
+// take_or_done — the pull that follows a feed: the next queued delta if any,
+// otherwise `Done` (a feed that emptied the queue is terminal state).
+defn take_or_done(h: StreamHandle) -> StreamStep {
+    when h.queue.Count#() > 0 {
+        let qh: QHead = q_take(h.queue);
+        h.set_queue(qh.rest);
+        term StreamStep.Delta(qh.head);
+    };
+    term StreamStep.Done;
+};
+
+// finish — end-of-framing flush: dispatch any trailing buffered line through
+// `sse_finish`, feed it, and mark the stream done.
+defn finish(h: StreamHandle) -> StreamStep {
+    let _f: Int = absorb(h, sse_finish(h.sse), 0);
+    let _d: Bool = absorb_done(h);
+    when h.err::Length > 0 {
+        term StreamStep.Error(h.err);
+    };
+    term take_or_done(h);
+};
+
+// dechunk — one incremental pass over the chunk-framing tail `raw`. Uses the
+// stdlib scanner (split-safe: a size line, chunk body, and trailer may each be
+// cut by a recv). `tail` is the unconsumed remainder to keep for the next pass.
+defn dechunk(raw: String)
+    [true][term.status >= 0 && term.status <= 2]
+    -> Dechunk
+{
+    let n: Int = raw::Length;
+    let view: ByteBuf = ByteBuf { ptr: ((raw as Data) as Int) + 8, len: n, cap: n };
+    let body: ByteBuf = buf_new(n + 1);
+    let scan: ChunkState = chunk_scan(view, 0, n, body);
+    when scan.status == CHUNK_BAD {
+        let m: String = scan.error;
+        buf_free(scan.body);
+        term Dechunk { payload: "", tail: "", status: 2, msg: m };
+    };
+    let decoded: ByteBuf = scan.body;
+    when decoded.len < 0 {
+        buf_free(decoded);
+        term Dechunk { payload: "", tail: "", status: 2, msg: "malformed_chunk" };
+    };
+    let payload: String = buf_slice_string(decoded, 0, decoded.len);
+    buf_free(decoded);
+    let pos: Int = scan.pos;
+    when pos < 0 || pos > n {
+        term Dechunk { payload: payload, tail: "", status: 2, msg: "malformed_chunk" };
+    };
+    // Own the tail: it is a slice of `raw`, and the caller releases the previous
+    // `raw` when it stores this back (the sse.bv ownership note).
+    let tail: String = fresh_string(raw[pos:n]);
+    when scan.status == CHUNK_DONE {
+        term Dechunk { payload: payload, tail: tail, status: 1, msg: "" };
+    };
+    term Dechunk { payload: payload, tail: tail, status: 0, msg: "" };
+};
+
+// pump_chunked — fold `piece` into the handle's chunk-framing tail, decode every
+// complete chunk it now holds, and feed the decoded payload to the SSE parser.
+// `piece` is the newly received bytes; pass "" to re-run the decoder over framing
+// already in hand (a body that rode the head read, #48). Owns the tail: the
+// decoder returns a fresh copy, and storing it releases the previous `raw`.
+// Returns 0 (need more framing), 1 (final chunk seen), or -1 (malformed chunk,
+// with `h.err` set).
+defn pump_chunked(h: StreamHandle, piece: String)
+    [true][term == 0 || term == 1 || term == -1]
+    -> Int
+{
+    h.set_raw(h.raw + piece);
+    let dc: Dechunk = dechunk(h.raw);
+    when dc.status == 2 {
+        h.set_err("malformed_chunk: " + dc.msg);
+        term -1;
+    };
+    h.set_raw(dc.tail);
+    let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
+    when h.err::Length > 0 { term -1; };
+    when dc.status == 1 { term 1; };
+    term 0;
+};
+
+// ── Request building ─────────────────────────────────────────────────────
+
+// build_stream_request — the streaming envelope. Identical to
+// `build_chat_request` (#8) except the final `"stream":true`; the caller logs
+// exactly this body (D3). Pure, so it is unit-testable without a socket.
+defn build_stream_request(model: String, messages_json: String, tools_json: String)
+    [true][term::Length >= model::Length]
+    -> String
+{
+    term "{\"model\":" + json_quote(model)
+        + ",\"messages\":" + messages_json
+        + ",\"tools\":" + tools_json
+        + ",\"tool_choice\":\"auto\""
+        + ",\"stream\":true}";
+};
+
+// ── Head reading ─────────────────────────────────────────────────────────
+
+// read_head — accumulate socket bytes into `acc` until the header terminator
+// `\r\n\r\n` arrives, the budget elapses, or the cap is crossed. One recv per
+// step, each guarded by a poll deadline recomputed from `start`; `ok` carries
+// the whole accumulated text (status line + headers + any body bytes that rode
+// the same read).
+defn read_head(s: Socket, acc: String, start: Int, budget_ms: Int)
+    [s.fd >= -4096 && budget_ms >= 0]
+    [term.ok == true || term.ok == false]
+    -> SplitHead
+{
+    when str_find(acc, "\r\n\r\n") >= 0 {
+        term SplitHead { ok: true, text: acc, msg: "" };
+    };
+    let rem: Int = budget_ms - ms_between(start, now_ns());
+    when rem <= 0 {
+        term SplitHead { ok: false, text: acc, msg: "read_timeout" };
+    };
+    let pr: Int = poll_readable(s.fd, rem);
+    when pr == -2 {
+        term SplitHead { ok: false, text: acc, msg: "read_timeout" };
+    };
+    when pr < 0 {
+        term SplitHead { ok: false, text: acc, msg: "poll_failed" };
+    };
+    let buf: ByteBuf = buf_new(STREAM_HEAD_CAP);
+    let got: Int = recv_into(s, buf, 0, STREAM_HEAD_CAP, 0);
+    when got < 0 {
+        buf_free(buf);
+        term SplitHead { ok: false, text: acc, msg: "recv_failed" };
+    };
+    when got == 0 {
+        buf_free(buf);
+        term SplitHead { ok: false, text: acc, msg: "short_read_headers" };
+    };
+    let full: ByteBuf = buf.claim(got);
+    let piece: String = buf_slice_string(full, 0, got);
+    buf_free(full);
+    let next: String = acc + piece;
+    when str_find(next, "\r\n\r\n") >= 0 {
+        term SplitHead { ok: true, text: next, msg: "" };
+    };
+    when next::Length > STREAM_HEAD_CAP {
+        term SplitHead { ok: false, text: next, msg: "headers_too_large" };
+    };
+    term read_head(s, next, start, budget_ms);
+};
+
+// ── Open ─────────────────────────────────────────────────────────────────
+
+// stream_open — connect to `ep`, send the `"stream":true` chat request, read and
+// validate the status line, and return a handle primed with the framing flags
+// and whatever body bytes rode the head read. Uses DEFAULT_READ_DEADLINE_MS.
+defn stream_open(ep: ChatEndpoint, key: String, model: String, messages_json: String, tools_json: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<StreamHandle, String>
+{
+    term stream_open_ms(ep, key, model, messages_json, tools_json, DEFAULT_READ_DEADLINE_MS);
+};
+
+// stream_open_ms — `stream_open` with an explicit read budget (milliseconds).
+defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json: String,
+                    tools_json: String, deadline_ms: Int)
+    [deadline_ms > 0][is_ok(term) || is_err(term)]
+    -> Result<StreamHandle, String>
+{
+    let body: String = build_stream_request(model, messages_json, tools_json);
+    let headers: String = "Content-Type: application/json\r\nAccept: text/event-stream";
+    when key::Length > 0 {
+        headers = headers + "\r\nAuthorization: Bearer " + key;
+    };
+    let request: GrowBuf = http_request("POST", ep.path, ep.host_header, headers, body);
+    let addr_r: Result<Int, String> = host_ipv4(ep.connect_host);
+    when is_err(addr_r) {
+        grow_free(request);
+        term Err(unwrap_err(addr_r));
+    };
+    let ip: Int = unwrap(addr_r);
+    when ip < 0 || ip > 4294967295 {
+        grow_free(request);
+        term Err("bad_host");
+    };
+    when ep.port < 1 || ep.port > 65535 {
+        grow_free(request);
+        term Err("bad_port");
+    };
+    let s: Socket = sock_tcp();
+    when s.fd < 0 {
+        grow_free(request);
+        term Err("socket_failed");
+    };
+    let connected: Int = sock_connect(s, ip, ep.port);
+    when connected < 0 {
+        let _c: Int = sock_close(s);
+        grow_free(request);
+        term Err("connect_failed");
+    };
+    let wire: ByteBuf = ByteBuf { ptr: request.ptr, len: request.len, cap: request.cap };
+    let total: Int = wire.len;
+    let sent: Int = sock_send(s, wire, total);
+    grow_free(request);
+    when sent != total {
+        let _c: Int = sock_close(s);
+        term Err("send_failed");
+    };
+
+    let hr: SplitHead = read_head(s, "", now_ns(), deadline_ms);
+    when hr.ok == false {
+        let _c: Int = sock_close(s);
+        term Err(hr.msg);
+    };
+    let text: String = hr.text;
+    let sep: Int = str_find(text, "\r\n\r\n");
+    when sep < 0 || sep + 4 > text::Length {
+        let _c: Int = sock_close(s);
+        term Err("malformed_http_response");
+    };
+    let head: String = text[0:sep + 4];
+    let status: Int = response_status(head);
+    when status < 0 {
+        let _c: Int = sock_close(s);
+        term Err("malformed_status_line");
+    };
+    let hdr: String = response_header_block(head, sep);
+    let leftover: String = text[sep + 4:text::Length];
+    when status != 200 {
+        let _c: Int = sock_close(s);
+        term Err("http_" + (status as String) + ": " + leftover);
+    };
+    when response_has_transfer_encoding(hdr) && !response_is_chunked(hdr) {
+        let _c: Int = sock_close(s);
+        term Err("unsupported_transfer_encoding");
+    };
+    let chunked: Bool = response_is_chunked(hdr);
+    let cl: Int = response_content_length(head);
+    // Body bytes that rode the head read are already consumed: subtract them
+    // from the Content-Length budget so the framing ends on time.
+    let remaining: Int = cl;
+    when cl >= 0 {
+        remaining = cl - leftover::Length;
+    };
+
+    let h: StreamHandle = StreamHandle {
+        sock: s,
+        sse: sse_new(),
+        asm: asm_new(),
+        queue: [],
+        chunked: chunked,
+        remaining: remaining,
+        raw: "",
+        done: false,
+        err: "",
+        deadline_ms: deadline_ms,
+    };
+    // Own the leftover body bytes: they are a slice of `text` (`hr.text`), which
+    // is released when this function returns; `h.raw` outlives it.
+    when chunked {
+        h.set_raw(fresh_string(leftover));
+    };
+    when !chunked {
+        let _a: Int = absorb(h, sse_feed(h.sse, leftover), 0);
+    };
+    when h.err::Length > 0 {
+        let _c: Int = sock_close(s);
+        term Err(h.err);
+    };
+    term Ok(h);
+};
+
+// ── The pull ─────────────────────────────────────────────────────────────
+
+// stream_next — one pull. Returns one settled step: queued/struck `Delta`, a
+// terminal `Done`, `Pending` when a read completed no event, `Timeout` when the
+// poll budget elapsed, or `Error`. Reads at most one socket chunk per call (the
+// chunk may complete several events; the extras are queued and returned in
+// order). No contract: the only observable is the step value, and a
+// `[true][true]` pair is rejected as vacuous (the same reason `emit_event`
+// carries none).
+defn stream_next(h: StreamHandle) -> StreamStep {
+    when h.err::Length > 0 { term StreamStep.Error(h.err); };
+    when h.queue.Count#() > 0 {
+        let qh: QHead = q_take(h.queue);
+        h.set_queue(qh.rest);
+        term StreamStep.Delta(qh.head);
+    };
+    when h.done { term StreamStep.Done; };
+    // Chunk framing already in hand (a body that rode the head read, or a tail
+    // left by a previous recv): decode it before blocking on another recv, so a
+    // complete body that arrived with the head is surfaced without waiting for
+    // bytes that will never come (#48).
+    when h.chunked && h.raw::Length > 0 {
+        let pc: Int = pump_chunked(h, "");
+        when pc == -1 { term StreamStep.Error(h.err); };
+        when pc == 1 { term finish(h); };
+        when h.queue.Count#() > 0 {
+            let qh: QHead = q_take(h.queue);
+            h.set_queue(qh.rest);
+            term StreamStep.Delta(qh.head);
+        };
+        when h.done { term StreamStep.Done; };
+    };
+    when h.remaining == 0 { term finish(h); };
+    when h.sock.fd < 0 {
+        h.set_err("socket_closed");
+        term StreamStep.Error("socket_closed");
+    };
+
+    let start: Int = now_ns();
+    let rem: Int = h.deadline_ms - ms_between(start, now_ns());
+    when rem <= 0 { term StreamStep.Timeout; };
+    let pr: Int = poll_readable(h.sock.fd, rem);
+    when pr == -2 { term StreamStep.Timeout; };
+    when pr < 0 {
+        h.set_err("poll_failed");
+        term StreamStep.Error("poll_failed");
+    };
+
+    let room: Int = read_room(h.remaining);
+    let buf: ByteBuf = buf_new(room);
+    let got: Int = recv_into(h.sock, buf, 0, room, 0);
+    when got < 0 {
+        buf_free(buf);
+        h.set_err("recv_failed");
+        term StreamStep.Error("recv_failed");
+    };
+    when got == 0 {
+        buf_free(buf);
+        term finish(h);
+    };
+    let full: ByteBuf = buf.claim(got);
+    let piece: String = buf_slice_string(full, 0, got);
+    buf_free(full);
+
+    when h.chunked {
+        let pc: Int = pump_chunked(h, piece);
+        when pc == -1 { term StreamStep.Error(h.err); };
+        when pc == 1 { term finish(h); };
+    };
+
+    when !h.chunked {
+        let _a: Int = absorb(h, sse_feed(h.sse, piece), 0);
+        when h.err::Length > 0 { term StreamStep.Error(h.err); };
+        when h.remaining >= 0 {
+            h.set_remaining(h.remaining - got);
+            when h.remaining == 0 { term finish(h); };
+        };
+    };
+
+    when h.queue.Count#() > 0 {
+        let qh: QHead = q_take(h.queue);
+        h.set_queue(qh.rest);
+        term StreamStep.Delta(qh.head);
+    };
+    when h.done { term StreamStep.Done; };
+    term StreamStep.Pending;
+};
+
+// ── Settling and teardown ────────────────────────────────────────────────
+
+// stream_reply — the settled reply: the assembler's `asm_finish` (#9), so it is
+// byte-for-byte the `ChatReply` `assemble` yields for the whole body. Err only
+// when the stream recorded a transport/protocol error.
+defn stream_reply(h: StreamHandle)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<ChatReply, String>
+{
+    when h.err::Length > 0 {
+        term Err(h.err);
+    };
+    term Ok(asm_finish(h.asm));
+};
+
+// stream_close — close the socket. Always called by the caller, on every path.
+defn stream_close(h: StreamHandle)
+    [true][term >= -4096]
+    -> Int
+{
+    when h.sock.fd < 0 { term 0; };
+    term sock_close(h.sock);
+}; 
