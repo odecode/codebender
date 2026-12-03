@@ -67,6 +67,21 @@ A ticket that cannot state its acceptance as commands is not ready.
   fails before and passes after, contracts present, `scripts/test.sh` green,
   stdlib gap recorded).
 
+## Test economy
+
+The compiler is slow, so the cost is **how often** you compile. Follow
+`AGENTS.md` §"Test economy":
+
+- Inner loop: `brievc check <file>` (type-check only, ~7 s) — iterate here.
+- Per change: `scripts/test.sh tests/tier1/<file>.bv` (~1 min).
+- Once, immediately before commit: `scripts/build.sh` + the full suite
+  (`scripts/test.sh -j` for the parallel run). Not between edits.
+
+A test path compiles only that file and its imports; it does **not** require
+`scripts/build.sh` first. Rebuilding the whole harness binary per edit is the
+single biggest time sink, and running the full suite "just to be safe" while
+iterating wastes minutes per edit.
+
 ## Verification
 
 - The verifier works from a **clean checkout** at the pinned toolchain.

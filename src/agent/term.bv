@@ -1,0 +1,179 @@
+// term.bv — terminal control for the harness front ends (issue #51).
+//
+// A thin wrapper over `std/os/tty.bv`: raw mode, terminal size, and the ANSI /
+// ECMA-48 byte sequences a streaming transcript needs (clear screen, cursor
+// move, SGR style, line erase). It owns no policy — it never decides *when* to
+// redraw, only how to emit the bytes — so every function is a pure function of
+// its arguments and the whole surface is golden-testable.
+//
+// NON-TTY FALLBACK. Every call is safe on a pipe or under a test harness:
+//   * is_tty() is false;
+//   * enter_raw() on a non-tty is a NO-OP that returns the handle 0;
+//   * restore_raw(0) is a no-op (so an unconditional defer is harmless);
+//   * size() returns DEFAULT_ROWS x DEFAULT_COLS when stdin is not a terminal.
+// The ANSI helpers always return their exact sequences — a pipe that ignores
+// them loses nothing, and a test can pin the bytes.
+//
+// RAW-MODE OWNERSHIP. Raw mode is a process-global terminal setting, so it MUST
+// be restored on every exit path. `enter_raw` returns the saved state as an
+// opaque handle; pair it with a `defer` immediately:
+//
+//     let saved: Int = enter_raw();
+//     defer { restore_raw(saved); };       // runs LIFO at block exit
+//     ... read keys / redraw ...
+//
+// `defer` runs at block exit, including before `endprogram` (SPEC §11.x), so
+// one line guarantees the restore even on the error paths. `restore_raw` also
+// ignores handle 0, so the same line is correct when enter_raw found a non-tty.
+// (A contract cannot force the caller to write the defer; returning a handle
+// makes the pairing explicit and impossible to conflate with "already in raw".)
+//
+// Layering (DESIGN.md §4): L6 interface, on L1 platform (std/os/tty.bv) only.
+// It talks to no model, tool, or filesystem.
+//
+// The public surface uses plain `defn`, the harness convention (prompt.bv,
+// render.bv, client.bv). Avoid `export defn` here: at this pin a module whose
+// callables are all `export defn` and that also carries a top-level `const` is
+// misclassified as a script, synthesizing a `script_main` that collides with
+// the importing program's `node main` (upstream #209).
+
+import { isatty, winsize, size_rows, size_cols, raw_enter, raw_restore }
+    from "std/os/tty.bv";
+import { is_ok } from "std/result.bv";
+
+// ── constants ────────────────────────────────────────────────────────────
+
+// stdin is the raw-mode target; stdout is where the sequences go.
+const TTY_STDIN: Int = 0;
+
+// The fallback size when stdin is not a terminal. 24x80 is the traditional
+// default (and what a pty takes before TIOCSWINSZ is set).
+const DEFAULT_ROWS: Int = 24;
+const DEFAULT_COLS: Int = 80;
+
+// ESC — the control-sequence introducer (U+001B, one byte).
+const ESC: String = "\u{1b}";
+
+// ── types ────────────────────────────────────────────────────────────────
+
+// TermSize — a terminal's dimensions in character cells. Always positive.
+struct TermSize {
+    rows: Int;
+    cols: Int;
+};
+
+// ── tty detection + size ─────────────────────────────────────────────────
+
+// is_tty — is stdin a terminal?
+defn is_tty() [true][term == true || term == false] -> Bool {
+    term isatty(TTY_STDIN);
+};
+
+// size — the stdin terminal's size, or DEFAULT_ROWS x DEFAULT_COLS when stdin
+// is not a terminal (a pipe, a file, a test harness). Total: it never fails and
+// always returns a positive size.
+defn size() [true][term.rows > 0 && term.cols > 0] -> TermSize {
+    when isatty(TTY_STDIN) {
+        let ws: Int = winsize(TTY_STDIN);
+        when ws >= 0 {
+            let r: Int = size_rows(ws);
+            let c: Int = size_cols(ws);
+            when r > 0 && c > 0 {
+                term TermSize { rows: r, cols: c };
+            };
+        };
+    };
+    term TermSize { rows: DEFAULT_ROWS, cols: DEFAULT_COLS };
+};
+
+// rows — size().rows, for callers that only need the height.
+defn rows() [true][term > 0] -> Int {
+    let s: TermSize = size();
+    term s.rows;
+};
+
+// cols — size().cols, for callers that only need the width.
+defn cols() [true][term > 0] -> Int {
+    let s: TermSize = size();
+    term s.cols;
+};
+
+// ── raw mode ─────────────────────────────────────────────────────────────
+
+// enter_raw — put stdin in raw mode and return an opaque handle to the saved
+// terminal state. On a non-tty, or if the terminal refuses, this is a no-op
+// that returns 0 (identical to the "nothing to restore" handle). Always pair
+// with `defer { restore_raw(saved); };`.
+defn enter_raw() [true][term >= 0] -> Int {
+    when !isatty(TTY_STDIN) {
+        term 0;
+    };
+    let saved: Int = raw_enter(TTY_STDIN);
+    when saved < 0 {
+        term 0;
+    };
+    term saved;
+};
+
+// restore_raw — restore the state captured by enter_raw and release the handle.
+// A handle of 0 (non-tty, or a failed enter) is a no-op, so an unconditional
+// `defer { restore_raw(saved); };` is always correct.
+defn restore_raw(saved: Int) -> Void {
+    when saved > 0 {
+        let r: Result<Int, Int> = raw_restore(TTY_STDIN, saved);
+    };
+    term;
+};
+
+// ── ANSI / ECMA-48 sequences ─────────────────────────────────────────────
+// The exact bytes a terminal interprets. Every return is a pure literal (SGR
+// parameters are interpolated), so a golden test can pin them.
+
+// clear_screen — erase the display and home the cursor (CSI 2J, CSI H).
+defn clear_screen() [true][term::Length == 7] -> String {
+    term ESC + "[2J" + ESC + "[H";
+};
+
+// home — move the cursor to the top-left cell (CSI H).
+defn home() [true][term::Length == 3] -> String {
+    term ESC + "[H";
+};
+
+// clear_line — erase the whole current line (CSI 2K).
+defn clear_line() [true][term::Length == 4] -> String {
+    term ESC + "[2K";
+};
+
+// erase_to_end — erase from the cursor to the end of the line (CSI K).
+defn erase_to_end() [true][term::Length == 3] -> String {
+    term ESC + "[K";
+};
+
+// move_to — move the cursor to 1-based (row, col) (CSI row;col H).
+defn move_to(row: Int, col: Int) [row >= 1 && col >= 1][term::Length >= 6] -> String {
+    term ESC + "[" + (row as String) + ";" + (col as String) + "H";
+};
+
+// cursor_up — move the cursor up `n` lines (CSI nA). n < 1 emits nothing (a
+// no-op move is "" so callers can concatenate unconditionally).
+defn cursor_up(n: Int) [true][term::Length >= 0] -> String {
+    when n < 1 {
+        term "";
+    };
+    term ESC + "[" + (n as String) + "A";
+};
+
+// bold — SGR 1 (increased intensity).
+defn bold() [true][term::Length == 4] -> String {
+    term ESC + "[1m";
+};
+
+// dim — SGR 2 (decreased intensity).
+defn dim() [true][term::Length == 4] -> String {
+    term ESC + "[2m";
+};
+
+// reset — SGR 0 (clear all attributes).
+defn reset() [true][term::Length == 4] -> String {
+    term ESC + "[0m";
+};

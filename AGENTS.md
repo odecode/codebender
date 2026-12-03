@@ -95,12 +95,32 @@ process is in [docs/workflow.md](docs/workflow.md). The essentials:
 ## Working loop
 
 ```bash
+brievc check tests/tier1/smoke.bv  # FAST inner loop: type-check only (~7 s)
+scripts/test.sh tests/tier1/smoke.bv   # one test (~1 min)
 scripts/build.sh            # compile src/codebender.bv -> build/codebender
 ./build/codebender version        # smoke
-scripts/test.sh             # all tests
-scripts/test.sh tests/tier1/smoke.bv   # one test
+scripts/test.sh             # all tests (slow: 24 files, minutes)
 scripts/pin-check.sh        # confirm the toolchain matches the pin
 ```
+
+## Test economy — keep the loop fast
+
+The compiler is slow, so the cost is **how often** you compile, not how fast.
+A full `scripts/test.sh` compiles all 24 test files serially (~15+ min under
+load); `scripts/build.sh` is ~2 min; `brievc check <file>` is ~7 s. Do not run
+the heavy commands per edit.
+
+- **Inner loop (every edit):** `brievc check <file>` — type-check only, no
+  codegen or link. Iterate here until it is clean.
+- **Per change:** `scripts/test.sh tests/tier1/<file>.bv` — the one file you
+  changed (~1 min).
+- **Once, immediately before commit:** `scripts/build.sh` (binary smoke) and the
+  full `scripts/test.sh`. Not between edits, and not "just to be safe".
+- A test path compiles **only that file and its imports**; it does not need
+  `scripts/build.sh` first. Rebuilding the whole harness binary mid-iteration is
+  the single biggest time sink.
+- If a full suite is unavoidable, run it with `scripts/test.sh -j` (parallel;
+  see the script) rather than serially.
 
 ## Layout and layering
 
