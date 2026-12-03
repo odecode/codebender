@@ -16,7 +16,8 @@ let extra_rows: List<ModelRow> = [
             edit_cascade: "full",
             window: 128000,
             cache_breakpoints: 2,
-            thinking_budget: 8192
+            thinking_budget: 8192,
+            api_id: "test/extra-model-wire"
         }
     }
 ];
@@ -28,6 +29,7 @@ defn show(label: String, m: ModelMeta) [true][m.window >= 0] -> Void {
     println!(m.window as String);
     println!(m.cache_breakpoints as String);
     println!(m.thinking_budget as String);
+    println!(m.api_id);
     term;
 };
 
@@ -42,6 +44,11 @@ node main [done == false][done == true] {
 
     let added: ModelMeta = lookup_in(extra_rows, "test/extra-model");
     show("added", added);
+
+    // The WIRE id: a row maps the internal id to the provider slug; an unknown
+    // id resolves to itself (a bare provider slug is sent verbatim).
+    println!("wire_known=" + known.api_id);
+    println!("wire_unknown=" + unknown.api_id);
 
     done = true;
     term;

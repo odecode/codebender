@@ -300,10 +300,10 @@ node main [done == false][done == true] {
     // The request is rebuilt from the transcript prefix the loop actually sent;
     // the response is the scripted SSE body exactly.
     let wire: String = lb_read(LB_WIRE);
-    let want0: String = build_chat_request(LB_MODEL,
+    let want0: String = build_chat_request(model_meta(LB_MODEL).api_id,
         messages_to_openai_json([tr.messages[0], tr.messages[1]]),
         tools_to_openai_json(tools));
-    let want1: String = build_chat_request(LB_MODEL,
+    let want1: String = build_chat_request(model_meta(LB_MODEL).api_id,
         messages_to_openai_json([tr.messages[0], tr.messages[1], tr.messages[2], tr.messages[3]]),
         tools_to_openai_json(tools));
     println!("== wire ==");

@@ -17,6 +17,7 @@
 //   dialect        = "str_replace"
 //   edit_cascade   = "exact"
 //   window         = 200000   (UNKNOWN_WINDOW; never guess low)
+//   api_id         = the queried id (no explicit wire id)
 
 // ModelMeta — the conditioning knobs for a single model.
 //
@@ -29,12 +30,17 @@
 //                    (0 = none/unset).
 //   thinking_budget  placeholder: reasoning/thinking token budget
 //                    (0 = off/unset).
+//   api_id           the PROVIDER's model id sent on the wire (the slug, e.g.
+//                    "deepseek/deepseek-v4.1-flash"). The row `id` is the
+//                    harness's internal name (it may carry a routing prefix);
+//                    the two differ. "" means "send the queried id as-is".
 struct ModelMeta {
     dialect: String;
     edit_cascade: String;
     window: Int;
     cache_breakpoints: Int;
     thinking_budget: Int;
+    api_id: String;
 };
 
 // ModelRow — one table entry: a model id and its metadata.
@@ -46,7 +52,8 @@ struct ModelRow {
 // default_meta — the safe fallback for an unknown model id (D4, D8).
 defn default_meta()
     [true]
-    [term.dialect == "str_replace" && term.edit_cascade == "exact" && term.window == 200000]
+    [term.dialect == "str_replace" && term.edit_cascade == "exact" && term.window == 200000
+        && term.api_id == ""]
     -> ModelMeta
 {
     term ModelMeta {
@@ -54,7 +61,8 @@ defn default_meta()
         edit_cascade: "exact",
         window: 200000,
         cache_breakpoints: 0,
-        thinking_budget: 0
+        thinking_budget: 0,
+        api_id: ""
     };
 };
 
@@ -68,7 +76,8 @@ let model_table: List<ModelRow> = [
             edit_cascade: "exact",
             window: 200000,
             cache_breakpoints: 0,
-            thinking_budget: 0
+            thinking_budget: 0,
+            api_id: "deepseek/deepseek-v4.1-flash"
         }
     }
 ];
@@ -100,11 +109,26 @@ defn lookup_in(table: List<ModelRow>, id: String)
 };
 
 // model_meta — the metadata for `id`, from the maintained `model_table`;
-// safe defaults when the id is not present (D4, D8).
+// safe defaults when the id is not present (D4, D8). The returned `api_id` is
+// the provider's WIRE id: a row may set it explicitly (the internal `id` and
+// the wire slug differ, e.g. `openrouter/deepseek/deepseek-v4.1-flash` ->
+// `deepseek/deepseek-v4.1-flash`); when it is "" the queried `id` is used
+// as-is, so a caller that passes a bare provider slug gets it sent verbatim.
 defn model_meta(id: String)
     [true]
     [term.dialect != ""]
     -> ModelMeta
 {
-    term lookup_in(model_table, id);
+    let m: ModelMeta = lookup_in(model_table, id);
+    when m.api_id::Length == 0 {
+        term ModelMeta {
+            dialect: m.dialect,
+            edit_cascade: m.edit_cascade,
+            window: m.window,
+            cache_breakpoints: m.cache_breakpoints,
+            thinking_budget: m.thinking_budget,
+            api_id: id
+        };
+    };
+    term m;
 };
