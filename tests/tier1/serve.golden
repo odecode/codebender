@@ -1,0 +1,25 @@
+== parse ==
+serve_parse_ok=true sub=serve session=/tmp/cb-serve-parsed.jsonl scripted=in-memory
+== serve text ==
+{"type":"assistant_delta","text":"Hel"}
+{"type":"assistant_delta","text":"lo, "}
+{"type":"assistant_delta","text":"world!"}
+{"type":"turn_end","reason":"stop","tokens":{"in":11,"out":7}}
+serve ok=true turns=1 events=4
+serve_matches_run=true bytes=187
+== serve tool ==
+{"type":"tool_call","id":"call_r","name":"read","args":{"path":"AGENTS.md"}}
+{"type":"tool_result","id":"call_r","ok":true,"output":"ok: read 64 of 64 bytes\u000a# Loop fixture rules\u000a\u000aOnly edit the target file the user names.\u000a"}
+{"type":"assistant_delta","text":"Read the fixture."}
+{"type":"turn_end","reason":"stop","tokens":{"in":20,"out":5}}
+serve_tool ok=true turns=1 events=4
+== serve error ==
+{"type":"error","message":"scripted model exhausted"}
+{"type":"turn_end","reason":"error","tokens":{"in":0,"out":0}}
+serve_error ok=false turns=1 events=2
+== serve multi ==
+{"type":"assistant_delta","text":"first reply"}
+{"type":"turn_end","reason":"stop","tokens":{"in":3,"out":1}}
+{"type":"assistant_delta","text":"second reply"}
+{"type":"turn_end","reason":"stop","tokens":{"in":4,"out":2}}
+serve_multi ok=true turns=2 messages=5 events=4

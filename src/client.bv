@@ -390,8 +390,9 @@ defn parse_run_args(args: List<String>, i: Int, sub: String, prompt: String,
 };
 
 // parse_args — parse a subcommand invocation against `defaults`. `args` must
-// begin with the subcommand (`run` or `chat`); anything else is an Err. `cwd`
-// is not a flag: it is taken from `defaults` (the process working directory).
+// begin with the subcommand (`run`, `chat` or `serve`); anything else is an
+// Err. `cwd` is not a flag: it is taken from `defaults` (the process working
+// directory).
 defn parse_args(args: List<String>, defaults: ClientDefaults)
     [true]
     [is_ok(term) || is_err(term)]
@@ -401,7 +402,7 @@ defn parse_args(args: List<String>, defaults: ClientDefaults)
         term Err("no subcommand");
     };
     let sub: String = args[0];
-    when sub != "run" && sub != "chat" {
+    when sub != "run" && sub != "chat" && sub != "serve" {
         term Err("unknown subcommand: " + sub);
     };
     let pr: Result<ClientRequest, String> = parse_run_args(args, 1, sub, "", false,
@@ -560,4 +561,98 @@ defn chat_lines(req: ClientRequest, source: ModelSource, bodies: List<String>,
     -> ChatResult
 {
     term chat_lines_at(req, source, bodies, lines, 0, 0, [], []);
+};
+
+// ── a serve session (issue #52) ──────────────────────────────────────────
+//
+// `serve` is the JSONL event protocol over stdio. Each stdin line is one user
+// turn, driven through the pull/step API (#49) so deltas stream the moment the
+// model emits them: the loop is pulled with `turn_next` and each step's events
+// are written with `emit_event` — the identity on `event_line` — so the stdout
+// stream is exactly what `run --json` emits for the same turn, one JSON object
+// per line, emitted as each step arrives rather than held until the turn
+// settles.
+//
+// A blank stdin line is SKIPPED: it is not a turn (there is no empty user
+// message). A failed turn emits `Event.ErrorEvent` followed by a `turn_end`
+// with reason "error" (both already JSONL), then the session stops with
+// `ok=false` — the stream stays well-formed, every line a complete event.
+
+// ServeTurn — one turn driven to settlement: the events it produced (in order)
+// and its final step state (for `ok`, the transcript, and the step count).
+struct ServeTurn {
+    events: List<Event>;
+    state: TurnState;
+};
+
+// emit_step — write every event of one step to stdout as a JSONL record, the
+// moment the step produces it. No contract: the only effect is a stdout write
+// (protocol.bv's `emit_event`), which the prover cannot observe.
+defn emit_step(evs: List<Event>) -> Void {
+    foreach i in 0..evs.Count#() {
+        emit_event(evs[i]);
+    };
+    term;
+};
+
+// serve_turn — pull `turn_next` until the turn settles, emitting each step's
+// events as they are produced and folding them into `acc`.
+defn serve_turn(st: TurnState, acc: List<Event>)
+    [true][term.state.steps >= st.steps]
+    -> ServeTurn
+{
+    when st.done { term ServeTurn { events: acc, state: st }; };
+    let step: TurnStep = turn_next(st);
+    emit_step(step.events);
+    term serve_turn(step.state, append_events(acc, step.events));
+};
+
+// serve_lines_at — run one turn per non-empty stdin line from `lines[i..n)`,
+// emitting each event as it arrives. `consumed` is how many scripted bodies
+// earlier turns used (a scripted source is re-indexed from 0 per turn, so the
+// consumed prefix is dropped); `turns` counts turns actually run. A failed turn
+// stops the session with `ok=false`; its error events are already on stdout.
+defn serve_lines_at(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                    lines: List<String>, i: Int, consumed: Int, turns: Int,
+                    history: List<Message>, events: List<Event>)
+    [i >= 0 && consumed >= 0 && turns >= 0
+        && req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0]
+    -> ChatResult
+{
+    when i >= lines.Count#() {
+        term ChatResult { ok: true, messages: history, events: events, turns: turns };
+    };
+    let line: String = lines[i];
+    when line::Length == 0 {
+        term serve_lines_at(req, source, bodies, lines, i + 1, consumed, turns,
+            history, events);
+    };
+    // The scripted cursor is per-source; a live source ignores it.
+    let turn_src: ModelSource = source;
+    when req.scripted_path != "" {
+        turn_src = ModelSource.Scripted(slice_from(bodies, consumed));
+    };
+    let cfg: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
+        turn_src, req.session_path, req.wire_path, req.max_steps);
+    let st: TurnState = turn_begin(cfg, history, line);
+    let sr: ServeTurn = serve_turn(st, []);
+    let evs2: List<Event> = append_events(events, sr.events);
+    when sr.state.ok == false {
+        term ChatResult { ok: false, messages: sr.state.messages, events: evs2,
+            turns: turns + 1 };
+    };
+    term serve_lines_at(req, source, bodies, lines, i + 1, consumed + sr.state.steps,
+        turns + 1, sr.state.messages, evs2);
+};
+
+// serve_lines — the whole serve session: one turn per non-empty stdin line, in
+// order, streaming each event as it arrives.
+defn serve_lines(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                 lines: List<String>)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0]
+    -> ChatResult
+{
+    term serve_lines_at(req, source, bodies, lines, 0, 0, 0, [], []);
 };

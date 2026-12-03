@@ -6,13 +6,20 @@
 //   argv                            echo raw argv (debug)
 //   run --prompt <text> [--json]     one turn, events as readable text (--json: JSONL)
 //   chat [--json]                    one turn per stdin line
+//   serve [--scripted <path>]        JSONL events over stdio, one turn per stdin line
 //
 // `run` and `chat` are the minimal client (issue #33): they parse their
 // arguments (src/client.bv), drive one turn of the loop (src/agent/loop.bv)
 // against a live model or a scripted source (`--scripted <path>`), and render
 // the resulting protocol events (src/agent/render.bv). The live endpoint is
 // configured by environment (client.bv) and the relay is supervised externally
-// (D9). `serve` is out of scope.
+// (D9).
+//
+// `serve` (issue #52) is the same client as a server: it reads a prompt on each
+// stdin line and streams the turn's protocol events on stdout, one JSON object
+// per line — the exact bytes `render_raw` emits. It drives the turn through the
+// pull/step API (#49) so a front end sees each event as it arrives; a blank
+// stdin line is skipped and EOF ends the loop. `--json` is implied.
 //
 // Sessions (issue #50): `--session <id>` is a bare id (resolved under
 // `$HOME/.codebender/sessions/`) or a path (used verbatim); absent, the id
@@ -35,6 +42,7 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
     when cmd == "argv" { term true; };
     when cmd == "run" { term true; };
     when cmd == "chat" { term true; };
+    when cmd == "serve" { term true; };
     term false;
 };
 
@@ -47,6 +55,7 @@ defn print_help() -> Void {
     println!("  argv       echo raw argv (debug)");
     println!("  run        one turn: run --prompt <text> [--json] [--session <id>] [--model <id>] [--scripted <path>]");
     println!("  chat       interactive: one turn per stdin line [--json] [--session <id>] [--model <id>] [--scripted <path>]");
+    println!("  serve      JSONL events over stdio: one turn per stdin line [--json implied] [--session <id>] [--model <id>] [--scripted <path>]");
     println!("             --session <id>  bare id -> $HOME/.codebender/sessions/<id>.jsonl; a path is used verbatim (default id: default)");
     println!("             --json          emit the raw JSONL event stream (alias: --raw)");
     term;
@@ -225,6 +234,82 @@ defn chat_command() -> Void {
     term;
 };
 
+// serve_error — emit one protocol error event on stdout as a JSONL record and
+// nothing else. Used for a serve startup failure (bad args, unreadable stdin,
+// missing script) so the stream stays well-formed. No contract: the only effect
+// is a stdout write (protocol.bv's `emit_event`).
+defn serve_error(msg: String) -> Void {
+    emit_event(Event.ErrorEvent(msg));
+    term;
+};
+
+// serve_command — the `serve` subcommand (issue #52): the JSONL event protocol
+// over stdio. Parse the same options as `run` through the existing parser, then
+// read stdin lines and stream one turn per non-blank line through the pull/step
+// API (src/client.bv `serve_lines`), so every event is written as it arrives —
+// byte-for-byte what `run --json` emits. EOF ends the loop. A startup failure
+// is emitted as `{"type":"error",...}`.
+defn serve_command() -> Void {
+    let args: List<String> = collect_args();
+    let pr: Result<ClientRequest, String> = parse_args(args, default_client_defaults());
+    when is_err(pr) {
+        serve_error(unwrap_err(pr));
+        term;
+    };
+    let parsed: ClientRequest = unwrap(pr);
+    // Establish `resolve_request_paths`'s precondition (a non-empty session
+    // argument). The parser already rejects the empty case, so this is dead in
+    // practice.
+    when parsed.session_path::Length == 0 {
+        serve_error("--session must be non-empty");
+        term;
+    };
+    let rr: Result<ClientRequest, String> = resolve_request_paths(parsed);
+    when is_err(rr) {
+        serve_error(unwrap_err(rr));
+        term;
+    };
+    let req: ClientRequest = unwrap(rr);
+    // The resolver guarantees these; restating them as guards is how the
+    // contract checker learns the loop's preconditions.
+    when req.max_steps <= 0 {
+        serve_error("--max-steps must be positive");
+        term;
+    };
+    when req.session_path == "" {
+        serve_error("--session must be non-empty");
+        term;
+    };
+    when req.wire_path == "" {
+        serve_error("--wire must be non-empty");
+        term;
+    };
+
+    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let bodies: List<String> = [];
+    when req.scripted_path::Length > 0 {
+        let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
+        when is_err(sr) {
+            serve_error(unwrap_err(sr));
+            term;
+        };
+        bodies = unwrap(sr);
+        source = ModelSource.Scripted(bodies);
+    };
+
+    // `/dev/stdin` is the stdlib's whole-stdin read: each line is one user turn
+    // (a blank line is skipped). A read failure is itself an error event.
+    let linesr: Result<List<String>, Int> = read_lines("/dev/stdin");
+    when is_err(linesr) {
+        serve_error("cannot read stdin (errno " + (unwrap_err(linesr) as String) + ")");
+        term;
+    };
+    let lines: List<String> = unwrap(linesr);
+
+    let _cr: ChatResult = serve_lines(req, source, bodies, lines);
+    term;
+};
+
 node main [done == false][done == true] {
     let cmd: String = entry_cmd();
     when cmd == "version" {
@@ -238,6 +323,9 @@ node main [done == false][done == true] {
     };
     when cmd == "chat" {
         chat_command();
+    };
+    when cmd == "serve" {
+        serve_command();
     };
     when cmd == "help" || is_known(cmd) == false {
         print_help();
