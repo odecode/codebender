@@ -1,0 +1,16 @@
+is_tty=false
+enter_raw=0
+size=24x80
+rows=24
+cols=80
+clear_screen=1b5b324a1b5b48
+home=1b5b48
+clear_line=1b5b324b
+erase_to_end=1b5b4b
+bold=1b5b316d
+dim=1b5b326d
+reset=1b5b306d
+move_to_3_7=1b5b333b3748
+move_to_1_1=1b5b313b3148
+cursor_up_2=1b5b3241
+cursor_up_0_len=0
