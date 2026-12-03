@@ -40,7 +40,14 @@ while [[ $# -gt 0 ]]; do
         -j|--jobs)
             shift || true
             if [[ "${1:-}" =~ ^[0-9]+$ ]]; then jobs="$1"; shift
-            else jobs="$(nproc 2>/dev/null || echo 4)"; fi
+            else
+                # Memory-bounded default: a brievc compile peaks around a few
+                # hundred MB, but the heaviest tests (tui) are much larger and
+                # the box is shared. Cap at min(nproc, 4).
+                n="$(nproc 2>/dev/null || echo 4)"
+                jobs=4
+                [[ "$n" -lt 4 ]] && jobs="$n"
+            fi
             ;;
         -j[0-9]*) jobs="${1#-j}"; shift ;;
         *) args+=("$1"); shift ;;
