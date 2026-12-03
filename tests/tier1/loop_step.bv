@@ -1,0 +1,248 @@
+// loop_step — acceptance for issue #49: the pull/step turn API.
+//
+// The module under test is src/agent/loop.bv. Ticket #49's criteria, all
+// exercised OFFLINE against a *scripted* model (no network, no relay, no key):
+//
+//   1. `turn_begin` / `turn_next` drive a turn one step at a time;
+//   2. `AssistantDelta` events surface BEFORE the turn ends (incremental), not
+//      only in the final step — the whole point of the pull API;
+//   3. a tool call is dispatched in its own step, and its `ToolResult` also
+//      surfaces before the turn ends;
+//   4. `run_turn` (the thin driver over the step API) settles to the same
+//      reason/steps/tokens the old loop produced — the existing golden
+//      (tests/tier1/loop.bv) pins that byte-for-byte;
+//   5. a `.golden` pins the step sequence.
+//
+// The step API is pull, not push: the caller asks for the next step; the loop
+// never calls back (Briev function-typed params are broken: upstream #202).
+//
+// Deterministic and hermetic: the scripted bodies are built in memory, the
+// session/wire artifacts live at fixed /tmp paths and are removed before and
+// after, and no timings or run ids are printed. The fixture root is addressed
+// repo-relative because the test binary runs from the repository root
+// (scripts/test.sh).
+//
+// Fixture: tests/fixtures/loop/repo/AGENTS.md
+import "../../src/agent/loop.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "std/os/fs.bv";
+import "std/result.bv";
+
+const LS_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+const LS_CWD: String = "tests/fixtures/loop/repo";
+const LS_SESSION: String = "/tmp/codebender-loopstep-session.jsonl";
+const LS_WIRE: String = "/tmp/codebender-loopstep-wire.jsonl";
+const LS_SESSION2: String = "/tmp/codebender-loopstep-session-tool.jsonl";
+const LS_WIRE2: String = "/tmp/codebender-loopstep-wire-tool.jsonl";
+
+// ── small helpers ────────────────────────────────────────────────────────
+
+// ls_bool — Bool -> "true"/"false" for the golden lines.
+defn ls_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// ── scripted SSE builders ────────────────────────────────────────────────
+//
+// The same framing the live transport delivers, fed through the SAME
+// incremental assembler path (src/model/stream.bv) the socket uses.
+
+// ls_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn ls_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// ls_text — a content-only delta.
+defn ls_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// ls_tool_open — the FIRST fragment of tool call `index`: id, type, name.
+defn ls_tool_open(index: Int, id: String, name: String)
+    [index >= 0][term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// ls_tool_args — a LATER fragment of tool call `index`: an arguments piece.
+defn ls_tool_args(index: Int, piece: String)
+    [index >= 0][term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// ls_finish — the terminal choice: empty delta, a `finish_reason`.
+defn ls_finish(reason: String) [true][term::Length >= reason::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// ls_usage — an extra chunk carrying token usage and no choice.
+defn ls_usage(uin: Int, uout: Int) [uin >= 0 && uout >= 0][term::Length >= 0] -> String {
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// ls_read_body — one SSE reply that calls `read` (no file mutation).
+defn ls_read_body(path: String) [path::Length > 0][term::Length >= 0] -> String {
+    let args: String = "{\"path\":" + json_quote(path) + "}";
+    term ls_sse(ls_tool_open(0, "call_r", "read"))
+        + ls_sse(ls_tool_args(0, args))
+        + ls_sse(ls_finish("tool_calls"))
+        + ls_sse("[DONE]");
+};
+
+// ls_text_body — one SSE reply that is text-only and stops, with usage.
+defn ls_text_body(msg: String) [true][term::Length >= 0] -> String {
+    term ls_sse(ls_text(msg)) + ls_sse(ls_finish("stop"))
+        + ls_sse(ls_usage(20, 5)) + ls_sse("[DONE]");
+};
+
+// ── event predicates ─────────────────────────────────────────────────────
+
+// ls_is_delta — is `e` an AssistantDelta?
+defn ls_is_delta(e: Event) [true][term == true || term == false] -> Bool {
+    term match e {
+        AssistantDelta(_) => true,
+        _ => false,
+    };
+};
+
+defn ls_has_delta_at(evs: List<Event>, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= evs.Count#() { term false; };
+    when ls_is_delta(evs[i]) { term true; };
+    term ls_has_delta_at(evs, i + 1);
+};
+
+// ls_has_delta — does the event list contain an AssistantDelta?
+defn ls_has_delta(evs: List<Event>) [true][term == true || term == false] -> Bool {
+    term ls_has_delta_at(evs, 0);
+};
+
+// ls_is_tool_result — is `e` a ToolResult?
+defn ls_is_tool_result(e: Event) [true][term == true || term == false] -> Bool {
+    term match e {
+        ToolResult(_, _, _) => true,
+        _ => false,
+    };
+};
+
+defn ls_has_tool_result_at(evs: List<Event>, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= evs.Count#() { term false; };
+    when ls_is_tool_result(evs[i]) { term true; };
+    term ls_has_tool_result_at(evs, i + 1);
+};
+
+// ls_has_tool_result — does the event list contain a ToolResult?
+defn ls_has_tool_result(evs: List<Event>) [true][term == true || term == false] -> Bool {
+    term ls_has_tool_result_at(evs, 0);
+};
+
+// ── the step driver ──────────────────────────────────────────────────────
+
+// Trace — the settled trace of one driven turn: the final state, whether a
+// delta or a tool result surfaced in a step that was NOT yet done, and how many
+// `turn_next` calls it took.
+struct Trace {
+    state: TurnState;
+    incremental: Bool;
+    tool_before_end: Bool;
+    steps: Int;
+};
+
+// ls_print_step — one line per step: the index, whether the turn is done, the
+// event count, then each event as a JSON object. No contract: the only effect
+// is a stdout write (protocol.bv's `emit_event`).
+defn ls_print_step(i: Int, step: TurnStep) -> Void {
+    println!("step" + (i as String) + " done=" + ls_bool(step.done)
+        + " events=" + (step.events.Count#() as String));
+    foreach j in 0..step.events.Count#() {
+        println!("  " + event_to_json(step.events[j]));
+    };
+    term;
+};
+
+// ls_drive — pull `turn_next` until the turn settles, printing each step and
+// recording whether a delta / tool result surfaced before `done`.
+defn ls_drive(st: TurnState, i: Int, seen_delta: Bool, seen_tool: Bool)
+    [i >= 0][term.state.steps >= 0]
+    -> Trace
+{
+    when st.done {
+        term Trace { state: st, incremental: seen_delta, tool_before_end: seen_tool, steps: i };
+    };
+    let step: TurnStep = turn_next(st);
+    ls_print_step(i, step);
+    let now_delta: Bool = seen_delta || ((step.done == false) && ls_has_delta(step.events));
+    let now_tool: Bool = seen_tool || ((step.done == false) && ls_has_tool_result(step.events));
+    term ls_drive(step.state, i + 1, now_delta, now_tool);
+};
+
+// ── pinned stdout (loop_step.golden) ─────────────────────────────────────
+//
+// There is deliberately no interpreter `test` block: `brievc test`'s typed path
+// skips desugar::rewrite_enum_variant_access, so a test block in a file whose
+// closure constructs a qualified imported-enum value — as this file's
+// `ModelSource.Scripted(...)` and `Event.AssistantDelta(...)` are — fails to
+// compile (upstream #207). `brievc build`/`check` are unaffected, so the native
+// golden exercises the step API without it.
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let tools: List<ToolDoc> = registered_tools;
+
+    // ── Scenario A: a text-only reply streams three deltas then stops ──
+    remove_file(LS_SESSION);
+    remove_file(LS_WIRE);
+    let text_body: String = ls_sse(ls_text("Hel")) + ls_sse(ls_text("lo, "))
+        + ls_sse(ls_text("world!")) + ls_sse(ls_finish("stop"))
+        + ls_sse(ls_usage(11, 7)) + ls_sse("[DONE]");
+    let cfg: TurnConfig = make_turn_config(LS_CWD, LS_MODEL, tools,
+        ModelSource.Scripted([text_body]), LS_SESSION, LS_WIRE, default_max_steps());
+    let st: TurnState = turn_begin(cfg, [], "Say hello.");
+    println!("== text steps ==");
+    let tr: Trace = ls_drive(st, 0, false, false);
+    println!("incremental=" + ls_bool(tr.incremental));
+    println!("text_result: ok=" + ls_bool(tr.state.ok) + " reason=" + tr.state.reason
+        + " steps=" + (tr.state.steps as String)
+        + " in=" + (tr.state.tokens_in as String) + " out=" + (tr.state.tokens_out as String));
+
+    // ── Scenario B: a tool call is dispatched in its own step, then a text
+    //    reply streams; both surface before the turn ends ──
+    remove_file(LS_SESSION2);
+    remove_file(LS_WIRE2);
+    let bodies2: List<String> = [ls_read_body("AGENTS.md"), ls_text_body("Read the fixture.")];
+    let cfg2: TurnConfig = make_turn_config(LS_CWD, LS_MODEL, tools,
+        ModelSource.Scripted(bodies2), LS_SESSION2, LS_WIRE2, 4);
+    let st2: TurnState = turn_begin(cfg2, [], "Read the fixture.");
+    println!("== tool steps ==");
+    let tr2: Trace = ls_drive(st2, 0, false, false);
+    println!("tool_result_before_end=" + ls_bool(tr2.tool_before_end));
+    println!("tool_result: ok=" + ls_bool(tr2.state.ok) + " reason=" + tr2.state.reason
+        + " steps=" + (tr2.state.steps as String)
+        + " in=" + (tr2.state.tokens_in as String) + " out=" + (tr2.state.tokens_out as String));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(LS_SESSION);
+    remove_file(LS_WIRE);
+    remove_file(LS_SESSION2);
+    remove_file(LS_WIRE2);
+
+    done = true;
+    term;
+};
