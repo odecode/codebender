@@ -1,0 +1,262 @@
+// serve — acceptance for issue #52: the JSONL event protocol over stdio.
+//
+// The module under test is src/client.bv's serve session (`serve_lines`), the
+// core `codebender serve` (src/codebender.bv `serve_command`) drives. Ticket
+// #52's criteria, all exercised OFFLINE against a *scripted* model (no network,
+// no relay, no key):
+//
+//   1. `serve_lines` streams one turn per stdin line, one JSON object per line,
+//      driven through the #49 pull/step API so events surface as they arrive;
+//   2. the stream is byte-for-byte `run --json` for the same scripted turn
+//      (`render_raw` over the same events);
+//   3. a failed turn emits `{"type":"error",...}` followed by a `turn_end` with
+//      reason "error", and the session stops — the stream stays well-formed;
+//   4. a blank stdin line is skipped (not a turn);
+//   5. `parse_args` accepts `serve`.
+//
+// The `.golden` is the program's stdout: the serve JSONL interleaved with the
+// harness's own summary lines. The fixture is deterministic and hermetic — the
+// scripted bodies are built in memory, the session/wire artifacts live at fixed
+// /tmp paths and are removed before and after, and no timings or run ids are
+// printed. The fixture repo supplies a committed AGENTS.md for the `read` call.
+//
+// There is deliberately no interpreter `test` block: `brievc test`'s typed path
+// skips desugar::rewrite_enum_variant_access, so a test block in a file whose
+// closure constructs a qualified imported-enum value — as this file's
+// `ModelSource.Scripted(...)` and `Event.*` values are — fails to compile
+// (Randozart/briev-lang#207). `brievc build`/`check` are unaffected, so the
+// native golden exercises serve without it.
+//
+// Fixture: tests/fixtures/loop/repo/AGENTS.md
+import "../../src/client.bv";
+import "../../src/agent/render.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "../../src/agent/loop.bv";
+import "std/os/fs.bv";
+import "std/result.bv";
+
+// SV_MODEL — the model id every scripted turn is configured with. It only
+// conditions the system prompt, which the event stream never prints.
+const SV_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+
+// SV_CWD — the fixture repo (holds AGENTS.md, read by the scripted tool call).
+const SV_CWD: String = "tests/fixtures/loop/repo";
+
+const SV_SESSION: String = "/tmp/codebender-serve-session.jsonl";
+const SV_WIRE: String = "/tmp/codebender-serve-wire.jsonl";
+const SV_RUN_SESSION: String = "/tmp/codebender-serve-run-session.jsonl";
+const SV_RUN_WIRE: String = "/tmp/codebender-serve-run-wire.jsonl";
+const SV_TOOL_SESSION: String = "/tmp/codebender-serve-tool-session.jsonl";
+const SV_TOOL_WIRE: String = "/tmp/codebender-serve-tool-wire.jsonl";
+const SV_ERR_SESSION: String = "/tmp/codebender-serve-err-session.jsonl";
+const SV_ERR_WIRE: String = "/tmp/codebender-serve-err-wire.jsonl";
+const SV_MULTI_SESSION: String = "/tmp/codebender-serve-multi-session.jsonl";
+const SV_MULTI_WIRE: String = "/tmp/codebender-serve-multi-wire.jsonl";
+
+// ── scripted SSE builders (the framing src/model/stream.bv settles) ──────
+
+// sv_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn sv_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// sv_text — a content-only delta.
+defn sv_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// sv_tool_open — the FIRST fragment of tool call `index`: id, type, name.
+defn sv_tool_open(index: Int, id: String, name: String)
+    [index >= 0][term::Length >= id::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"id\":" + json_quote(id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(name)
+        + ",\"arguments\":\"\"}}]}}]}";
+};
+
+// sv_tool_args — a LATER fragment of tool call `index`: an arguments piece.
+defn sv_tool_args(index: Int, piece: String)
+    [index >= 0][term::Length >= piece::Length]
+    -> String
+{
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+        + (index as String) + ",\"function\":{\"arguments\":" + json_quote(piece)
+        + "}}]}}]}";
+};
+
+// sv_finish — the terminal choice: empty delta, a `finish_reason`.
+defn sv_finish(reason: String) [true][term::Length >= reason::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// sv_usage — an extra chunk carrying token usage and no choice.
+defn sv_usage(uin: Int, uout: Int) [uin >= 0 && uout >= 0][term::Length >= 0] -> String {
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// sv_read_body — one SSE reply that calls `read` (no file mutation, no usage).
+defn sv_read_body(path: String) [path::Length > 0][term::Length >= 0] -> String {
+    let args: String = "{\"path\":" + json_quote(path) + "}";
+    term sv_sse(sv_tool_open(0, "call_r", "read"))
+        + sv_sse(sv_tool_args(0, args))
+        + sv_sse(sv_finish("tool_calls"))
+        + sv_sse("[DONE]");
+};
+
+// sv_text_body — one SSE reply that is text-only and stops, with usage.
+defn sv_text_body(msg: String, uin: Int, uout: Int)
+    [uin >= 0 && uout >= 0]
+    [term::Length >= msg::Length]
+    -> String
+{
+    term sv_sse(sv_text(msg)) + sv_sse(sv_finish("stop"))
+        + sv_sse(sv_usage(uin, uout)) + sv_sse("[DONE]");
+};
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+// sv_bool — Bool -> "true"/"false" for the golden lines.
+defn sv_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// sv_defaults — the defaults for the serve fixtures. `cwd` is the fixture repo;
+// session/wire are overridden per scenario by `sv_req`.
+defn sv_defaults()
+    [true]
+    [term.max_steps > 0 && term.session_path::Length > 0]
+    -> ClientDefaults
+{
+    term ClientDefaults {
+        cwd: SV_CWD,
+        model_id: SV_MODEL,
+        session_path: SV_SESSION,
+        wire_path: SV_WIRE,
+        max_steps: 8,
+    };
+};
+
+// sv_req — a ClientRequest for a serve/run session. `scripted` is non-empty so
+// the serve loop advances the scripted cursor across turns.
+defn sv_req(sub: String, prompt: String, session: String, wire: String)
+    [session::Length > 0 && wire::Length > 0]
+    [term.max_steps > 0 && term.session_path == session && term.wire_path == wire]
+    -> ClientRequest
+{
+    term ClientRequest {
+        cwd: SV_CWD,
+        subcommand: sub,
+        prompt: prompt,
+        raw: false,
+        session_path: session,
+        wire_path: wire,
+        model_id: SV_MODEL,
+        scripted_path: "in-memory",
+        max_steps: 8,
+    };
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── Scenario 0: the parser accepts `serve` ───────────────────────────
+    let pargs: List<String> = [
+        "serve", "--scripted", "in-memory",
+        "--session", "/tmp/cb-serve-parsed.jsonl", "--model", "m"
+    ];
+    let pr: Result<ClientRequest, String> = parse_args(pargs, sv_defaults());
+    println!("== parse ==");
+    when is_err(pr) {
+        println!("serve_parse_ok=false err=[" + unwrap_err(pr) + "]");
+    };
+    when is_ok(pr) {
+        let r: ClientRequest = unwrap(pr);
+        println!("serve_parse_ok=true sub=" + r.subcommand
+            + " session=" + r.session_path + " scripted=" + r.scripted_path);
+    };
+
+    // ── Scenario 1: a text turn, streamed, and identical to `run --json` ──
+    remove_file(SV_SESSION);
+    remove_file(SV_WIRE);
+    remove_file(SV_RUN_SESSION);
+    remove_file(SV_RUN_WIRE);
+    let text_bodies: List<String> = [
+        sv_sse(sv_text("Hel")) + sv_sse(sv_text("lo, "))
+            + sv_sse(sv_text("world!")) + sv_sse(sv_finish("stop"))
+            + sv_sse(sv_usage(11, 7)) + sv_sse("[DONE]")
+    ];
+    let sreq: ClientRequest = sv_req("serve", "Say hello.", SV_SESSION, SV_WIRE);
+    println!("== serve text ==");
+    let cr: ChatResult = serve_lines(sreq, ModelSource.Scripted(text_bodies), text_bodies,
+        ["Say hello."]);
+    println!("serve ok=" + sv_bool(cr.ok) + " turns=" + (cr.turns as String)
+        + " events=" + (cr.events.Count#() as String));
+
+    // The same turn through `run`: its events must render to the same bytes.
+    let rreq: ClientRequest = sv_req("run", "Say hello.", SV_RUN_SESSION, SV_RUN_WIRE);
+    let tr: TurnResult = run_source(rreq, ModelSource.Scripted(text_bodies));
+    let served: String = render_raw(cr.events);
+    let ran: String = render_raw(tr.events);
+    println!("serve_matches_run=" + sv_bool(served == ran)
+        + " bytes=" + (served::Length as String));
+
+    // ── Scenario 2: a tool call streams its result, then a text turn ─────
+    remove_file(SV_TOOL_SESSION);
+    remove_file(SV_TOOL_WIRE);
+    let tool_bodies: List<String> = [
+        sv_read_body("AGENTS.md"),
+        sv_text_body("Read the fixture.", 20, 5)
+    ];
+    let treq: ClientRequest = sv_req("serve", "Read the fixture.", SV_TOOL_SESSION, SV_TOOL_WIRE);
+    println!("== serve tool ==");
+    let tcr: ChatResult = serve_lines(treq, ModelSource.Scripted(tool_bodies), tool_bodies,
+        ["Read the fixture."]);
+    println!("serve_tool ok=" + sv_bool(tcr.ok) + " turns=" + (tcr.turns as String)
+        + " events=" + (tcr.events.Count#() as String));
+
+    // ── Scenario 3: an exhausted script is an error event, not a crash ───
+    remove_file(SV_ERR_SESSION);
+    remove_file(SV_ERR_WIRE);
+    let err_bodies: List<String> = [];
+    let ereq: ClientRequest = sv_req("serve", "boom", SV_ERR_SESSION, SV_ERR_WIRE);
+    println!("== serve error ==");
+    let ecr: ChatResult = serve_lines(ereq, ModelSource.Scripted(err_bodies), err_bodies,
+        ["boom"]);
+    println!("serve_error ok=" + sv_bool(ecr.ok) + " turns=" + (ecr.turns as String)
+        + " events=" + (ecr.events.Count#() as String));
+
+    // ── Scenario 4: a blank line is skipped; the script cursor advances ──
+    remove_file(SV_MULTI_SESSION);
+    remove_file(SV_MULTI_WIRE);
+    let multi_bodies: List<String> = [
+        sv_text_body("first reply", 3, 1),
+        sv_text_body("second reply", 4, 2)
+    ];
+    let mreq: ClientRequest = sv_req("serve", "", SV_MULTI_SESSION, SV_MULTI_WIRE);
+    println!("== serve multi ==");
+    let mcr: ChatResult = serve_lines(mreq, ModelSource.Scripted(multi_bodies), multi_bodies,
+        ["first line", "", "second line"]);
+    println!("serve_multi ok=" + sv_bool(mcr.ok) + " turns=" + (mcr.turns as String)
+        + " messages=" + (mcr.messages.Count#() as String)
+        + " events=" + (mcr.events.Count#() as String));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(SV_SESSION);
+    remove_file(SV_WIRE);
+    remove_file(SV_RUN_SESSION);
+    remove_file(SV_RUN_WIRE);
+    remove_file(SV_TOOL_SESSION);
+    remove_file(SV_TOOL_WIRE);
+    remove_file(SV_ERR_SESSION);
+    remove_file(SV_ERR_WIRE);
+    remove_file(SV_MULTI_SESSION);
+    remove_file(SV_MULTI_WIRE);
+
+    done = true;
+    term;
+};

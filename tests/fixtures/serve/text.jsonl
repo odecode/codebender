@@ -1,0 +1,1 @@
+"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello from serve.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
