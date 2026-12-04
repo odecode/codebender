@@ -47,14 +47,91 @@ import "./protocol.bv";
 import "./session.bv";
 import "./prompt.bv";
 
+// ── JSON string literals (issue #66) ─────────────────────────────────────
+//
+// `json_quote` (protocol.bv) routes through std/json's `json_stringify` ->
+// `json_encode_text`, which takes a `text[i:i+width]` substring PER CODEPOINT.
+// Those `briev_str_substr`/`briev_bits_to_str` runtime allocations are untracked
+// by the compiler's regions and are not coll backing, so the collection arena
+// cannot reclaim them: re-escaping a growing request body leaked ~100 bytes per
+// input byte per turn and dominated the TUI's ~0.8 MB/turn growth. `req_quote`
+// emits the SAME bytes (pinned by tests/tier1/request.golden and the wire
+// goldens) with O(1) allocations: it sizes one `Alloc#` buffer, writes the
+// `[len][bytes]` String header and the escaped bytes directly through
+// `Store#`, and hands the buffer back as a String. It is the only quote used by
+// this module.
+
+// REQ_HEX — lowercase hex digits for the `\u00XX` escape.
+const REQ_HEX: String = "0123456789abcdef";
+
+// req_quote — a JSON string literal for `s`, quotes included. Byte-for-byte
+// `json_quote`: `"` -> `\"`, `\` -> `\\`, a control byte (< 32) -> `\u00XX`
+// with lowercase hex, everything else copied through (so UTF-8 is preserved
+// byte-for-byte and never split). Two passes and one allocation.
+defn req_quote(s: String) [true][term::Length >= 2] -> String {
+    // Pass 1: the escaped body length, without the surrounding quotes.
+    let body: Int = 0;
+    foreach i in 0..s::Length {
+        let b0: Int = byte_at(s, i);
+        when b0 == 34 || b0 == 92 { body = body + 2; };
+        when b0 < 32 { body = body + 6; };
+        when b0 != 34 && b0 != 92 && b0 >= 32 { body = body + 1; };
+    };
+    let outlen: Int = body + 2;
+    let buf: Int = Alloc#(8 + outlen + 1) as Int;
+    Store#(buf, outlen, 8);
+    Store#(buf + 8, 34, 1);
+    let pos: Int = 1;
+    foreach i in 0..s::Length {
+        let b0: Int = byte_at(s, i);
+        when b0 == 34 {
+            Store#(buf + 8 + pos, 92, 1);
+            Store#(buf + 8 + pos + 1, 34, 1);
+            pos = pos + 2;
+        };
+        when b0 == 92 {
+            Store#(buf + 8 + pos, 92, 1);
+            Store#(buf + 8 + pos + 1, 92, 1);
+            pos = pos + 2;
+        };
+        when b0 < 32 {
+            Store#(buf + 8 + pos, 92, 1);
+            Store#(buf + 8 + pos + 1, 117, 1);            // 'u'
+            Store#(buf + 8 + pos + 2, 48, 1);             // '0'
+            Store#(buf + 8 + pos + 3, 48, 1);             // '0'
+            Store#(buf + 8 + pos + 4, byte_at(REQ_HEX, b0 / 16), 1);
+            Store#(buf + 8 + pos + 5, byte_at(REQ_HEX, b0 % 16), 1);
+            pos = pos + 6;
+        };
+        when b0 != 34 && b0 != 92 && b0 >= 32 {
+            Store#(buf + 8 + pos, b0, 1);
+            pos = pos + 1;
+        };
+    };
+    Store#(buf + 8 + pos, 34, 1);
+    Store#(buf + 8 + pos + 1, 0, 1);
+    term (buf as Data) as String;
+};
+
+// req_finish — copy the builder's bytes into an owned String and release the
+// builder's `Malloc#` buffer. `std/string_builder.bv` has no destructor and its
+// `to_string` leaves the buffer live, so every builder in the per-turn request
+// path leaked its final capacity; the model-call path is an escape barrier, so
+// nothing else reclaims it. The copy is made first, so freeing is safe.
+defn req_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
+    let s: String = builder_string(sb);
+    Free#(sb.ptr as Ptr<Bit<8>>);
+    term s;
+};
+
 // ── messages ─────────────────────────────────────────────────────────────
 
 // req_call_obj — one assistant tool call in the request shape. `arguments` is
 // the verbatim `args` JSON embedded as a JSON *string* (rule 1 above).
 defn req_call_obj(c: ToolCall) [true][term::Length >= 2] -> String {
-    term "{\"id\":" + json_quote(c.id)
-        + ",\"type\":\"function\",\"function\":{\"name\":" + json_quote(c.name)
-        + ",\"arguments\":" + json_quote(c.args) + "}}";
+    term "{\"id\":" + req_quote(c.id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + req_quote(c.name)
+        + ",\"arguments\":" + req_quote(c.args) + "}}";
 };
 
 // req_calls_json_at — fold `calls[i..n)` into `sb`, comma-separated.
@@ -62,7 +139,7 @@ defn req_calls_json_at(calls: List<ToolCall>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= calls.Count#() { term builder_string(sb); };
+    when i >= calls.Count#() { term req_finish(sb); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, req_call_obj(calls[i]));
     term req_calls_json_at(calls, i + 1, sb);
@@ -78,7 +155,7 @@ defn req_calls_json(calls: List<ToolCall>) [true][term::Length >= 0] -> String {
 // non-empty; a text-only assistant omits it, which is the canonical provider
 // shape (an empty array is not required and is rejected by some providers).
 defn req_assistant_obj(m: Message) [true][term::Length >= 2] -> String {
-    let base: String = "{\"role\":\"assistant\",\"content\":" + json_quote(m.text);
+    let base: String = "{\"role\":\"assistant\",\"content\":" + req_quote(m.text);
     when m.tool_calls.Count#() == 0 { term base + "}"; };
     term base + ",\"tool_calls\":[" + req_calls_json(m.tool_calls) + "]}";
 };
@@ -86,11 +163,11 @@ defn req_assistant_obj(m: Message) [true][term::Length >= 2] -> String {
 // req_msg_obj — one transcript message as one request object.
 defn req_msg_obj(m: Message) [true][term::Length >= 2] -> String {
     term match m.role {
-        Role.System => "{\"role\":\"system\",\"content\":" + json_quote(m.text) + "}",
-        Role.User => "{\"role\":\"user\",\"content\":" + json_quote(m.text) + "}",
+        Role.System => "{\"role\":\"system\",\"content\":" + req_quote(m.text) + "}",
+        Role.User => "{\"role\":\"user\",\"content\":" + req_quote(m.text) + "}",
         Role.Assistant => req_assistant_obj(m),
-        Role.Tool => "{\"role\":\"tool\",\"tool_call_id\":" + json_quote(m.tool_call_id)
-            + ",\"content\":" + json_quote(m.text) + "}",
+        Role.Tool => "{\"role\":\"tool\",\"tool_call_id\":" + req_quote(m.tool_call_id)
+            + ",\"content\":" + req_quote(m.text) + "}",
     };
 };
 
@@ -99,7 +176,7 @@ defn messages_to_openai_json_at(ms: List<Message>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= ms.Count#() { term builder_string(sb); };
+    when i >= ms.Count#() { term req_finish(sb); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, req_msg_obj(ms[i]));
     term messages_to_openai_json_at(ms, i + 1, sb);
@@ -160,8 +237,8 @@ defn tool_parameters(name: String) [true][term::Length >= 2] -> String {
 
 // tool_obj — one registered tool in the request `tools` shape.
 defn tool_obj(t: ToolDoc) [true][term::Length >= 2] -> String {
-    term "{\"type\":\"function\",\"function\":{\"name\":" + json_quote(t.name)
-        + ",\"description\":" + json_quote(t.summary)
+    term "{\"type\":\"function\",\"function\":{\"name\":" + req_quote(t.name)
+        + ",\"description\":" + req_quote(t.summary)
         + ",\"parameters\":" + tool_parameters(t.name) + "}}";
 };
 
@@ -170,7 +247,7 @@ defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= tools.Count#() { term builder_string(sb); };
+    when i >= tools.Count#() { term req_finish(sb); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, tool_obj(tools[i]));
     term tools_to_openai_json_at(tools, i + 1, sb);

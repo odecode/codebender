@@ -1,0 +1,69 @@
+# 2026-12-04 — TUI memory: bounding the per-turn transients (#66)
+
+## What was measured
+
+Scripted TUI probe (`~0.84 MB/turn` reported in the ticket):
+
+```
+timeout 250 python3 /tmp/opencode/mem_tui.py <out>/codebender 20 go
+```
+
+| build | idle | after 20 turns | per turn |
+|---|---|---|---|
+| `main` (pre-#66) | 2.3 MB | 18.9 MB | ~0.83 MB |
+| this change | 2.3 MB | 4.3 MB | ~0.10 MB |
+
+Repeated twice; idle and after-20 vary by <0.1 MB. Session state after the run
+is intact (41 valid JSONL records: system + 20 user + 20 assistant). The
+`tests/tier1/tui_arena.bv` golden drives 40 scripted turns over a growing
+transcript and pins the whole transcript byte-for-byte; it passes.
+
+Valgrind "definitely lost" on a 3-turn scripted run went from 481 KB to
+~265 KB (and the per-turn rate from ~160 KB to ~88 KB).
+
+## Mechanism (why the arena alone did not fix it)
+
+The TUI's transient storage is not collection backing only. The leaks were:
+
+1. `tui_wrap` built every display line with `cur = cur + s[i:i+1]` — one
+   growing String plus a one-byte substring per input byte. Now one
+   `s[start:end]` per display line (`tui.bv`), and `tui_window` materializes
+   only the visible pane (`tui_wrap_slice`/`tui_window_from`) instead of the
+   whole transcript.
+2. `json_quote` (`protocol.bv`, `openai.bv`) and the request/wire builders
+   (`request.bv`, `stream_live.bv`, `loop.bv`) ran through
+   `std/json.json_encode_text`, which takes a `text[i:i+width]` substring per
+   codepoint, and `std/string_builder.bv`, which has no destructor. The
+   model-call path is an escape barrier, so none of it is region-reclaimed.
+   `json_quote`/`req_quote` now write one sized `Alloc#` buffer directly;
+   every builder used in the path frees its `Malloc#` buffer
+   (`req_finish`/`prompt_finish`/`stream_finish`); `build_stream_request` and
+   `append_wire` use a builder instead of growing `+` copies.
+3. The system prompt and tool catalogue were rebuilt (and AGENTS.md re-read)
+   every turn; `with_source` now reuses the config's assembled prompt.
+
+The collection arena (`std/coll_arena.bv`) is still opened around the frame
+build in `tui_draw`; it reclaims collection backing, which is all it can
+reclaim (it intercepts `coll_alloc` only, not the String/runtime allocations
+above). Measured A/B: the arena alone left the per-frame leak unchanged.
+
+## What remains
+
+The residual ~0.1 MB/turn is dominated by the **stdlib JSON parser**, which
+still allocates a `StringBuilder` (never freed) plus a substring per string
+token while parsing each model response; that is the compiler/stdlib
+limitation recorded upstream as `Randozart/briev-lang#220`, not something the
+harness can reclaim. The request body is also necessarily rebuilt each turn
+for the D3 wire log. Further reduction needs the upstream parser fix (or a
+stdlib builder destructor), not harness edits.
+
+## Acceptance commands
+
+```
+BRIEVC=/tmp/opencode/compiler-stable/target/release/brievc \
+BRIEV_STDLIB_PATH=/tmp/opencode/compiler-stable/lib scripts/build.sh /tmp/opencode/c66h
+timeout 250 python3 /tmp/opencode/mem_tui.py /tmp/opencode/c66h/codebender 20 go
+scripts/test.sh tests/tier1/tui.bv          # golden TUI bytes unchanged
+scripts/test.sh tests/tier1/tui_arena.bv    # long-lived state across 40 turns
+scripts/test.sh -j                          # full suite, green
+```

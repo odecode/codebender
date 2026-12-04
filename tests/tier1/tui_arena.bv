@@ -1,0 +1,85 @@
+// tui_arena — issue #66: the transient render arena must never eat long-lived
+// state.
+//
+// `tui_draw` opens the request-scoped collection arena around the frame build
+// and calls `coll_arena_end` before returning. The arena reset rewinds the
+// bump pointer, so a bug that let a long-lived collection (the transcript
+// `blocks`, `pending`, `input`) be allocated while the arena was active would
+// come back corrupted on the next frame. This test drives MANY frames over a
+// transcript that grows every "turn" and pins the transcript at the end: the
+// exact bytes prove the arena reset never reused storage the transcript owned.
+//
+// It deliberately builds state with the pure event handlers (`tui_user`,
+// `tui_on_delta`, `tui_on_turn_end`) rather than the turn loop, so it needs no
+// model, session files, or network — the point is the arena/state interaction,
+// not the loop. The frames printed by `tui_draw` (plain renderer, no ANSI) are
+// pinned in tui_arena.golden alongside the transcript fingerprint.
+import "../../src/agent/tui.bv";
+import "std/io.bv";
+
+const TA_COLS: Int = 40;
+const TA_ROWS: Int = 6;
+
+// TA_TURNS — enough turns that each frame re-wraps a transcript far larger than
+// the first, so a stale arena read would be visible.
+const TA_TURNS: Int = 40;
+
+// ta_join_at — join `blocks[i..n)` with '|' into `acc`.
+defn ta_join_at(blocks: List<String>, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= blocks.Count#() { term acc; };
+    let sep: String = "";
+    when i > 0 { sep = "|"; };
+    term ta_join_at(blocks, i + 1, acc + sep + blocks[i]);
+};
+
+// ta_join — the whole transcript, '|'-joined.
+defn ta_join(blocks: List<String>) [true][term::Length >= 0] -> String {
+    term ta_join_at(blocks, 0, "");
+};
+
+// ta_bool — Bool -> "true"/"false" for the golden lines.
+defn ta_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// ta_drive — one "turn" per step: grow the transcript and draw a frame. The
+// draw opens/closes the arena; the next turn's transcript growth (outside the
+// arena) must survive.
+defn ta_drive(st: TuiState, n: Int) [n >= 0][true] -> Void {
+    foreach i in 0..n {
+        tui_user(st, "u" + (i as String));
+        tui_on_delta(st, "a" + (i as String));
+        tui_on_turn_end(st, "stop", i, i * 2);
+        tui_draw(st, TA_COLS, TA_ROWS, false);
+    };
+    term;
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let st: TuiState = tui_new("test/model", "test-session");
+    ta_drive(st, TA_TURNS);
+    // Three blocks per turn (user, assistant, turn_end), in order.
+    println!("blocks=" + (st.blocks.Count#() as String));
+    println!("expected=" + ((3 * TA_TURNS) as String));
+    println!("pending_empty=" + ta_bool(st.pending::Length == 0));
+    println!("transcript_len=" + (ta_join(st.blocks)::Length as String));
+    println!("transcript=" + ta_join(st.blocks));
+    println!("status=" + st.status);
+
+    // A second pass over a fresh state with a different transcript length, so
+    // the arena block grows and the first state's bytes are re-checked.
+    let st2: TuiState = tui_new("test/model", "test-session-2");
+    tui_user(st2, "only");
+    tui_draw(st2, TA_COLS, TA_ROWS, false);
+    println!("st2_blocks=" + (st2.blocks.Count#() as String));
+    println!("st2_transcript=" + ta_join(st2.blocks));
+
+    done = true;
+    term;
+};

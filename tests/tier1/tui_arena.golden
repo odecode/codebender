@@ -1,0 +1,213 @@
+[user] u0
+[assistant] a0
+[turn_end] stop in=0 out=0
+
+
+[idle] model=test/model steps=0 in=0 out[assistant] a0
+[turn_end] stop in=0 out=0
+[user] u1
+[assistant] a1
+[turn_end] stop in=1 out=2
+[idle] model=test/model steps=0 in=1 out[assistant] a1
+[turn_end] stop in=1 out=2
+[user] u2
+[assistant] a2
+[turn_end] stop in=2 out=4
+[idle] model=test/model steps=0 in=2 out[assistant] a2
+[turn_end] stop in=2 out=4
+[user] u3
+[assistant] a3
+[turn_end] stop in=3 out=6
+[idle] model=test/model steps=0 in=3 out[assistant] a3
+[turn_end] stop in=3 out=6
+[user] u4
+[assistant] a4
+[turn_end] stop in=4 out=8
+[idle] model=test/model steps=0 in=4 out[assistant] a4
+[turn_end] stop in=4 out=8
+[user] u5
+[assistant] a5
+[turn_end] stop in=5 out=10
+[idle] model=test/model steps=0 in=5 out[assistant] a5
+[turn_end] stop in=5 out=10
+[user] u6
+[assistant] a6
+[turn_end] stop in=6 out=12
+[idle] model=test/model steps=0 in=6 out[assistant] a6
+[turn_end] stop in=6 out=12
+[user] u7
+[assistant] a7
+[turn_end] stop in=7 out=14
+[idle] model=test/model steps=0 in=7 out[assistant] a7
+[turn_end] stop in=7 out=14
+[user] u8
+[assistant] a8
+[turn_end] stop in=8 out=16
+[idle] model=test/model steps=0 in=8 out[assistant] a8
+[turn_end] stop in=8 out=16
+[user] u9
+[assistant] a9
+[turn_end] stop in=9 out=18
+[idle] model=test/model steps=0 in=9 out[assistant] a9
+[turn_end] stop in=9 out=18
+[user] u10
+[assistant] a10
+[turn_end] stop in=10 out=20
+[idle] model=test/model steps=0 in=10 ou[assistant] a10
+[turn_end] stop in=10 out=20
+[user] u11
+[assistant] a11
+[turn_end] stop in=11 out=22
+[idle] model=test/model steps=0 in=11 ou[assistant] a11
+[turn_end] stop in=11 out=22
+[user] u12
+[assistant] a12
+[turn_end] stop in=12 out=24
+[idle] model=test/model steps=0 in=12 ou[assistant] a12
+[turn_end] stop in=12 out=24
+[user] u13
+[assistant] a13
+[turn_end] stop in=13 out=26
+[idle] model=test/model steps=0 in=13 ou[assistant] a13
+[turn_end] stop in=13 out=26
+[user] u14
+[assistant] a14
+[turn_end] stop in=14 out=28
+[idle] model=test/model steps=0 in=14 ou[assistant] a14
+[turn_end] stop in=14 out=28
+[user] u15
+[assistant] a15
+[turn_end] stop in=15 out=30
+[idle] model=test/model steps=0 in=15 ou[assistant] a15
+[turn_end] stop in=15 out=30
+[user] u16
+[assistant] a16
+[turn_end] stop in=16 out=32
+[idle] model=test/model steps=0 in=16 ou[assistant] a16
+[turn_end] stop in=16 out=32
+[user] u17
+[assistant] a17
+[turn_end] stop in=17 out=34
+[idle] model=test/model steps=0 in=17 ou[assistant] a17
+[turn_end] stop in=17 out=34
+[user] u18
+[assistant] a18
+[turn_end] stop in=18 out=36
+[idle] model=test/model steps=0 in=18 ou[assistant] a18
+[turn_end] stop in=18 out=36
+[user] u19
+[assistant] a19
+[turn_end] stop in=19 out=38
+[idle] model=test/model steps=0 in=19 ou[assistant] a19
+[turn_end] stop in=19 out=38
+[user] u20
+[assistant] a20
+[turn_end] stop in=20 out=40
+[idle] model=test/model steps=0 in=20 ou[assistant] a20
+[turn_end] stop in=20 out=40
+[user] u21
+[assistant] a21
+[turn_end] stop in=21 out=42
+[idle] model=test/model steps=0 in=21 ou[assistant] a21
+[turn_end] stop in=21 out=42
+[user] u22
+[assistant] a22
+[turn_end] stop in=22 out=44
+[idle] model=test/model steps=0 in=22 ou[assistant] a22
+[turn_end] stop in=22 out=44
+[user] u23
+[assistant] a23
+[turn_end] stop in=23 out=46
+[idle] model=test/model steps=0 in=23 ou[assistant] a23
+[turn_end] stop in=23 out=46
+[user] u24
+[assistant] a24
+[turn_end] stop in=24 out=48
+[idle] model=test/model steps=0 in=24 ou[assistant] a24
+[turn_end] stop in=24 out=48
+[user] u25
+[assistant] a25
+[turn_end] stop in=25 out=50
+[idle] model=test/model steps=0 in=25 ou[assistant] a25
+[turn_end] stop in=25 out=50
+[user] u26
+[assistant] a26
+[turn_end] stop in=26 out=52
+[idle] model=test/model steps=0 in=26 ou[assistant] a26
+[turn_end] stop in=26 out=52
+[user] u27
+[assistant] a27
+[turn_end] stop in=27 out=54
+[idle] model=test/model steps=0 in=27 ou[assistant] a27
+[turn_end] stop in=27 out=54
+[user] u28
+[assistant] a28
+[turn_end] stop in=28 out=56
+[idle] model=test/model steps=0 in=28 ou[assistant] a28
+[turn_end] stop in=28 out=56
+[user] u29
+[assistant] a29
+[turn_end] stop in=29 out=58
+[idle] model=test/model steps=0 in=29 ou[assistant] a29
+[turn_end] stop in=29 out=58
+[user] u30
+[assistant] a30
+[turn_end] stop in=30 out=60
+[idle] model=test/model steps=0 in=30 ou[assistant] a30
+[turn_end] stop in=30 out=60
+[user] u31
+[assistant] a31
+[turn_end] stop in=31 out=62
+[idle] model=test/model steps=0 in=31 ou[assistant] a31
+[turn_end] stop in=31 out=62
+[user] u32
+[assistant] a32
+[turn_end] stop in=32 out=64
+[idle] model=test/model steps=0 in=32 ou[assistant] a32
+[turn_end] stop in=32 out=64
+[user] u33
+[assistant] a33
+[turn_end] stop in=33 out=66
+[idle] model=test/model steps=0 in=33 ou[assistant] a33
+[turn_end] stop in=33 out=66
+[user] u34
+[assistant] a34
+[turn_end] stop in=34 out=68
+[idle] model=test/model steps=0 in=34 ou[assistant] a34
+[turn_end] stop in=34 out=68
+[user] u35
+[assistant] a35
+[turn_end] stop in=35 out=70
+[idle] model=test/model steps=0 in=35 ou[assistant] a35
+[turn_end] stop in=35 out=70
+[user] u36
+[assistant] a36
+[turn_end] stop in=36 out=72
+[idle] model=test/model steps=0 in=36 ou[assistant] a36
+[turn_end] stop in=36 out=72
+[user] u37
+[assistant] a37
+[turn_end] stop in=37 out=74
+[idle] model=test/model steps=0 in=37 ou[assistant] a37
+[turn_end] stop in=37 out=74
+[user] u38
+[assistant] a38
+[turn_end] stop in=38 out=76
+[idle] model=test/model steps=0 in=38 ou[assistant] a38
+[turn_end] stop in=38 out=76
+[user] u39
+[assistant] a39
+[turn_end] stop in=39 out=78
+[idle] model=test/model steps=0 in=39 oublocks=120
+expected=120
+pending_empty=true
+transcript_len=2204
+transcript=[user] u0|[assistant] a0|[turn_end] stop in=0 out=0|[user] u1|[assistant] a1|[turn_end] stop in=1 out=2|[user] u2|[assistant] a2|[turn_end] stop in=2 out=4|[user] u3|[assistant] a3|[turn_end] stop in=3 out=6|[user] u4|[assistant] a4|[turn_end] stop in=4 out=8|[user] u5|[assistant] a5|[turn_end] stop in=5 out=10|[user] u6|[assistant] a6|[turn_end] stop in=6 out=12|[user] u7|[assistant] a7|[turn_end] stop in=7 out=14|[user] u8|[assistant] a8|[turn_end] stop in=8 out=16|[user] u9|[assistant] a9|[turn_end] stop in=9 out=18|[user] u10|[assistant] a10|[turn_end] stop in=10 out=20|[user] u11|[assistant] a11|[turn_end] stop in=11 out=22|[user] u12|[assistant] a12|[turn_end] stop in=12 out=24|[user] u13|[assistant] a13|[turn_end] stop in=13 out=26|[user] u14|[assistant] a14|[turn_end] stop in=14 out=28|[user] u15|[assistant] a15|[turn_end] stop in=15 out=30|[user] u16|[assistant] a16|[turn_end] stop in=16 out=32|[user] u17|[assistant] a17|[turn_end] stop in=17 out=34|[user] u18|[assistant] a18|[turn_end] stop in=18 out=36|[user] u19|[assistant] a19|[turn_end] stop in=19 out=38|[user] u20|[assistant] a20|[turn_end] stop in=20 out=40|[user] u21|[assistant] a21|[turn_end] stop in=21 out=42|[user] u22|[assistant] a22|[turn_end] stop in=22 out=44|[user] u23|[assistant] a23|[turn_end] stop in=23 out=46|[user] u24|[assistant] a24|[turn_end] stop in=24 out=48|[user] u25|[assistant] a25|[turn_end] stop in=25 out=50|[user] u26|[assistant] a26|[turn_end] stop in=26 out=52|[user] u27|[assistant] a27|[turn_end] stop in=27 out=54|[user] u28|[assistant] a28|[turn_end] stop in=28 out=56|[user] u29|[assistant] a29|[turn_end] stop in=29 out=58|[user] u30|[assistant] a30|[turn_end] stop in=30 out=60|[user] u31|[assistant] a31|[turn_end] stop in=31 out=62|[user] u32|[assistant] a32|[turn_end] stop in=32 out=64|[user] u33|[assistant] a33|[turn_end] stop in=33 out=66|[user] u34|[assistant] a34|[turn_end] stop in=34 out=68|[user] u35|[assistant] a35|[turn_end] stop in=35 out=70|[user] u36|[assistant] a36|[turn_end] stop in=36 out=72|[user] u37|[assistant] a37|[turn_end] stop in=37 out=74|[user] u38|[assistant] a38|[turn_end] stop in=38 out=76|[user] u39|[assistant] a39|[turn_end] stop in=39 out=78
+status=idle
+[user] only
+
+
+
+
+[idle] model=test/model steps=0 in=0 outst2_blocks=1
+st2_transcript=[user] only

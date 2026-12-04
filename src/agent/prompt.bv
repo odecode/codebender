@@ -143,6 +143,16 @@ defn find_agents_md_loop(dir: String, ceiling: String, depth: Int)
 
 // ── the fixed operating rules ────────────────────────────────────────────
 
+// prompt_finish — copy the builder's bytes into an owned String and release the
+// builder's `Malloc#` buffer (std/string_builder.bv has no destructor). Every
+// system-prompt builder used to leak its final capacity; freeing here keeps the
+// per-session and per-test cost bounded.
+defn prompt_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
+    let s: String = builder_string(sb);
+    Free#(sb.ptr as Ptr<Bit<8>>);
+    term s;
+};
+
 // rules_text — the fixed preamble and rules. Pure: identical bytes every run.
 // Grounded in DESIGN.md §3 (tools are the only effect; bounded everything) and
 // the edit contract (D4: exact, fail-fast). No policy beyond what the project
@@ -162,7 +172,7 @@ defn rules_text() [true][term::Length > 0] -> String {
     sb = append_str(sb, "5. Keep going until the task is done, then stop. Do not ask for confirmation when the path forward is clear.\n");
     sb = append_str(sb, "6. Respect the bounds. Tool output and command time are capped; page large reads with offset and narrow glob/grep patterns when output is truncated.\n");
     sb = append_str(sb, "7. Report concretely. When finished, state what changed and how you verified it.\n");
-    term builder_string(sb);
+    term prompt_finish(sb);
 };
 
 // ── the tool catalogue renderer ──────────────────────────────────────────
@@ -185,7 +195,7 @@ defn append_tool_docs(sb: StringBuilder, tools: List<ToolDoc>, i: Int)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= tools.Count#() { term builder_string(sb); };
+    when i >= tools.Count#() { term prompt_finish(sb); };
     sb = append_str(sb, "- `" + tools[i].name + "` — " + tools[i].summary + "\n");
     sb = append_str(sb, "  args: " + tools[i].args + "\n");
     term append_tool_docs(sb, tools, i + 1);
@@ -233,7 +243,7 @@ defn assemble_system_prompt(tools: List<ToolDoc>, model_id: String, agents_md: S
     sb = append_str(sb, "model: " + model_id + "\n");
     sb = append_str(sb, "edit dialect: " + meta.dialect + "\n");
     sb = append_str(sb, "edit cascade: " + meta.edit_cascade + "\n");
-    term builder_string(sb);
+    term prompt_finish(sb);
 };
 
 // build_system_prompt — the loop's entry point: assemble the system prompt

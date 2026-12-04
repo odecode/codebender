@@ -232,7 +232,11 @@ defn append_line(path: String, line: String) [path != ""][term == true || term =
     when fd < 0 {
         term false;
     };
-    let w: Int = sess_write_all(fd, line + "\n", 0);
+    // Write the line and its terminator separately: `line + "\n"` copies the
+    // whole line each call, and the model-call escape barrier never reclaims
+    // that copy (issue #66).
+    let w: Int = sess_write_all(fd, line, 0);
+    let _nl: Int = sess_write_all(fd, "\n", 0);
     fs_close(fd);
     term w >= 0;
 };

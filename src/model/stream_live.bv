@@ -61,8 +61,18 @@ import "std/os/poll.bv";
 import { now_ns } from "std/os/time.bv";
 import "std/result.bv";
 import "std/json.bv";
+import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import "./stream.bv";
+
+// stream_finish — copy a builder's bytes into an owned String and release its
+// `Malloc#` buffer (std/string_builder.bv keeps no destructor). `to_string`
+// copies first, so freeing the buffer is safe.
+defn stream_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
+    let s: String = builder_string(sb);
+    Free#(sb.ptr as Ptr<Bit<8>>);
+    term s;
+};
 
 // ── Limits and defaults ──────────────────────────────────────────────────
 
@@ -338,15 +348,25 @@ defn pump_chunked(h: StreamHandle, piece: String)
 // build_stream_request — the streaming envelope. Identical to
 // `build_chat_request` (#8) except the final `"stream":true`; the caller logs
 // exactly this body (D3). Pure, so it is unit-testable without a socket.
+//
+// Built through a StringBuilder, not `+` (issue #66): the left-to-right
+// concatenation copied the whole accumulated body at every step (~5 copies of
+// a several-KB request per turn) and the model-call path is an escape barrier,
+// so those copies leaked. `stream_finish` frees the builder buffer; the result
+// is one owned String.
 defn build_stream_request(model: String, messages_json: String, tools_json: String)
     [true][term::Length >= model::Length]
     -> String
 {
-    term "{\"model\":" + json_quote(model)
-        + ",\"messages\":" + messages_json
-        + ",\"tools\":" + tools_json
-        + ",\"tool_choice\":\"auto\""
-        + ",\"stream\":true}";
+    let sb: StringBuilder = new_builder();
+    sb = append_str(sb, "{\"model\":");
+    sb = append_str(sb, json_quote(model));
+    sb = append_str(sb, ",\"messages\":");
+    sb = append_str(sb, messages_json);
+    sb = append_str(sb, ",\"tools\":");
+    sb = append_str(sb, tools_json);
+    sb = append_str(sb, ",\"tool_choice\":\"auto\",\"stream\":true}");
+    term stream_finish(sb);
 };
 
 // ── Head reading ─────────────────────────────────────────────────────────

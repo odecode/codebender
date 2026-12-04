@@ -67,6 +67,7 @@
 
 import "std/json.bv";
 import "std/result.bv";
+import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
 import "./protocol.bv";
 import "./session.bv";
 import "./prompt.bv";
@@ -404,6 +405,31 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
     };
 };
 
+// with_source — `cfg` with only its `source` replaced. The TUI rebuilds a
+// config per scripted turn to advance the scripted cursor; reusing the already
+// assembled system prompt (and tools) avoids re-reading AGENTS.md and
+// re-rendering the prompt every turn (issue #66).
+defn with_source(cfg: TurnConfig, src: ModelSource)
+    [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
+    [term.system_prompt == cfg.system_prompt && term.model_id == cfg.model_id
+        && term.api_model == cfg.api_model && term.tools.Count#() == cfg.tools.Count#()
+        && term.session_path == cfg.session_path && term.wire_path == cfg.wire_path
+        && term.max_steps == cfg.max_steps && term.cwd == cfg.cwd]
+    -> TurnConfig
+{
+    term TurnConfig {
+        cwd: cfg.cwd,
+        model_id: cfg.model_id,
+        api_model: cfg.api_model,
+        system_prompt: cfg.system_prompt,
+        tools: cfg.tools,
+        source: src,
+        session_path: cfg.session_path,
+        wire_path: cfg.wire_path,
+        max_steps: cfg.max_steps,
+    };
+};
+
 // turn_result — package the settled state.
 defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, tin: Int,
                  tout: Int, persisted: Bool, ok: Bool, reason: String, err: String)
@@ -425,14 +451,23 @@ defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, tin: Int,
 };
 
 // append_wire — append one verbatim {"request":...,"response":...} record to
-// the D3 sidecar. False when the file cannot be appended.
+// the D3 sidecar. False when the file cannot be appended. The request body
+// grows with the transcript and is re-escaped every turn, so it uses
+// `req_quote` (issue #66), and the record is built in one builder rather than
+// with `+`: `json_quote`'s stdlib path allocated a substring per character and
+// the growing `+` copies leaked on the model-call escape barrier, which
+// dominated the TUI's growth.
 defn append_wire(path: String, request: String, response: String)
     [path != ""][term == true || term == false]
     -> Bool
 {
-    let line: String = "{\"request\":" + json_quote(request)
-        + ",\"response\":" + json_quote(response) + "}";
-    term append_line(path, line);
+    let sb: StringBuilder = new_builder();
+    sb = append_str(sb, "{\"request\":");
+    sb = append_str(sb, req_quote(request));
+    sb = append_str(sb, ",\"response\":");
+    sb = append_str(sb, req_quote(response));
+    sb = append_str(sb, "}");
+    term append_line(path, req_finish(sb));
 };
 
 // safe_append_message — `append_message` with a total precondition. The loop's
