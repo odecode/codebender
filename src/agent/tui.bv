@@ -316,7 +316,11 @@ defn tui_ansi_lines_at(xs: List<String>, i: Int, acc: String)
     -> String
 {
     when i >= xs.Count#() { term acc; };
-    term tui_ansi_lines_at(xs, i + 1, acc + xs[i] + erase_to_end() + "\n");
+    // CR LF, not a bare LF: raw mode clears OPOST/ONLCR (std/os/tty.bv
+    // raw_oflag), so an LF moves down WITHOUT returning to column 0 — a bare LF
+    // stair-steps each line to the right. The carriage return is what puts the
+    // next line back at the left margin.
+    term tui_ansi_lines_at(xs, i + 1, acc + xs[i] + erase_to_end() + "\r\n");
 };
 
 // tui_plain_lines_at — each display line followed by a newline.
@@ -338,7 +342,7 @@ defn render_frame(st: TuiState, cols: Int, rows: Int)
 {
     let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
     term clear_screen() + tui_ansi_lines_at(win, 0, "")
-        + bold() + tui_status_line(st, cols) + reset();
+        + bold() + tui_status_line(st, cols) + reset() + "\r\n";
 };
 
 // render_frame_plain — the degraded, non-tty frame: the same transcript window
