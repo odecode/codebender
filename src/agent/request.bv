@@ -49,17 +49,15 @@ import "./prompt.bv";
 
 // ── JSON string literals (issue #66) ─────────────────────────────────────
 //
-// `json_quote` (protocol.bv) routes through std/json's `json_stringify` ->
-// `json_encode_text`, which takes a `text[i:i+width]` substring PER CODEPOINT.
-// Those `briev_str_substr`/`briev_bits_to_str` runtime allocations are untracked
-// by the compiler's regions and are not coll backing, so the collection arena
-// cannot reclaim them: re-escaping a growing request body leaked ~100 bytes per
-// input byte per turn and dominated the TUI's ~0.8 MB/turn growth. `req_quote`
-// emits the SAME bytes (pinned by tests/tier1/request.golden and the wire
-// goldens) with O(1) allocations: it sizes one `Alloc#` buffer, writes the
-// `[len][bytes]` String header and the escaped bytes directly through
-// `Store#`, and hands the buffer back as a String. It is the only quote used by
-// this module.
+// `std/json.bv`'s `json_encode_text` takes a `text[i:i+width]` substring PER
+// CODEPOINT. Those `briev_str_substr`/`briev_bits_to_str` runtime allocations
+// are untracked by the compiler's regions, so re-escaping a growing request
+// body leaked ~100 bytes per input byte per turn and dominated the TUI's
+// ~0.8 MB/turn growth. `req_quote` emits the SAME bytes (pinned by
+// tests/tier1/request.golden and the wire goldens) with O(1) allocations: it
+// sizes one `Alloc#` buffer, writes the `[len][bytes]` String header and the
+// escaped bytes directly through `Store#`, and hands the buffer back as a
+// String. It is the only quote used by this module.
 
 // REQ_HEX — lowercase hex digits for the `\u00XX` escape.
 const REQ_HEX: String = "0123456789abcdef";

@@ -15,15 +15,17 @@ timeout 250 python3 /tmp/opencode/mem_tui.py <out>/codebender 20 go
 
 Repeated twice; idle and after-20 vary by <0.1 MB. Session state after the run
 is intact (41 valid JSONL records: system + 20 user + 20 assistant). The
-`tests/tier1/tui_arena.bv` golden drives 40 scripted turns over a growing
+`tests/tier1/tui_long_run.bv` golden drives 40 scripted turns over a growing
 transcript and pins the whole transcript byte-for-byte; it passes.
 
 Valgrind "definitely lost" on a 3-turn scripted run went from 481 KB to
 ~265 KB (and the per-turn rate from ~160 KB to ~88 KB).
 
-## Mechanism (why the arena alone did not fix it)
+## Mechanism (allocation-side, not arena-side)
 
-The TUI's transient storage is not collection backing only. The leaks were:
+The leaks were transient String / `StringBuilder` storage on the model-call
+escape barrier, which neither region reclamation nor the collection arena
+reclaims:
 
 1. `tui_wrap` built every display line with `cur = cur + s[i:i+1]` — one
    growing String plus a one-byte substring per input byte. Now one
@@ -42,10 +44,11 @@ The TUI's transient storage is not collection backing only. The leaks were:
 3. The system prompt and tool catalogue were rebuilt (and AGENTS.md re-read)
    every turn; `with_source` now reuses the config's assembled prompt.
 
-The collection arena (`std/coll_arena.bv`) is still opened around the frame
-build in `tui_draw`; it reclaims collection backing, which is all it can
-reclaim (it intercepts `coll_alloc` only, not the String/runtime allocations
-above). Measured A/B: the arena alone left the per-frame leak unchanged.
+The collection arena was evaluated and **dropped**: it only intercepts
+`coll_alloc`, while the leaks above are String/runtime allocations the barrier
+leaves untracked. Measured A/B on the pinned compiler: ~6350 KB after 20 turns
+without the arena vs ~6210 KB with it — within noise, so the harness does not
+use it (`tui_draw` no longer imports `std/coll_arena.bv`).
 
 ## What remains
 
@@ -60,10 +63,10 @@ stdlib builder destructor), not harness edits.
 ## Acceptance commands
 
 ```
-BRIEVC=/tmp/opencode/compiler-stable/target/release/brievc \
-BRIEV_STDLIB_PATH=/tmp/opencode/compiler-stable/lib scripts/build.sh /tmp/opencode/c66h
-timeout 250 python3 /tmp/opencode/mem_tui.py /tmp/opencode/c66h/codebender 20 go
+# pinned compiler (toolchain.toml), no arena/mm​ap patch
+scripts/build.sh /tmp/opencode/c67
+timeout 250 python3 /tmp/opencode/mem_tui.py /tmp/opencode/c67/codebender 20 go
 scripts/test.sh tests/tier1/tui.bv          # golden TUI bytes unchanged
-scripts/test.sh tests/tier1/tui_arena.bv    # long-lived state across 40 turns
+scripts/test.sh tests/tier1/tui_long_run.bv # long-lived state across 40 turns
 scripts/test.sh -j                          # full suite, green
 ```

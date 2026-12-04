@@ -1,27 +1,25 @@
-// tui_arena — issue #66: the transient render arena must never eat long-lived
-// state.
+// tui_long_run — issue #66: the display model stays intact across many growing
+// turns.
 //
-// `tui_draw` opens the request-scoped collection arena around the frame build
-// and calls `coll_arena_end` before returning. The arena reset rewinds the
-// bump pointer, so a bug that let a long-lived collection (the transcript
-// `blocks`, `pending`, `input`) be allocated while the arena was active would
-// come back corrupted on the next frame. This test drives MANY frames over a
-// transcript that grows every "turn" and pins the transcript at the end: the
-// exact bytes prove the arena reset never reused storage the transcript owned.
+// `tui_draw` is pure over `TuiState`, and the render path allocates transient
+// per-frame storage while the transcript (`blocks`, `pending`, `input`) is
+// long-lived. This test drives MANY frames over a transcript that grows every
+// "turn" and pins the transcript at the end: the exact bytes catch any
+// aliasing between the transient render allocations and the display state.
 //
 // It deliberately builds state with the pure event handlers (`tui_user`,
 // `tui_on_delta`, `tui_on_turn_end`) rather than the turn loop, so it needs no
-// model, session files, or network — the point is the arena/state interaction,
+// model, session files, or network — the point is the render/state interaction,
 // not the loop. The frames printed by `tui_draw` (plain renderer, no ANSI) are
-// pinned in tui_arena.golden alongside the transcript fingerprint.
+// pinned in tui_long_run.golden alongside the transcript fingerprint.
 import "../../src/agent/tui.bv";
 import "std/io.bv";
 
 const TA_COLS: Int = 40;
 const TA_ROWS: Int = 6;
 
-// TA_TURNS — enough turns that each frame re-wraps a transcript far larger than
-// the first, so a stale arena read would be visible.
+// TA_TURNS — enough turns that each frame wraps a transcript far larger than
+// the first, so stale transient state would be visible.
 const TA_TURNS: Int = 40;
 
 // ta_join_at — join `blocks[i..n)` with '|' into `acc`.
@@ -46,9 +44,8 @@ defn ta_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
     term "false";
 };
 
-// ta_drive — one "turn" per step: grow the transcript and draw a frame. The
-// draw opens/closes the arena; the next turn's transcript growth (outside the
-// arena) must survive.
+// ta_drive — one "turn" per step: grow the transcript and draw a frame. Each
+// draw's transient storage must not disturb the long-lived transcript.
 defn ta_drive(st: TuiState, n: Int) [n >= 0][true] -> Void {
     foreach i in 0..n {
         tui_user(st, "u" + (i as String));
@@ -73,7 +70,8 @@ node main [done == false][done == true] {
     println!("status=" + st.status);
 
     // A second pass over a fresh state with a different transcript length, so
-    // the arena block grows and the first state's bytes are re-checked.
+    // the transient allocations differ and the first state's bytes are
+    // re-checked.
     let st2: TuiState = tui_new("test/model", "test-session-2");
     tui_user(st2, "only");
     tui_draw(st2, TA_COLS, TA_ROWS, false);

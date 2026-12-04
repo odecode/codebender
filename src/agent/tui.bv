@@ -50,26 +50,12 @@ import "./loop.bv";
 import "./session.bv";
 import "./model_source.bv";
 import "./term.bv";
-import "std/coll_arena.bv";
 
 // ── layout constants ─────────────────────────────────────────────────────
 
 // The transcript pane must leave the status line one row; a frame needs at
 // least two rows.
 const TUI_MIN_ROWS: Int = 2;
-
-// TUI_ARENA_FLOOR — the smallest transient block the renderer ever asks for.
-// The floor keeps a short transcript from opening a block too small for a
-// frame's list growth, which would silently fall back to `malloc` in
-// `coll_alloc` and leak again.
-const TUI_ARENA_FLOOR: Int = 262144;
-
-// TUI_ARENA_MARGIN — a multiplier on the transcript's byte length. Each
-// `List<String>` element is a word, list growth doubles the backing, and every
-// display line is a fresh String copy, so the render's transient peak is a
-// small multiple of the source text. Over-sizing is the safe error: a too-small
-// block leaks, a too-big one is reused for the life of the process.
-const TUI_ARENA_MARGIN: Int = 8;
 
 // ── the display state ────────────────────────────────────────────────────
 
@@ -232,23 +218,22 @@ defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
 // newline and whenever the current line reaches `cols`. Always at least one
 // line (an empty string yields [""]).
 //
-// ITERATIVE on purpose. `tui_window` wraps the WHOLE transcript every frame, so
-// a per-byte recursion grows the stack with the transcript length and overflows
-// on a long answer or a large tool result: the tail call is NOT optimized (a
-// `tui_wrap_at` self-call remains in the emitted binary; the collection/string
-// accumulator defeats the backend's tail-loop lowering). A `foreach` keeps the
-// stack flat regardless of input size.
+// ITERATIVE on purpose. A single block can be a long answer or a large tool
+// result, so a per-byte recursion would grow the stack with its length and
+// overflow: the tail call is NOT optimized (a `tui_wrap_at` self-call remains in
+// the emitted binary; the collection/string accumulator defeats the backend's
+// tail-loop lowering). A `foreach` keeps the stack flat regardless of input
+// size.
 //
 // ONE SUBSTRING PER LINE, not per byte (issue #66). The former body did
 // `cur = cur + s[i:i+1]` for every byte, allocating a fresh, growing String and
 // a one-byte substring each step: O(cols) allocations per line, ~50 bytes per
 // input byte, and those `briev_str_substr`/`briev_bits_to_str` runtime
-// allocations are never reclaimed (untracked by the compiler's regions and not
-// covered by the collection arena, which only intercepts `coll_alloc`). Wrapping
-// a whole transcript leaked ~1 KB per input byte per frame, and the TUI shed
-// ~0.8 MB per turn. This scan reads the boundary bytes only (`byte_at`) and
-// takes a SINGLE `s[start:end]` per display line, so the transient allocation is
-// O(lines), not O(bytes).
+// allocations are untracked by the compiler's regions, so nothing reclaims
+// them. Wrapping a whole transcript leaked ~1 KB per input byte per frame, and
+// the TUI shed ~0.8 MB per turn. This scan reads the boundary bytes only
+// (`byte_at`) and takes a SINGLE `s[start:end]` per display line, so the
+// transient allocation is O(lines), not O(bytes).
 defn tui_wrap(s: String, cols: Int) [cols > 0][term.Count#() >= 1] -> List<String> {
     let acc: List<String> = [];
     // `st` is the first byte of the line under construction; `i - st` is its
@@ -434,48 +419,19 @@ defn tui_status_line(st: TuiState, cols: Int)
     term tui_truncate(full, cols);
 };
 
-// ── the transient render arena (issue #66) ───────────────────────────────
+// ── on transient allocation (issue #66) ──────────────────────────────────
 //
-// A frame builds a fresh `List<String>` (and a String per display line) every
-// time. Those backings are transient — the returned frame is written and
-// dropped — but the compiler's reclamation regions do not track a `List`'s
-// `coll_resize` backing (the 2-arg `Alloc#(need, Malloc)` in `coll_alloc` is a
-// barrier), so each growth retires its old backing into the void and the TUI
-// leaks O(transcript) per frame. The request-scoped collection arena
-// (`std/coll_arena.bv`) is the intended reclamation path: with the arena
-// active, `coll_alloc` bump-allocates from one block and `coll_arena_end`
-// reuses it on the next frame, so retired backings stop leaking.
+// The frame builders allocate a `List<String>` plus a String per display line
+// every frame. The fix for #66 is allocation-side, not arena-side: `tui_wrap`
+// takes one substring per display line (not per byte) and `tui_window`
+// materializes only the visible pane, so a frame's transient footprint is
+// O(rows); the request/session JSON quotes write one sized buffer instead of a
+// substring per codepoint; and every `std/string_builder.bv` builder on the
+// model-call path frees its `Malloc#` buffer. The collection arena
+// (`std/coll_arena.bv`) was measured and does not help here — it only
+// intercepts `coll_alloc`, while the leaks are String/runtime allocations that
+// the escape barrier leaves untracked — so the harness does not use it.
 //
-// The arena covers ONLY the transient render. `tui_draw` opens it, builds and
-// prints the frame, then closes it before returning, so long-lived state — the
-// transcript `st.blocks`, the loop `history`, `st.input`, `st.pending` — is
-// never placed in it.
-
-// tui_blocks_bytes_at — the total byte length of `blocks[i..n)`.
-defn tui_blocks_bytes_at(blocks: List<String>, i: Int, acc: Int)
-    [i >= 0 && acc >= 0]
-    [term >= acc]
-    -> Int
-{
-    when i >= blocks.Count#() { term acc; };
-    term tui_blocks_bytes_at(blocks, i + 1, acc + blocks[i]::Length);
-};
-
-// tui_arena_bytes — the transient block size the render asks for: the whole
-// transcript text (every block is re-wrapped each frame) plus the status
-// strings, with a margin. Strictly positive, so `coll_arena_begin` activates
-// the arena (a non-positive `want` leaves it inactive and the leak returns).
-defn tui_arena_bytes(st: TuiState)
-    [true]
-    [term > 0]
-    -> Int
-{
-    let text: Int = tui_blocks_bytes_at(st.blocks, 0, 0)
-        + st.pending::Length + st.input::Length
-        + st.model::Length + st.session::Length + st.status::Length;
-    term text * TUI_ARENA_MARGIN + TUI_ARENA_FLOOR;
-};
-
 // ── the frame builders (pure) ────────────────────────────────────────────
 
 // tui_ansi_lines_at — each display line followed by erase-to-end and a newline,
@@ -637,26 +593,18 @@ struct TuiTurn {
 // tui_draw — print one frame: the full-screen ANSI frame on a tty, the plain
 // frame otherwise. The only effect is a stdout write, so the post is vacuous;
 // the pre is `render_frame`'s, restated so the caller proves it.
-//
-// The whole render runs inside the request-scoped collection arena so its
-// transient List/String backing is reused per frame rather than leaked (issue
-// #66; see the arena note above). `coll_arena_end` runs before every return,
-// so the long-lived transcript is never left inside the arena.
 defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
     [cols > 0 && rows > 0]
     [true]
     -> Void
 {
-    coll_arena_begin(tui_arena_bytes(st));
     when ansi {
         print!(render_frame(st, cols, rows));
         let _f: Int = flush();
-        coll_arena_end();
         term;
     };
     print!(render_frame_plain(st, cols, rows));
     let _f: Int = flush();
-    coll_arena_end();
     term;
 };
 
