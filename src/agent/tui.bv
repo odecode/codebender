@@ -214,33 +214,35 @@ defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
     term "error";
 };
 
-// tui_wrap_at — hard-wrap `s[i..n)` to `cols`-byte lines, breaking on a
-// newline and whenever the current line reaches `cols`. `acc` collects the
-// completed lines; `cur` is the line in progress.
-defn tui_wrap_at(s: String, i: Int, cols: Int, cur: String, acc: List<String>)
-    [i >= 0 && cols > 0][term.Count#() >= acc.Count#()]
-    -> List<String>
-{
-    when i >= s::Length {
-        acc <- cur;
-        term acc;
-    };
-    let b: Int = byte_at(s, i);
-    when b == 10 {
-        acc <- cur;
-        term tui_wrap_at(s, i + 1, cols, "", acc);
-    };
-    when cur::Length >= cols {
-        acc <- cur;
-        term tui_wrap_at(s, i, cols, "", acc);
-    };
-    term tui_wrap_at(s, i + 1, cols, cur + s[i:i + 1], acc);
-};
-
-// tui_wrap — `s` as display lines of at most `cols` bytes. Always at least one
+// tui_wrap — `s` as display lines of at most `cols` bytes, breaking on a
+// newline and whenever the current line reaches `cols`. Always at least one
 // line (an empty string yields [""]).
+//
+// ITERATIVE on purpose. `tui_window` wraps the WHOLE transcript every frame, so
+// a per-byte recursion grows the stack with the transcript length and overflows
+// on a long answer or a large tool result: the tail call is NOT optimized (a
+// `tui_wrap_at` self-call remains in the emitted binary; the collection/string
+// accumulator defeats the backend's tail-loop lowering). A `foreach` keeps the
+// stack flat regardless of input size.
 defn tui_wrap(s: String, cols: Int) [cols > 0][term.Count#() >= 1] -> List<String> {
-    term tui_wrap_at(s, 0, cols, "", []);
+    let acc: List<String> = [];
+    let cur: String = "";
+    foreach i in 0..s::Length {
+        let b: Int = byte_at(s, i);
+        when b == 10 {
+            acc <- cur;
+            cur = "";
+        };
+        when b != 10 {
+            when cur::Length >= cols {
+                acc <- cur;
+                cur = "";
+            };
+            cur = cur + s[i:i + 1];
+        };
+    };
+    acc <- cur;
+    term acc;
 };
 
 // ── the display model (pure) ─────────────────────────────────────────────
