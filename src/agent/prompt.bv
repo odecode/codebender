@@ -25,7 +25,7 @@
 // conditioning, D4 / design-priorities.md §2.6).
 
 import { is_ok, unwrap } from "std/result.bv";
-import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 import "./model_table.bv";
 
@@ -162,7 +162,7 @@ defn rules_text() [true][term::Length > 0] -> String {
     sb = append_str(sb, "5. Keep going until the task is done, then stop. Do not ask for confirmation when the path forward is clear.\n");
     sb = append_str(sb, "6. Respect the bounds. Tool output and command time are capped; page large reads with offset and narrow glob/grep patterns when output is truncated.\n");
     sb = append_str(sb, "7. Report concretely. When finished, state what changed and how you verified it.\n");
-    term sb.buffer;
+    term builder_string(sb);
 };
 
 // ── the tool catalogue renderer ──────────────────────────────────────────
@@ -185,7 +185,7 @@ defn append_tool_docs(sb: StringBuilder, tools: List<ToolDoc>, i: Int)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= tools.Count#() { term sb.buffer; };
+    when i >= tools.Count#() { term builder_string(sb); };
     sb = append_str(sb, "- `" + tools[i].name + "` — " + tools[i].summary + "\n");
     sb = append_str(sb, "  args: " + tools[i].args + "\n");
     term append_tool_docs(sb, tools, i + 1);
@@ -198,7 +198,7 @@ defn append_tool_docs(sb: StringBuilder, tools: List<ToolDoc>, i: Int)
 // included verbatim; a final blank line is added so the next section always
 // starts cleanly whether or not the file ended with a newline.
 defn append_repo_section(sb: StringBuilder, agents_md: String)
-    [true][term.buffer::Length >= 0]
+    [true][term.used >= 0]
     -> StringBuilder
 {
     when agents_md::Length == 0 { term sb; };
@@ -233,7 +233,7 @@ defn assemble_system_prompt(tools: List<ToolDoc>, model_id: String, agents_md: S
     sb = append_str(sb, "model: " + model_id + "\n");
     sb = append_str(sb, "edit dialect: " + meta.dialect + "\n");
     sb = append_str(sb, "edit cascade: " + meta.edit_cascade + "\n");
-    term sb.buffer;
+    term builder_string(sb);
 };
 
 // build_system_prompt — the loop's entry point: assemble the system prompt

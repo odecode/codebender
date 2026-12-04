@@ -54,7 +54,7 @@
 //
 // Verified on the pinned toolchain: tests/tier1/compaction.bv (+ .golden).
 
-import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
 import "./session.bv";
 import "./model_table.bv";
 
@@ -342,7 +342,7 @@ defn summary_prompt(summarize: List<Message>, prev_summary: String, level: Int)
     sb = append_str(sb, "\n[transcript to summarize]\n");
     sb = append_str(sb, render_transcript(summarize, level));
     sb = append_str(sb, "[/transcript]\n");
-    term sb.buffer;
+    term builder_string(sb);
 };
 
 // ── the plan (pure data) ─────────────────────────────────────────────────

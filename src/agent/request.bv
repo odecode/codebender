@@ -42,7 +42,7 @@
 
 import "std/json.bv";
 import "std/result.bv";
-import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
 import "./protocol.bv";
 import "./session.bv";
 import "./prompt.bv";
@@ -62,7 +62,7 @@ defn req_calls_json_at(calls: List<ToolCall>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= calls.Count#() { term sb.buffer; };
+    when i >= calls.Count#() { term builder_string(sb); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, req_call_obj(calls[i]));
     term req_calls_json_at(calls, i + 1, sb);
@@ -99,7 +99,7 @@ defn messages_to_openai_json_at(ms: List<Message>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= ms.Count#() { term sb.buffer; };
+    when i >= ms.Count#() { term builder_string(sb); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, req_msg_obj(ms[i]));
     term messages_to_openai_json_at(ms, i + 1, sb);
@@ -170,7 +170,7 @@ defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= tools.Count#() { term sb.buffer; };
+    when i >= tools.Count#() { term builder_string(sb); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, tool_obj(tools[i]));
     term tools_to_openai_json_at(tools, i + 1, sb);

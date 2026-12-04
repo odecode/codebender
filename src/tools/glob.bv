@@ -20,7 +20,7 @@
 // std/string_builder.bv, std/result.bv.
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
-import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
 import { resolve_path, walk_files, errno_name } from "./tree.bv";
 
 // Default cap on returned matches; a request may lower it. Bounded output
@@ -181,7 +181,7 @@ defn render_glob_loop(r: GlobResult, sb: StringBuilder, i: Int)
             when i > 0 { sb = append_str(sb, "\n"); };
             sb = append_str(sb, GLOB_TRUNCATION_MARKER);
         };
-        term sb.buffer;
+        term builder_string(sb);
     };
     when i > 0 { sb = append_str(sb, "\n"); };
     sb = append_str(sb, r.matches[i]);
