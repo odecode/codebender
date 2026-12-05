@@ -60,6 +60,15 @@ harness can reclaim. The request body is also necessarily rebuilt each turn
 for the D3 wire log. Further reduction needs the upstream parser fix (or a
 stdlib builder destructor), not harness edits.
 
+**Update (2026-12-05):** this paragraph is corrected by
+[2026-12-05-tui-memory-residual.md](2026-12-05-tui-memory-residual.md). The
+parser/reclamation residual is upstream
+[Randozart/briev-lang#223](https://github.com/Randozart/briev-lang/issues/223)
+(#220 is `coll_resize` collection backing), the residual is shared with the
+non-tty `serve` path, and #65 lands the harness-side reductions (cached tool
+catalogue, one-buffer request arrays, session config reuse) that take the TUI
+from ~109–112 to ~87–89 KB/turn.
+
 ## Acceptance commands
 
 ```

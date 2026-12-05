@@ -170,21 +170,25 @@ defn req_msg_obj(m: Message) [true][term::Length >= 2] -> String {
 };
 
 // messages_to_openai_json_at — fold `msgs[i..n)` into `sb`, comma-separated.
+// The opening bracket is written into the builder by the caller and the closing
+// bracket is appended here before the buffer is finished, so the array is built
+// in ONE buffer (issue #65): the former `"[" + ... + "]"` copied the whole
+// array a second time, and on the model-call path that copy is never reclaimed.
 defn messages_to_openai_json_at(ms: List<Message>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= ms.Count#() { term req_finish(sb); };
+    when i >= ms.Count#() { term req_finish(append_str(sb, "]")); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, req_msg_obj(ms[i]));
     term messages_to_openai_json_at(ms, i + 1, sb);
 };
 
 // messages_to_openai_json — the whole transcript as the request `messages`
-// array (possibly "[]" for an empty transcript).
+// array ("[]" for an empty transcript), built in one sized builder buffer.
 defn messages_to_openai_json(ms: List<Message>) [true][term::Length >= 2] -> String {
     let sb: StringBuilder = new_builder();
-    term "[" + messages_to_openai_json_at(ms, 0, sb) + "]";
+    term messages_to_openai_json_at(ms, 0, append_str(sb, "["));
 };
 
 // ── tools ────────────────────────────────────────────────────────────────
@@ -240,20 +244,23 @@ defn tool_obj(t: ToolDoc) [true][term::Length >= 2] -> String {
         + ",\"parameters\":" + tool_parameters(t.name) + "}}";
 };
 
-// tools_to_openai_json_at — fold `tools[i..n)` into `sb`, comma-separated.
+// tools_to_openai_json_at — fold `tools[i..n)` into `sb`, comma-separated. The
+// brackets are written into the builder (see messages_to_openai_json_at).
 defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= tools.Count#() { term req_finish(sb); };
+    when i >= tools.Count#() { term req_finish(append_str(sb, "]")); };
     when i > 0 { sb = append_str(sb, ","); };
     sb = append_str(sb, tool_obj(tools[i]));
     term tools_to_openai_json_at(tools, i + 1, sb);
 };
 
 // tools_to_openai_json — the request `tools` array. A tool-free turn passes an
-// empty list and gets "[]" (the shape build_chat_request expects).
+// empty list and gets "[]" (the shape build_chat_request expects). Built in one
+// sized builder buffer; the model layer caches the result per session (issue
+// #65, `TurnConfig.tools_json`).
 defn tools_to_openai_json(tools: List<ToolDoc>) [true][term::Length >= 2] -> String {
     let sb: StringBuilder = new_builder();
-    term "[" + tools_to_openai_json_at(tools, 0, sb) + "]";
+    term tools_to_openai_json_at(tools, 0, append_str(sb, "["));
 };

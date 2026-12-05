@@ -103,17 +103,20 @@ struct ToolRun {
 };
 
 // TurnConfig — everything a turn needs, assembled once. `system_prompt` is the
-// output of prompt.bv; the loop does not re-assemble it per call. `model_id` is
-// the harness's internal id (prompt conditioning, the model table); `api_model`
-// is the provider's WIRE id sent in the request (model_table.bv resolves it —
-// the two differ, e.g. `openrouter/deepseek/deepseek-v4.1-flash` ->
-// `deepseek/deepseek-v4.1-flash`).
+// output of prompt.bv; the loop does not re-assemble it per call. `tools_json`
+// is the request `tools` array, rendered once per session (issue #65): every
+// model call used to re-serialize the fixed catalogue, and that transient was
+// never reclaimed. `model_id` is the harness's internal id (prompt
+// conditioning, the model table); `api_model` is the provider's WIRE id sent in
+// the request (model_table.bv resolves it — the two differ, e.g.
+// `openrouter/deepseek/deepseek-v4.1-flash` -> `deepseek/deepseek-v4.1-flash`).
 struct TurnConfig {
     cwd: String;
     model_id: String;
     api_model: String;
     system_prompt: String;
     tools: List<ToolDoc>;
+    tools_json: String;
     source: ModelSource;
     session_path: String;
     wire_path: String;
@@ -376,8 +379,9 @@ defn dispatch_tool(cwd: String, name: String, args: String)
 
 // ── turn assembly ────────────────────────────────────────────────────────
 
-// make_turn_config — assemble the system prompt (prompt.bv) and package the
-// turn inputs. Pure: the same inputs produce the same config.
+// make_turn_config — assemble the system prompt (prompt.bv), render the tool
+// catalogue once, and package the turn inputs. Pure: the same inputs produce
+// the same config.
 defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
                       source: ModelSource, session_path: String, wire_path: String,
                       max_steps: Int)
@@ -385,7 +389,7 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
     [term.max_steps == max_steps && term.max_steps > 0
         && term.session_path == session_path && term.wire_path == wire_path
         && term.model_id == model_id && term.api_model::Length > 0
-        && term.system_prompt::Length > 0]
+        && term.system_prompt::Length > 0 && term.tools_json::Length >= 2]
     -> TurnConfig
 {
     let sp: String = build_system_prompt(cwd, tools, model_id);
@@ -398,6 +402,7 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
         api_model: api_model,
         system_prompt: sp,
         tools: tools,
+        tools_json: tools_to_openai_json(tools),
         source: source,
         session_path: session_path,
         wire_path: wire_path,
@@ -405,14 +410,17 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
     };
 };
 
-// with_source — `cfg` with only its `source` replaced. The TUI rebuilds a
-// config per scripted turn to advance the scripted cursor; reusing the already
-// assembled system prompt (and tools) avoids re-reading AGENTS.md and
-// re-rendering the prompt every turn (issue #66).
+// with_source — `cfg` with only its `source` replaced. The TUI and the
+// serve/chat sessions rebuild a config per scripted turn to advance the
+// scripted cursor; reusing the already assembled system prompt AND tool
+// catalogue avoids re-reading AGENTS.md and re-rendering the prompt every turn
+// (issue #66) and re-serializing the fixed tools array every model call
+// (issue #65).
 defn with_source(cfg: TurnConfig, src: ModelSource)
     [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
     [term.system_prompt == cfg.system_prompt && term.model_id == cfg.model_id
         && term.api_model == cfg.api_model && term.tools.Count#() == cfg.tools.Count#()
+        && term.tools_json == cfg.tools_json
         && term.session_path == cfg.session_path && term.wire_path == cfg.wire_path
         && term.max_steps == cfg.max_steps && term.cwd == cfg.cwd]
     -> TurnConfig
@@ -423,6 +431,7 @@ defn with_source(cfg: TurnConfig, src: ModelSource)
         api_model: cfg.api_model,
         system_prompt: cfg.system_prompt,
         tools: cfg.tools,
+        tools_json: cfg.tools_json,
         source: src,
         session_path: cfg.session_path,
         wire_path: cfg.wire_path,
@@ -700,7 +709,9 @@ defn read_step(st: TurnState)
 };
 
 // stream_step — open the next model call when none is open (bounded by
-// `max_steps`), then pull one read.
+// `max_steps`), then pull one read. The request `messages`/`tools` fragments are
+// rebuilt per call (the transcript changed) but the `tools` array is the
+// session-cached `cfg.tools_json` (issue #65).
 defn stream_step(st: TurnState)
     [true][term.state.steps >= st.steps]
     -> TurnStep
@@ -710,7 +721,7 @@ defn stream_step(st: TurnState)
             term finish_turn(st, "max_steps");
         };
         let mjson: String = messages_to_openai_json(st.messages);
-        let tjson: String = tools_to_openai_json(st.cfg.tools);
+        let tjson: String = st.cfg.tools_json;
         let request: String = build_stream_request(st.cfg.api_model, mjson, tjson);
         let opened: Result<StreamCall, String> =
             stream_call_open(st.src, st.steps, st.cfg.api_model, mjson, tjson);
