@@ -17,7 +17,7 @@
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
 branch  = "codebender"
-commit  = "e074852ca19166ea2b1fb1b7b5ae7d385ebf045d"
+commit  = "c7af607b9b5e741efe62556a0408671db23e4a49"
 version = "1.0.0"
 
 # sha256 of target/release/brievc built from `commit` on this host.
