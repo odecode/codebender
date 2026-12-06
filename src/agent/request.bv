@@ -42,7 +42,7 @@
 
 import "std/json.bv";
 import "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./protocol.bv";
 import "./session.bv";
 import "./prompt.bv";

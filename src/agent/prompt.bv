@@ -25,7 +25,7 @@
 // conditioning, D4 / design-priorities.md §2.6).
 
 import { is_ok, unwrap } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 import "./model_table.bv";
 

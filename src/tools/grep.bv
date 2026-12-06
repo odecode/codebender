@@ -16,7 +16,7 @@
 // std/os/fs.bv (read_file), std/string_builder.bv, and std/result.bv.
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 import { resolve_path, join_path, walk_files, errno_name } from "./tree.bv";
 

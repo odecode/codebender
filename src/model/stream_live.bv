@@ -61,7 +61,7 @@ import "std/os/poll.bv";
 import { now_ns } from "std/os/time.bv";
 import "std/result.bv";
 import "std/json.bv";
-import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import "./stream.bv";
 

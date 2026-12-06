@@ -23,7 +23,7 @@
 // std/result.bv (error values) and std/string_builder.bv (linear assembly).
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 
 // ── cascade depth ────────────────────────────────────────────────────────
