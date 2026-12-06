@@ -1,5 +1,7 @@
 # 2026-12-05 — TUI per-turn memory-leak campaign (#65)
 
+*(Updated 2026-12-06: stream 9, aggregate-return escape partitioning.)*
+
 A ledger of every fix and improvement made while chasing the full-screen TUI's
 per-turn RSS growth (issue #65), in order, with the measured effect of each.
 The TUI (`codebender tui`) is a long-lived process, so any per-turn leak trends
@@ -19,9 +21,10 @@ drifts ~0.3 MB across sessions, so compare within a run, not across days.
 | + harness request cache (#68) | ~88 KB | ~6.1 MB | merged |
 | + compiler escape-partitioned regions (#221/#222) | ~54 KB | ~4.8 MB | on `codebender` |
 | + compiler iteration regions (#223) | ~54 KB | ~4.8 MB | on `codebender` (no TUI change) |
-| + iterative JSON parser (stdlib) | **~50 KB** | ~4.7 MB | on `codebender` |
+| + iterative JSON parser (stdlib) | ~50 KB | ~4.7 MB | on `codebender` |
+| + aggregate-return escape partitioning (#223 residual) | **~43 KB** | ~4.3 MB | on `codebender` |
 
-**Combined: ~2.7 MB/turn → ~50 KB/turn (~98% reduction).** The residual ~50
+**Combined: ~2.7 MB/turn → ~43 KB/turn (~98.4% reduction).** The residual ~43
 KB/turn is not fixed by anything above (see *Remaining*).
 
 ## What the leak actually was
@@ -112,6 +115,42 @@ binding (an i64 handle used as a pointer → invalid IR). Reproduces at
 `3928a0ac8`/`25fa50c09`. Worked around in the JSON rewrite with scope-unique
 local names. Filed as Randozart/briev-lang#224.
 
+### 9. Aggregate-return escape partitioning (compiler; on `codebender`, PR #225)
+The residual after the above was still **transient storage allocated under
+escape barriers** — on the integrated pin the emitted IR carried **183
+`BARRIER` functions**, including the whole turn path. Two classification-
+evidence gaps kept them barred:
+
+- **Implicit-receiver member defns were unclassified.** A member like
+  `defn set_event(v) { event = v; }` names the receiver only through bare field
+  identifiers, so both reclamation walks registered a shadow entry and every
+  `p.set_event(…)` was an *unresolved method call*: capture + `unsupported`,
+  which propagates through every caller's closure. **~2,000 unresolved method
+  calls** in the harness; ~40 owners barred by this alone. Both walks now model
+  the receiver as `params[0]` (bare read = `FieldLoad`, bare store =
+  `FieldStore`).
+- **A publisher suspended its whole call subtree.** A callable that stores a
+  value into an incoming receiver was a barrier, so everything below it (and
+  every transfer-region result dropped at a null parent) had no owner.
+  `ReclamationPlan.publish_exports` now maps a publisher to the parameters it
+  stores into its incoming receiver; the backend emits
+  `__briev_region_export(ptr %param)` at the publisher's entry, which unlinks
+  the value's record from every frame (the value lives on, owned by the
+  receiver) — the publisher stops being a barrier. Same for `store ptr %v,
+  ptr @global`. Computed stores and values reaching nested allocations keep the
+  barrier (`publish_uncovered` / `check_export_exactness`).
+- Call **images** (the synthesized per-callable allocation) no longer bar their
+  owners; the HIR `global()` seed matches the AST walk's `external_storage`.
+
+- **Effect:** TUI ~50 → **~43 KB/turn**; barriers **183 → 112**. The
+  `req_msg_obj` per-message-object site (~48 KB/turn) is gone; the residual
+  per-turn site is `builder_string`/`to_string` (~99 KB/turn).
+- **Cost:** the harness build went from ~2 min to **~14 min** — a compile-time
+  cost of the added analysis (flagged on PR #225). Runtime is unaffected in
+  the tests run (harness `serve` 300 turns 0.40 → 0.41 s; `repro223`
+  alloc/concat within noise).
+- **Filed upstream as PR #225** (`fix/aggregate-escape-partition`).
+
 ## Rejected / dead-end approaches (do not retry)
 
 - **Collection arena (`std/coll_arena.bv`) as a TUI workaround.** Only
@@ -127,13 +166,14 @@ local names. Filed as Randozart/briev-lang#224.
 
 ## Remaining
 
-The residual **~50 KB/turn** is storage that escapes the region into caller
-aggregates: the parse tree (container storage plus retained strings) and
-escape-barrier transients that never enter a region. Closing it needs a new
-compiler mechanism — **aggregate-return escape partitioning** (free the
-container storage, transfer the retained strings) and/or **whole-cluster (SCC)
-iteration scopes** for the mutual-recursion parse loops. Nothing integrated
-here does this. Tracked in Randozart/briev-lang#223.
+The residual **~43 KB/turn** is still storage that escapes the region into
+caller aggregates. Stream 9 reclaimed the publisher/barrier share; what is left
+is dominated by `builder_string`/`to_string` results that **transfer to a null
+parent** because the turn path stays barred by i64 aggregate-handle stores into
+`%State`. Closing it needs **per-site allocation partitioning** (partition the
+returned aggregate: free the container storage, transfer the retained strings),
+and possibly **whole-cluster (SCC) iteration scopes** for the remaining
+mutual-recursion parse loops. Tracked in Randozart/briev-lang#223.
 
 ## Method / evidence
 
@@ -152,9 +192,10 @@ scripts/test.sh -j            # 28 PASS / 0 FAIL at the integrated pin
 
 - Harness: #65 (leak), #66/#67, #68; docs `2026-12-04-tui-memory-flat.md`,
   `2026-12-05-tui-memory-residual.md`.
-- Compiler (fork `codebender`): #218, #221/#222 (PR #222), #223, #224;
-  plans `2026-12-04-arena-hosted-mmap.md`,
+- Compiler (fork `codebender`): #218, #221/#222 (PR #222), #223, #224,
+  #225 (PR #225); plans `2026-12-04-arena-hosted-mmap.md`,
   `2026-12-04-escape-partitioned-regions.md`,
   `2026-12-04-publisher-adoption.md`, `2026-12-05-iteration-regions.md`,
-  `2026-12-05-json-iterative-parser.md`.
-- Integrated pin: fork `codebender` @ `c7af607b9`; harness `main` @ `193abe7`.
+  `2026-12-05-json-iterative-parser.md`,
+  `2026-12-06-aggregate-return-escape-partition.md`.
+- Integrated pin: fork `codebender` @ `c13f58ebe`; harness `main` @ `4acac03`.
