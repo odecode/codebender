@@ -494,20 +494,21 @@ defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, calls: In
 
 // append_wire — append one verbatim {"request":...,"response":...} record to
 // the D3 sidecar. False when the file cannot be appended. The request body
-// grows with the transcript and is re-escaped every turn, so it uses
-// `req_quote` (issue #66), and the record is built in one builder rather than
-// with `+`: `json_quote`'s stdlib path allocated a substring per character and
-// the growing `+` copies leaked on the model-call escape barrier, which
-// dominated the TUI's growth.
+// grows with the transcript and is re-escaped every turn, so it uses the
+// builder-direct `json_quote_into` (issue #70): the former path built a fresh
+// escaped String for each of `request` and `response` (two `Alloc#` + two
+// `briev_bits_to_str` copies of bodies up to several KB), then copied each
+// into the record builder. Escaping straight into the builder removes both
+// intermediate Strings and their copies.
 defn append_wire(path: String, request: String, response: String)
     [path != ""][term == true || term == false]
     -> Bool
 {
     let sb: StringBuilder = new_builder();
     sb = append_str(sb, "{\"request\":");
-    sb = append_str(sb, req_quote(request));
+    sb = json_quote_into(sb, request);
     sb = append_str(sb, ",\"response\":");
-    sb = append_str(sb, req_quote(response));
+    sb = json_quote_into(sb, response);
     sb = append_str(sb, "}");
     term append_line(path, req_finish(sb));
 };

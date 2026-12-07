@@ -124,48 +124,54 @@ defn req_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
 
 // ── messages ─────────────────────────────────────────────────────────────
 
-// req_call_obj — one assistant tool call in the request shape. `arguments` is
-// the verbatim `args` JSON embedded as a JSON *string* (rule 1 above).
-defn req_call_obj(c: ToolCall) [true][term::Length >= 2] -> String {
-    term "{\"id\":" + req_quote(c.id)
-        + ",\"type\":\"function\",\"function\":{\"name\":" + req_quote(c.name)
-        + ",\"arguments\":" + req_quote(c.args) + "}}";
-};
-
-// req_calls_json_at — fold `calls[i..n)` into `sb`, comma-separated.
-defn req_calls_json_at(calls: List<ToolCall>, i: Int, sb: StringBuilder)
-    [i >= 0][term::Length >= 0]
-    -> String
+// req_call_obj_into — append one assistant tool call in the request shape.
+// `arguments` is the verbatim `args` JSON embedded as a JSON *string* (rule 1).
+// Written straight into the builder (issue #70): the former version returned a
+// String built with `+`, then the caller copied it into the array builder.
+defn req_call_obj_into(sb: StringBuilder, c: ToolCall)
+    [true][term.used >= sb.used]
+    -> StringBuilder
 {
-    when i >= calls.Count#() { term req_finish(sb); };
-    when i > 0 { sb = append_str(sb, ","); };
-    sb = append_str(sb, req_call_obj(calls[i]));
-    term req_calls_json_at(calls, i + 1, sb);
+    let s1: StringBuilder = json_quote_into(append_str(sb, "{\"id\":"), c.id);
+    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"type\":\"function\",\"function\":{\"name\":"), c.name);
+    term append_str(json_quote_into(append_str(s2, ",\"arguments\":"), c.args), "}}");
 };
 
-// req_calls_json — the object body of a `tool_calls` array (no brackets).
-defn req_calls_json(calls: List<ToolCall>) [true][term::Length >= 0] -> String {
-    let sb: StringBuilder = new_builder();
-    term req_calls_json_at(calls, 0, sb);
+// req_calls_json_into — append `calls[i..n)` into `sb`, comma-separated.
+defn req_calls_json_into_at(sb: StringBuilder, calls: List<ToolCall>, i: Int)
+    [i >= 0][term.used >= sb.used]
+    -> StringBuilder
+{
+    when i >= calls.Count#() { term sb; };
+    let acc: StringBuilder = sb;
+    when i > 0 { acc = append_str(acc, ","); };
+    term req_calls_json_into_at(req_call_obj_into(acc, calls[i]), calls, i + 1);
 };
 
-// req_assistant_obj — an assistant message. `tool_calls` is present only when
-// non-empty; a text-only assistant omits it, which is the canonical provider
-// shape (an empty array is not required and is rejected by some providers).
-defn req_assistant_obj(m: Message) [true][term::Length >= 2] -> String {
-    let base: String = "{\"role\":\"assistant\",\"content\":" + req_quote(m.text);
-    when m.tool_calls.Count#() == 0 { term base + "}"; };
-    term base + ",\"tool_calls\":[" + req_calls_json(m.tool_calls) + "]}";
+// req_assistant_obj_into — append an assistant message. `tool_calls` is present
+// only when non-empty; a text-only assistant omits it (the canonical provider
+// shape).
+defn req_assistant_obj_into(sb: StringBuilder, m: Message)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    let s1: StringBuilder = json_quote_into(append_str(sb, "{\"role\":\"assistant\",\"content\":"), m.text);
+    when m.tool_calls.Count#() == 0 { term append_str(s1, "}"); };
+    let s2: StringBuilder = req_calls_json_into_at(append_str(s1, ",\"tool_calls\":["), m.tool_calls, 0);
+    term append_str(s2, "]}");
 };
 
-// req_msg_obj — one transcript message as one request object.
-defn req_msg_obj(m: Message) [true][term::Length >= 2] -> String {
+// req_msg_obj_into — append one transcript message as one request object.
+defn req_msg_obj_into(sb: StringBuilder, m: Message)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
     term match m.role {
-        Role.System => "{\"role\":\"system\",\"content\":" + req_quote(m.text) + "}",
-        Role.User => "{\"role\":\"user\",\"content\":" + req_quote(m.text) + "}",
-        Role.Assistant => req_assistant_obj(m),
-        Role.Tool => "{\"role\":\"tool\",\"tool_call_id\":" + req_quote(m.tool_call_id)
-            + ",\"content\":" + req_quote(m.text) + "}",
+        Role.System => append_str(json_quote_into(append_str(sb, "{\"role\":\"system\",\"content\":"), m.text), "}"),
+        Role.User => append_str(json_quote_into(append_str(sb, "{\"role\":\"user\",\"content\":"), m.text), "}"),
+        Role.Assistant => req_assistant_obj_into(sb, m),
+        Role.Tool => append_str(json_quote_into(append_str(json_quote_into(
+            append_str(sb, "{\"role\":\"tool\",\"tool_call_id\":"), m.tool_call_id), ",\"content\":"), m.text), "}"),
     };
 };
 
@@ -174,14 +180,16 @@ defn req_msg_obj(m: Message) [true][term::Length >= 2] -> String {
 // bracket is appended here before the buffer is finished, so the array is built
 // in ONE buffer (issue #65): the former `"[" + ... + "]"` copied the whole
 // array a second time, and on the model-call path that copy is never reclaimed.
+// Each message is now rendered straight into that buffer (issue #70), so there
+// is no per-message String either.
 defn messages_to_openai_json_at(ms: List<Message>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
     when i >= ms.Count#() { term req_finish(append_str(sb, "]")); };
-    when i > 0 { sb = append_str(sb, ","); };
-    sb = append_str(sb, req_msg_obj(ms[i]));
-    term messages_to_openai_json_at(ms, i + 1, sb);
+    let acc: StringBuilder = sb;
+    when i > 0 { acc = append_str(acc, ","); };
+    term messages_to_openai_json_at(ms, i + 1, req_msg_obj_into(acc, ms[i]));
 };
 
 // messages_to_openai_json — the whole transcript as the request `messages`
@@ -237,11 +245,14 @@ defn tool_parameters(name: String) [true][term::Length >= 2] -> String {
     term "{\"type\":\"object\",\"properties\":{}}";
 };
 
-// tool_obj — one registered tool in the request `tools` shape.
-defn tool_obj(t: ToolDoc) [true][term::Length >= 2] -> String {
-    term "{\"type\":\"function\",\"function\":{\"name\":" + req_quote(t.name)
-        + ",\"description\":" + req_quote(t.summary)
-        + ",\"parameters\":" + tool_parameters(t.name) + "}}";
+// tool_obj_into — append one registered tool in the request `tools` shape.
+defn tool_obj_into(sb: StringBuilder, t: ToolDoc)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    let s1: StringBuilder = json_quote_into(append_str(sb, "{\"type\":\"function\",\"function\":{\"name\":"), t.name);
+    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"description\":"), t.summary);
+    term append_str(append_str(append_str(s2, ",\"parameters\":"), tool_parameters(t.name)), "}}");
 };
 
 // tools_to_openai_json_at — fold `tools[i..n)` into `sb`, comma-separated. The
@@ -251,9 +262,9 @@ defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
     -> String
 {
     when i >= tools.Count#() { term req_finish(append_str(sb, "]")); };
-    when i > 0 { sb = append_str(sb, ","); };
-    sb = append_str(sb, tool_obj(tools[i]));
-    term tools_to_openai_json_at(tools, i + 1, sb);
+    let acc: StringBuilder = sb;
+    when i > 0 { acc = append_str(acc, ","); };
+    term tools_to_openai_json_at(tools, i + 1, tool_obj_into(acc, tools[i]));
 };
 
 // tools_to_openai_json — the request `tools` array. A tool-free turn passes an
