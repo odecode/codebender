@@ -524,10 +524,12 @@ defn slice_from(xs: List<String>, i: Int)
 
 // chat_lines_at — run one turn per line from `lines[i..n)`, threading the
 // transcript and accumulating every event. `consumed` is how many scripted
-// bodies earlier turns used. A failed turn stops the session with `ok=false`;
-// its events are still returned. `base` is the session config (prompt and tool
-// catalogue assembled once); each turn only swaps in the advanced scripted
-// source (issue #65 — the per-turn rebuild leaked the whole prompt again).
+// bodies earlier turns used — advanced by `TurnResult.model_calls`, not
+// `steps`, so a compaction summarizer call (also a model call) is counted. A
+// failed turn stops the session with `ok=false`; its events are still returned.
+// `base` is the session config (prompt and tool catalogue assembled once); each
+// turn only swaps in the advanced scripted source (issue #65 — the per-turn
+// rebuild leaked the whole prompt again).
 defn chat_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
                    bodies: List<String>, lines: List<String>, i: Int, consumed: Int,
                    history: List<Message>, events: List<Event>)
@@ -550,7 +552,7 @@ defn chat_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
     when tr.ok == false {
         term ChatResult { ok: false, messages: tr.messages, events: evs2, turns: i + 1 };
     };
-    term chat_lines_at(base, req, source, bodies, lines, i + 1, consumed + tr.steps,
+    term chat_lines_at(base, req, source, bodies, lines, i + 1, consumed + tr.model_calls,
         tr.messages, evs2);
 };
 
@@ -603,7 +605,7 @@ defn emit_step(evs: List<Event>) -> Void {
 // serve_turn — pull `turn_next` until the turn settles, emitting each step's
 // events as they are produced and folding them into `acc`.
 defn serve_turn(st: TurnState, acc: List<Event>)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> ServeTurn
 {
     when st.done { term ServeTurn { events: acc, state: st }; };
@@ -648,8 +650,8 @@ defn serve_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
         term ChatResult { ok: false, messages: sr.state.messages, events: evs2,
             turns: turns + 1 };
     };
-    term serve_lines_at(base, req, source, bodies, lines, i + 1, consumed + sr.state.steps,
-        turns + 1, sr.state.messages, evs2);
+    term serve_lines_at(base, req, source, bodies, lines, i + 1,
+        consumed + sr.state.model_calls, turns + 1, sr.state.messages, evs2);
 };
 
 // serve_lines — the whole serve session: one turn per non-empty stdin line, in

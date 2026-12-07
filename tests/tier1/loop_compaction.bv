@@ -1,0 +1,246 @@
+// loop_compaction — acceptance for issue #69: wire compaction (D8,
+// src/agent/compaction.bv) into the turn loop (src/agent/loop.bv), with
+// per-turn token accounting.
+//
+// The loop's `stream_step` opens each model call when no call is in flight.
+// Ticket #69's criteria, all exercised OFFLINE against a *scripted* model (no
+// network, no relay, no key):
+//
+//   1. when the estimated transcript crosses the D8 threshold for the model's
+//      window, the loop FIRST calls the model to summarize the older messages,
+//      then sends the next request as `system prefix + summary message +
+//      verbatim tail`;
+//   2. both calls are logged VERBATIM in the D3 `<session>.wire.jsonl` sidecar,
+//      one {"request","response"} object each (the summarizer call is a real
+//      model call, so it is logged too);
+//   3. per-turn token accounting (context window, used, remaining) is tracked
+//      and surfaced on the settled `TurnResult`;
+//   4. the kept tail is bounded by the keep budget, and the compacted request
+//      excludes the summarized bytes.
+//
+// The threshold is per-model: the 200k-window model (model_table.bv) triggers
+// at window − max(0.15·window, 16000) = 170000 estimated tokens
+// (docs/compaction.md). The transcript is built cheaply by doubling a seed
+// string (O(n) total) so it crosses 170k tokens without a 680 KB literal.
+//
+// Deterministic and hermetic: the scripted bodies are built in memory, the
+// session/wire artifacts live at fixed /tmp paths and are removed before and
+// after, and no timings or run ids are printed. The fixture root is addressed
+// repo-relative because the test binary runs from the repository root
+// (scripts/test.sh).
+//
+// Fixture: tests/fixtures/loop/repo/AGENTS.md
+import "../../src/agent/loop.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "std/os/fs.bv";
+import "std/result.bv";
+
+const LC_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+const LC_CWD: String = "tests/fixtures/loop/repo";
+const LC_SESSION: String = "/tmp/codebender-loopcompact-session.jsonl";
+const LC_WIRE: String = "/tmp/codebender-loopcompact-wire.jsonl";
+
+// LC_BIG_BYTES — the size of each large "summarize me" message. Two of them
+// (≈100k tokens each at 4 bytes/token) clear the 170k trigger.
+const LC_BIG_BYTES: Int = 400000;
+
+// ── small helpers ────────────────────────────────────────────────────────
+
+// lc_bool — Bool -> "true"/"false" for the golden lines.
+defn lc_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// lc_match_at — does `h` contain `needle` starting at byte `i`?
+defn lc_match_at(h: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i + needle::Length > h::Length { term false; };
+    when h[i:i + needle::Length] == needle { term true; };
+    term lc_match_at(h, needle, i + 1);
+};
+
+// lc_contains — substring search.
+defn lc_contains(h: String, needle: String) [true][term == true || term == false] -> Bool {
+    when needle::Length == 0 { term true; };
+    term lc_match_at(h, needle, 0);
+};
+
+// ── a big string, built cheaply ──────────────────────────────────────────
+//
+// Doubling `s + s` grows the string to at least `n` bytes in O(n) total copies
+// (vs. the O(n²) of appending one byte at a time). The seed's bytes repeat, so
+// a distinctive seed is a marker for "this content is in the transcript".
+
+// lc_grow — double `s` until it holds at least `n` characters.
+defn lc_grow(s: String, n: Int) [n >= 1][CharCount#(term) >= n] -> String {
+    when CharCount#(s) >= n { term s; };
+    term lc_grow(s + s, n);
+};
+
+// lc_big — a string of at least `n` characters starting with `seed`.
+defn lc_big(seed: String, n: Int)
+    [seed::Length > 0 && n >= 1]
+    [CharCount#(term) >= n]
+    -> String
+{
+    term lc_grow(seed, n);
+};
+
+// ── scripted SSE builders (the same framing the live transport delivers) ──
+
+// lc_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn lc_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// lc_text — a content-only delta.
+defn lc_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// lc_finish — the terminal choice: empty delta, a `finish_reason`.
+defn lc_finish(reason: String) [true][term::Length >= reason::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_quote(reason) + "}]}";
+};
+
+// lc_usage — an extra chunk carrying token usage and no choice.
+defn lc_usage(uin: Int, uout: Int) [uin >= 0 && uout >= 0][term::Length >= 0] -> String {
+    term "{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+        + ",\"completion_tokens\":" + (uout as String) + "}}";
+};
+
+// lc_text_body — one SSE reply that is text-only and stops, with usage.
+defn lc_text_body(msg: String) [true][term::Length >= 0] -> String {
+    term lc_sse(lc_text(msg)) + lc_sse(lc_finish("stop"))
+        + lc_sse(lc_usage(20, 5)) + lc_sse("[DONE]");
+};
+
+// ── pinned stdout (loop_compaction.golden) ───────────────────────────────
+//
+// There is deliberately no interpreter `test` block: `brievc test`'s typed path
+// skips desugar::rewrite_enum_variant_access, so a test block in a file whose
+// closure constructs a qualified imported-enum value — as this file's
+// `ModelSource.Scripted(...)` and `Event.*` are — fails to compile (upstream
+// #207). `brievc build`/`check` are unaffected, so the native golden exercises
+// the loop without it.
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    let tools: List<ToolDoc> = registered_tools;
+    remove_file(LC_SESSION);
+    remove_file(LC_WIRE);
+
+    // ── a transcript that crosses the D8 threshold ──
+    //
+    // Two large messages carry the distinctive markers; the newest messages are
+    // small and within the 15k-token keep budget, so they are the verbatim tail.
+    let big1: String = "ZQMARKERONE" + lc_big("a", LC_BIG_BYTES);
+    let big2: String = "ZQMARKERTWO" + lc_big("b", LC_BIG_BYTES);
+    let history: List<Message> = [
+        system_msg("SYS: loop compaction fixture"),
+        user_msg(big1),
+        assistant_msg(big2),
+        user_msg("recent: keep me"),
+        assistant_msg("recent: and me")
+    ];
+    let user_text: String = "Continue please.";
+    // The window clamped up to the D8 reserve floor (as the loop does), so the
+    // threshold arithmetic is well-defined and the prover can discharge the
+    // `window >= RESERVE_MIN` preconditions.
+    let window: Int = comp_imax(window_for(LC_MODEL), RESERVE_MIN);
+    let keep: Int = comp_imax(default_keep(), 0);
+    let before_tokens: Int = transcript_tokens(history);
+    println!("window=" + (window as String) + " threshold=" + (threshold_tokens(window) as String));
+    println!("before_tokens=" + (before_tokens as String));
+    println!("before_over_threshold=" + lc_bool(should_compact(before_tokens, window)));
+
+    // The summarizer reply (scripted) and the final main reply (scripted). The
+    // loop consumes body 0 for the summarizer call, body 1 for the main call.
+    let summary_text: String = "SUMMARY-OF-EARLIER-TURNS";
+    let summary_body: String = lc_text_body(summary_text);
+    let main_body: String = lc_text_body("Done after compaction.");
+    let bodies: List<String> = [summary_body, main_body];
+    let cfg: TurnConfig = make_turn_config(LC_CWD, LC_MODEL, tools,
+        ModelSource.Scripted(bodies), LC_SESSION, LC_WIRE, default_max_steps());
+    let tr: TurnResult = run_turn(cfg, history, user_text);
+
+    println!("ok=" + lc_bool(tr.ok) + " reason=" + tr.reason
+        + " steps=" + (tr.steps as String)
+        + " model_calls=" + (tr.model_calls as String));
+
+    // ── per-turn token accounting ──
+    println!("acct_window=" + (tr.window as String)
+        + " used=" + (tr.context_used as String)
+        + " remaining=" + (tr.context_remaining as String));
+    println!("remaining_positive=" + lc_bool(tr.context_remaining > 0));
+    println!("used_below_threshold=" + lc_bool(should_compact(comp_imax(tr.context_used, 0), window) == false));
+
+    // ── the settled transcript: system + summary + verbatim tail + reply ──
+    println!("--- transcript ---");
+    print!(messages_to_jsonl(tr.messages));
+    println!("--- end ---");
+
+    // ── the emitted requests (D3 wire sidecar) ──
+    //
+    // Record 0 is the summarizer call; record 1 the main call over the
+    // compacted transcript. Both requests are reconstructed here from the same
+    // pure functions the loop used and compared to the sidecar's lines BYTE FOR
+    // BYTE (line equality, not a substring scan: the summarizer request is
+    // ~800 KB, and a naive `contains` over it is O(n²)).
+    let api: String = model_meta(LC_MODEL).api_id;
+
+    // The transcript the loop compacted: history plus the appended user turn.
+    let at_compaction: List<Message> = [
+        history[0], history[1], history[2], history[3], history[4], user_msg(user_text)
+    ];
+    let plan: CompactionPlan = plan_compaction(at_compaction, window, keep, "");
+    println!("plan_needed=" + lc_bool(plan.needed));
+    println!("plan_summarize=" + (plan.summarize.Count#() as String)
+        + " plan_tail=" + (plan.tail.Count#() as String));
+
+    let want_sum: String = build_chat_request(api,
+        messages_to_openai_json([user_msg(plan.prompt)]), "[]");
+    // The main request's messages: system, summary, then the kept tail (the
+    // newest messages before the final assistant reply).
+    let main_msgs: List<Message> = [
+        tr.messages[0], tr.messages[1], tr.messages[2], tr.messages[3], tr.messages[4]
+    ];
+    let want_main: String = build_stream_request(api,
+        messages_to_openai_json(main_msgs), tools_to_openai_json(tools));
+
+    // One wire record is `{"request":<quoted>,"response":<quoted>}` (append_wire).
+    let rec_sum: String = "{\"request\":" + req_quote(want_sum)
+        + ",\"response\":" + req_quote(summary_body) + "}";
+    let rec_main: String = "{\"request\":" + req_quote(want_main)
+        + ",\"response\":" + req_quote(main_body) + "}";
+    let linesr: Result<List<String>, Int> = read_lines(LC_WIRE);
+    let lines: List<String> = unwrap(linesr);
+    // One record per line: the count is the line count, no scan.
+    println!("wire_records=" + (lines.Count#() as String));
+    println!("summarizer_record_verbatim=" + lc_bool(lines[0] == rec_sum));
+    println!("main_record_verbatim=" + lc_bool(lines[1] == rec_main));
+    println!("main_req_shorter=" + lc_bool(want_main::Length < want_sum::Length));
+
+    // The main request carries the summary message, keeps the tail verbatim,
+    // and no longer carries the summarized bytes.
+    println!("main_has_summary=" + lc_bool(lc_contains(want_main, "[compaction summary]")));
+    println!("main_has_summary_text=" + lc_bool(lc_contains(want_main, summary_text)));
+    println!("main_has_tail=" + lc_bool(lc_contains(want_main, "recent: keep me")));
+    println!("main_excludes_big1=" + lc_bool(lc_contains(want_main, "ZQMARKERONE") == false));
+    println!("main_excludes_big2=" + lc_bool(lc_contains(want_main, "ZQMARKERTWO") == false));
+    // The summarizer request DID carry the bytes that were summarized.
+    println!("summarizer_has_big1=" + lc_bool(lc_contains(want_sum, "ZQMARKERONE")));
+    println!("summarizer_has_big2=" + lc_bool(lc_contains(want_sum, "ZQMARKERTWO")));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(LC_SESSION);
+    remove_file(LC_WIRE);
+
+    done = true;
+    term;
+};
