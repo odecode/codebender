@@ -19,6 +19,17 @@ req0_verbatim=true
 resp0_verbatim=true
 req1_verbatim=true
 resp1_verbatim=true
+== audit ==
+tool_call_logged=true
+tool_name_logged=true
+tool_args_verbatim=true
+tool_result_logged=true
+tool_result_ok=true
+model_call_logged=true
+model_req_verbatim=true
+model_resp_verbatim=true
+model_calls=2
+tool_calls=1
 == max_steps ==
 reason=max_steps steps=2 ok=true bounded=true turn_end_max=true
 == tool error ==

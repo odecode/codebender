@@ -7,12 +7,18 @@
 // measurement (D3).
 //
 // Format: newline-delimited JSON (JSONL), one object per line, appended with
-// O_APPEND. Two record kinds:
+// O_APPEND. Three record kinds:
 //
 //   {"kind":"tool_call","name":<tool>,"args":<args>,"t_ns":<ns>}
 //   {"kind":"tool_result","name":<tool>,"status":"ok|error|timeout",
 //    "exit_code":<n>,"duration_ms":<n>,"timed_out":<b>,"truncated":<b>,
 //    "captured":<text>}
+//   {"kind":"model_call","model":<id>,"request":<body>,"response":<raw>}
+//
+// The audit log is the D5 safety record: it covers the WHOLE tool surface and
+// the model path — every tool call and its result, and every model call (the
+// request body sent and the raw response received), appended verbatim. The
+// loop (src/agent/loop.bv) writes all three kinds into `<session>.audit.jsonl`.
 //
 // Fields are JSON-escaped (quote, backslash, and control bytes), which is the
 // standard lossless transport for arbitrary bytes; the payload is not
@@ -56,29 +62,62 @@ defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
     term "false";
 };
 
-// json_escape — JSON string-body escaping. Lossless: quote, backslash and the
-// short control escapes are named; every other control byte becomes \u00XX.
-defn json_escape(s: String) [true][term::Length >= 0] -> String {
-    term json_escape_loop(s, 0, "");
-};
+// JSON_HEX — lowercase hex digits for the `\u00XX` escape.
+const JSON_HEX: String = "0123456789abcdef";
 
-defn json_escape_loop(s: String, i: Int, acc: String)
-    [i >= 0 && i <= s::Length][term::Length >= 0] -> String {
-    when i >= s::Length {
-        term acc;
+// json_escape — JSON string-body escaping, WITHOUT the surrounding quotes.
+// Byte-for-byte the body `protocol.json_quote` / `request.req_quote` emit:
+// `"` -> `\"`, `\` -> `\\`, EVERY control byte (< 32) -> `\u00XX` in lowercase
+// hex, everything else copied through (UTF-8 preserved). Keeping one escaping
+// convention across the harness is what lets the audit log be checked against
+// `json_quote` directly.
+//
+// Built in one sized buffer (two passes, O(1) allocations), so escaping a large
+// model request or a capped tool result stays linear — the former
+// `acc + s[i:i+1]` loop copied the whole prefix on every byte and dominated the
+// audit write for a growing transcript (cf. the same fix in
+// src/agent/request.bv, issue #66).
+defn json_escape(s: String) [true][term::Length >= 0] -> String {
+    // Pass 1: the escaped body length.
+    let body: Int = 0;
+    foreach i in 0..s::Length {
+        let b0: Int = byte_at(s, i);
+        when b0 == 34 || b0 == 92 { body = body + 2; };
+        when b0 < 32 { body = body + 6; };
+        when b0 != 34 && b0 != 92 && b0 >= 32 { body = body + 1; };
     };
-    let b: Int = byte_at(s, i);
-    when b == 34 { term json_escape_loop(s, i + 1, acc + "\\\""); };
-    when b == 92 { term json_escape_loop(s, i + 1, acc + "\\\\"); };
-    when b == 10 { term json_escape_loop(s, i + 1, acc + "\\n"); };
-    when b == 13 { term json_escape_loop(s, i + 1, acc + "\\r"); };
-    when b == 9  { term json_escape_loop(s, i + 1, acc + "\\t"); };
-    when b < 32 {
-        let hex: String = "0123456789abcdef";
-        term json_escape_loop(s, i + 1,
-            acc + "\\u00" + hex[b / 16:b / 16 + 1] + hex[b % 16:b % 16 + 1]);
+    let buf: Int = Alloc#(8 + body + 1) as Int;
+    Store#(buf, body, 8);
+    // Pass 2: the escaped bytes, directly through Store#.
+    let pos: Int = 0;
+    foreach i in 0..s::Length {
+        let b0: Int = byte_at(s, i);
+        when b0 == 34 {
+            Store#(buf + 8 + pos, 92, 1);
+            Store#(buf + 8 + pos + 1, 34, 1);
+            pos = pos + 2;
+        };
+        when b0 == 92 {
+            Store#(buf + 8 + pos, 92, 1);
+            Store#(buf + 8 + pos + 1, 92, 1);
+            pos = pos + 2;
+        };
+        when b0 < 32 {
+            Store#(buf + 8 + pos, 92, 1);
+            Store#(buf + 8 + pos + 1, 117, 1);           // 'u'
+            Store#(buf + 8 + pos + 2, 48, 1);            // '0'
+            Store#(buf + 8 + pos + 3, 48, 1);            // '0'
+            Store#(buf + 8 + pos + 4, byte_at(JSON_HEX, b0 / 16), 1);
+            Store#(buf + 8 + pos + 5, byte_at(JSON_HEX, b0 % 16), 1);
+            pos = pos + 6;
+        };
+        when b0 != 34 && b0 != 92 && b0 >= 32 {
+            Store#(buf + 8 + pos, b0, 1);
+            pos = pos + 1;
+        };
     };
-    term json_escape_loop(s, i + 1, acc + s[i:i + 1]);
+    Store#(buf + 8 + body, 0, 1);
+    term (buf as Data) as String;
 };
 
 // audit_append — append one record as a line to the session artifact, creating
@@ -151,6 +190,42 @@ export defn record_tool_text(path: String, tool: String, text: String, max_bytes
     let shown: String = truncate_output(text, max_bytes);
     let capped: Bool = shown::Length != text::Length;
     term audit_append(path, result_line(tool, "ok", 0, 0, false, capped, shown));
+};
+
+// ok_status — the record status for a non-exec tool outcome.
+defn ok_status(ok: Bool) [true][term == "ok" || term == "error"] -> String {
+    when ok { term "ok"; };
+    term "error";
+};
+
+// record_tool_run — append a non-exec tool result (read/write/edit/bash/glob/
+// grep) with an explicit status derived from the tool's own `ok` flag, capped
+// with the bounded truncation marker under the same record shape as an exec
+// result. This is what the loop calls for every dispatched tool, so the audit
+// log covers the whole tool surface, not only bash.
+export defn record_tool_run(path: String, tool: String, ok: Bool, text: String, max_bytes: Int)
+    [path != "" && tool != "" && max_bytes >= 0][term == true || term == false] -> Bool {
+    let shown: String = truncate_output(text, max_bytes);
+    let capped: Bool = shown::Length != text::Length;
+    term audit_append(path, result_line(tool, ok_status(ok), 0, 0, false, capped, shown));
+};
+
+// model_line — one model_call record: the model id, the request body sent, and
+// the raw response received, all verbatim.
+defn model_line(model: String, request: String, response: String)
+    [true][term::Length >= 0] -> String {
+    term "{\"kind\":\"model_call\",\"model\":\"" + json_escape(model)
+        + "\",\"request\":\"" + json_escape(request)
+        + "\",\"response\":\"" + json_escape(response) + "\"}";
+};
+
+// record_model_call — append one verbatim model exchange (the request body and
+// the raw response) to the audit log. The model path is otherwise covered only
+// by the D3 wire sidecar; this is the audit-log half that makes "every model
+// call is recorded" true of the audit artifact itself.
+export defn record_model_call(path: String, model: String, request: String, response: String)
+    [path != "" && model != ""][term == true || term == false] -> Bool {
+    term audit_append(path, model_line(model, request, response));
 };
 
 // record_bounded_call — the integration the tool layer uses: log the call, run

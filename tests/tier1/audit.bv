@@ -24,6 +24,11 @@ node main [beginprogram][true] {
     let ok: ExecOutcome = record_bounded_call(path, "echo", "greet --name world", "echo hello", 5000, 4096);
     // A call that outlives its deadline.
     let tk: ExecOutcome = record_bounded_call(path, "sleep", "duration=5", "sleep 5", 400, 4096);
+    // A non-exec tool run: the loop records read/write/edit/glob/grep this way,
+    // with an explicit status and the same bounded shape.
+    let _rr: Bool = record_tool_run(path, "read", false, "error: cannot read x", 4096);
+    // A model call: the request and raw response, verbatim (D5/#72).
+    let _mc: Bool = record_model_call(path, "test-model", "REQ-BODY", "RESP\nBODY");
 
     let r: Result<String, Int> = read_file(path);
     let log: String = unwrap(r);
@@ -32,10 +37,15 @@ node main [beginprogram][true] {
     println!("name_logged=" + bstr(contains(log, "\"name\":\"echo\"")));
     println!("args_verbatim=" + bstr(contains(log, "greet --name world")));
     println!("result_logged=" + bstr(contains(log, "\"kind\":\"tool_result\"")));
-    println!("output_verbatim=" + bstr(contains(log, "\"captured\":\"hello\\n\"")));
+    println!("output_verbatim=" + bstr(contains(log, "\"captured\":\"hello\\u000a\"")));
     println!("normal_ok=" + bstr(contains(log, "\"status\":\"ok\"")));
     println!("timeout_reported=" + bstr(contains(log, "\"status\":\"timeout\"")));
     println!("timeout_flagged=" + bstr(contains(log, "\"timed_out\":true")));
+    println!("tool_run_error=" + bstr(contains(log, "\"name\":\"read\",\"status\":\"error\"")));
+    println!("model_call_logged=" + bstr(contains(log, "\"kind\":\"model_call\"")));
+    println!("model_id_logged=" + bstr(contains(log, "\"model\":\"test-model\"")));
+    println!("model_req_verbatim=" + bstr(contains(log, "\"request\":\"REQ-BODY\"")));
+    println!("model_resp_verbatim=" + bstr(contains(log, "\"response\":\"RESP\\u000aBODY\"")));
     println!("ok_exit=" + (ok.exit_code as String) + " tk_exit=" + (tk.exit_code as String));
 
     remove_file(path);

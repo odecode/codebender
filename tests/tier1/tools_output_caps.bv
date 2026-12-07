@@ -1,0 +1,99 @@
+// tools_output_caps — the byte caps on glob/grep output (issue #39), the gap
+// #72 (the safety-floor audit) closes.
+//
+// A match-count cap alone does NOT bound the output: a single pathological long
+// line (a minified bundle, one-line JSON, a generated file) is one match but
+// can be megabytes, so it would be returned whole and blow the context budget.
+// These tests pin the per-line cap and the total byte cap and their explicit
+// markers — directly and end to end through `grep`.
+//
+// Deterministic: fixed /tmp paths, no timings; the large inputs are built by
+// doubling, so no O(n^2) append loop. The test binary runs from the repository
+// root (scripts/test.sh).
+import "../../src/tools/glob.bv";
+import "../../src/tools/grep.bv";
+import "std/os/fs.bv";
+import { is_ok } from "std/result.bv";
+
+// bstr — Bool → "true"/"false" for the golden lines.
+defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// caps_ends_with — does `s` end with `suffix`?
+defn caps_ends_with(s: String, suffix: String)
+    [true][term == true || term == false] -> Bool {
+    when suffix::Length > s::Length { term false; };
+    term s[s::Length - suffix::Length:s::Length] == suffix;
+};
+
+// caps_has_at — does `h` contain `needle` starting at or after byte `i`?
+defn caps_has_at(h: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false] -> Bool {
+    when i + needle::Length > h::Length { term false; };
+    when h[i:i + needle::Length] == needle { term true; };
+    term caps_has_at(h, needle, i + 1);
+};
+
+// caps_has — does `h` contain `needle`?
+defn caps_has(h: String, needle: String) [true][term == true || term == false] -> Bool {
+    when needle::Length == 0 { term true; };
+    term caps_has_at(h, needle, 0);
+};
+
+// caps_dup — `acc` doubled until it is at least `n` bytes. Cheap way to build
+// a large input without an O(n^2) append loop.
+defn caps_dup(acc: String, n: Int)
+    [acc::Length > 0 && n > 0][term::Length >= acc::Length] -> String {
+    when acc::Length >= n { term acc; };
+    let doubled: String = acc + acc;
+    // Establishes `doubled::Length > 0` for the recursive call's precondition;
+    // unreachable in practice (a doubled non-empty string is non-empty).
+    when doubled::Length == 0 { term acc; };
+    term caps_dup(doubled, n);
+};
+
+const CAPS_DIR: String = "/tmp/codebender-caps-39";
+const CAPS_FILE: String = "/tmp/codebender-caps-39/huge.txt";
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── direct: the per-line cap ──────────────────────────────────────────
+    let short_line: String = "short line";
+    println!("line_short_passthrough=" + bstr(grep_cap_line(short_line) == short_line));
+    let long_line: String = caps_dup("q", 5000);
+    let capped_line: String = grep_cap_line(long_line);
+    println!("line_capped shorter=" + bstr(capped_line::Length < long_line::Length)
+        + " bounded=" + bstr(capped_line::Length <= 4096)
+        + " marker=" + bstr(caps_ends_with(capped_line, "[codebender: line truncated]")));
+
+    // ── direct: the total byte caps ───────────────────────────────────────
+    let long_out: String = caps_dup("z", 100000);
+    let capped_grep: String = grep_cap_bytes(long_out);
+    println!("grep_total shorter=" + bstr(capped_grep::Length < long_out::Length)
+        + " marker=" + bstr(caps_ends_with(capped_grep, "[codebender: grep output truncated]")));
+    let capped_glob: String = glob_cap_bytes(long_out);
+    println!("glob_total shorter=" + bstr(capped_glob::Length < long_out::Length)
+        + " marker=" + bstr(caps_ends_with(capped_glob, "[codebender: glob output truncated]")));
+
+    // ── end to end: one enormous line with the pattern near the front ─────
+    remove_file(CAPS_FILE);
+    let _dir: Result<Int, Int> = create_dir(CAPS_DIR);
+    let huge: String = "needle " + caps_dup("x", 100000) + "\n";
+    let wr: Result<Int, Int> = write_file(CAPS_FILE, huge);
+    println!("huge_written=" + bstr(is_ok(wr)) + " huge_bytes=" + (huge::Length as String));
+
+    let req: GrepRequest = GrepRequest { pattern: "needle", root: CAPS_DIR, max_matches: 200 };
+    let r: GrepResult = grep(req, ".");
+    let rendered: String = render_grep(r);
+    println!("grep_huge ok=" + bstr(r.ok) + " n=" + (r.hits.Count#() as String)
+        + " rendered_bounded=" + bstr(rendered::Length <= 4096)
+        + " line_marker=" + bstr(caps_has(rendered, "[codebender: line truncated]"))
+        + " needle_kept=" + bstr(caps_has(rendered, "needle ")));
+
+    remove_file(CAPS_FILE);
+    done = true;
+    term;
+};

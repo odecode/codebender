@@ -27,6 +27,12 @@ import { resolve_path, walk_files, errno_name } from "./tree.bv";
 // keeps a runaway glob from blowing the loop's context.
 const DEFAULT_MAX_MATCHES: Int = 200;
 
+// Total byte cap on the rendered output. The match count alone does not bound
+// bytes: a deep tree of long paths can exceed the budget even at the match cap
+// (issue #39). A path is filesystem-bounded (PATH_MAX), so no per-match cap is
+// needed, but the aggregate is capped here.
+const GLOB_MAX_BYTES: Int = 65536;
+
 // Appended as a final line when the cap was reached. Greppable by design.
 const GLOB_TRUNCATION_MARKER: String = "[codebender: glob output truncated]";
 
@@ -166,12 +172,21 @@ defn glob_collect(files: List<String>, req: GlobRequest, acc: List<String>, i: I
     term glob_collect(files, req, acc, i + 1);
 };
 
-// render_glob — one match per line; a final marker line when the cap was hit.
-// An error renders as a single `error: ...` line.
+// glob_cap_bytes — cap the assembled output at GLOB_MAX_BYTES, appending the
+// count marker when it was cut so a reader can tell it was bounded (issue #39).
+export defn glob_cap_bytes(s: String) [true][term::Length >= 0] -> String {
+    when s::Length <= GLOB_MAX_BYTES { term s; };
+    term s[0:GLOB_MAX_BYTES] + GLOB_TRUNCATION_MARKER;
+};
+
+// render_glob — one match per line; a final marker line when the match cap was
+// hit, or when the byte cap cut the aggregate. An error renders as a single
+// `error: ...` line.
 export defn render_glob(r: GlobResult) [true][term::Length >= 0] -> String {
     when r.ok == false { term "error: " + r.error; };
     let sb = new_builder();
-    term render_glob_loop(r, sb, 0);
+    let body: String = render_glob_loop(r, sb, 0);
+    term glob_cap_bytes(body);
 };
 
 defn render_glob_loop(r: GlobResult, sb: StringBuilder, i: Int)
