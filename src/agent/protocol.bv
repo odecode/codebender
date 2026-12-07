@@ -21,6 +21,7 @@
 
 import "std/json.bv";
 import "std/result.bv";
+import { StringBuilder, new_builder, append_str, builder_ensure, builder_string: builder_to_string } from "std/string_builder.bv";
 
 // Event — the closed set of protocol events. The variant name is not the wire
 // name; `event_type` below is the single mapping from constructor to `type`.
@@ -102,6 +103,84 @@ defn json_quote(s: String) [true][term::Length >= 2] -> String {
     term (buf as Data) as String;
 };
 
+// qq_nonneg — `n` clamped up to 0. The postcondition hands the prover a
+// non-negative bound for `builder_ensure`'s `needed >= 0`.
+defn qq_nonneg(n: Int) [true][term >= n && term >= 0] -> Int {
+    when n < 0 { term 0; };
+    term n;
+};
+
+// json_quote_into — append a JSON string literal for `s` (quotes included)
+// DIRECTLY into `sb`, with no intermediate String, in ONE pass.
+//
+// Reserve the worst case (every byte -> `\u00XX`, plus the two quotes) in a
+// single `builder_ensure`, then scan the input once, writing the escaped bytes
+// straight into the builder's buffer. No sizing pass, no second copy into an
+// `Alloc#` String, no `briev_bits_to_str`, no per-escape `append_str`. The
+// reservation is transient (the builder is finished and freed by the caller).
+//
+// Emits exactly the bytes `json_quote`/`req_quote` do.
+//
+// Issue #70: the escapers were the dominant CPU site on a turn (32% of Ir);
+// the old shape scanned the input three times (size, emit, and `append_str`'s
+// `CharCount#`) and allocated an `Alloc#` String plus a `briev_bits_to_str`
+// copy that the builder-based caller then copied yet again.
+defn json_quote_into(sb: StringBuilder, s: String)
+    [true]
+    [term.used >= sb.used]
+    -> StringBuilder
+{
+    let n: Int = s::Length;
+    let need: Int = qq_nonneg(6 * n + 2);
+    let g: StringBuilder = builder_ensure(sb, need);
+    let dst: Int = g.ptr + g.used;
+    let hex: String = "0123456789abcdef";
+    Store#(dst, 34, 1);
+    let pos: Int = 1;
+    let cp: Int = 0;
+    foreach i in 0..n {
+        let b0: Int = byte_at(s, i);
+        when b0 == 34 {
+            Store#(dst + pos, 92, 1);
+            Store#(dst + pos + 1, 34, 1);
+            pos = pos + 2;
+            cp = cp + 2;
+        };
+        when b0 == 92 {
+            Store#(dst + pos, 92, 1);
+            Store#(dst + pos + 1, 92, 1);
+            pos = pos + 2;
+            cp = cp + 2;
+        };
+        when b0 < 32 {
+            Store#(dst + pos, 92, 1);
+            Store#(dst + pos + 1, 117, 1);            // 'u'
+            Store#(dst + pos + 2, 48, 1);             // '0'
+            Store#(dst + pos + 3, 48, 1);             // '0'
+            Store#(dst + pos + 4, byte_at(hex, b0 / 16), 1);
+            Store#(dst + pos + 5, byte_at(hex, b0 % 16), 1);
+            pos = pos + 6;
+            cp = cp + 6;
+        };
+        when b0 != 34 && b0 != 92 && b0 >= 32 {
+            Store#(dst + pos, b0, 1);
+            pos = pos + 1;
+            when b0 < 128 || b0 >= 192 { cp = cp + 1; };
+        };
+    };
+    Store#(dst + pos, 34, 1);
+    pos = pos + 1;
+    term StringBuilder { ptr: g.ptr, used: g.used + pos, cap: g.cap, chars: g.chars + cp + 2 };
+};
+
+// ev_finish — copy a finished event builder into an owned String and release
+// the builder's `Malloc#` buffer (`std/string_builder.bv` has no destructor).
+defn ev_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
+    let s: String = builder_to_string(sb);
+    Free#(sb.ptr as Ptr<Bit<8>>);
+    term s;
+};
+
 // bool_json — the JSON literal for a Bool.
 defn bool_json(b: Bool) [true][term == "true" || term == "false"] -> String {
     when b {
@@ -110,21 +189,68 @@ defn bool_json(b: Bool) [true][term == "true" || term == "false"] -> String {
     term "false";
 };
 
+// ev_delta — the `,"text":<quoted>` tail of an assistant-delta object.
+defn ev_delta(sb: StringBuilder, text: String)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    term json_quote_into(append_str(sb, ",\"text\":"), text);
+};
+
+// ev_tool_call — the id/name/args tail; `args` is spliced verbatim (already
+// JSON), never re-encoded.
+defn ev_tool_call(sb: StringBuilder, id: String, name: String, args: String)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    let s1: StringBuilder = json_quote_into(append_str(sb, ",\"id\":"), id);
+    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"name\":"), name);
+    term append_str(append_str(s2, ",\"args\":"), args);
+};
+
+// ev_tool_result — the id/ok/output tail.
+defn ev_tool_result(sb: StringBuilder, id: String, ok: Bool, body: String)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    let s1: StringBuilder = json_quote_into(append_str(sb, ",\"id\":"), id);
+    let s2: StringBuilder = append_str(append_str(s1, ",\"ok\":"), bool_json(ok));
+    term json_quote_into(append_str(s2, ",\"output\":"), body);
+};
+
+// ev_turn_end — the reason/tokens tail (the tokens object is closed here; the
+// event object is closed by the caller).
+defn ev_turn_end(sb: StringBuilder, reason: String, tin: Int, tout: Int)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    let s1: StringBuilder = json_quote_into(append_str(sb, ",\"reason\":"), reason);
+    let s2: StringBuilder = append_str(append_str(append_str(s1, ",\"tokens\":{\"in\":"), (tin as String)), ",\"out\":");
+    term append_str(append_str(s2, (tout as String)), "}");
+};
+
+// ev_error — the message tail.
+defn ev_error(sb: StringBuilder, message: String)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    term json_quote_into(append_str(sb, ",\"message\":"), message);
+};
+
 // event_to_json — one event as a single JSON object, no trailing newline.
+// Built in ONE builder: the previous `+` chain allocated a fresh String per
+// concatenation and a per-quoted-String escape buffer (issue #70).
 defn event_to_json(e: Event) [true][term::Length >= 2] -> String {
-    term match e {
-        AssistantDelta(text) => "{\"type\":" + json_quote(event_type(e)) + ",\"text\":" + json_quote(text) + "}",
-        ToolCall(id, name, args) => "{\"type\":" + json_quote(event_type(e)) + ",\"id\":" + json_quote(id)
-            + ",\"name\":" + json_quote(name)
-            + ",\"args\":" + args + "}",
-        ToolResult(id, ok, body) => "{\"type\":" + json_quote(event_type(e)) + ",\"id\":" + json_quote(id)
-            + ",\"ok\":" + bool_json(ok)
-            + ",\"output\":" + json_quote(body) + "}",
-        TurnEnd(reason, tokens_in, tokens_out) => "{\"type\":" + json_quote(event_type(e)) + ",\"reason\":" + json_quote(reason)
-            + ",\"tokens\":{\"in\":" + (tokens_in as String)
-            + ",\"out\":" + (tokens_out as String) + "}}",
-        ErrorEvent(message) => "{\"type\":" + json_quote(event_type(e)) + ",\"message\":" + json_quote(message) + "}",
+    let sb: StringBuilder = append_str(new_builder(), "{\"type\":");
+    sb = json_quote_into(sb, event_type(e));
+    sb = match e {
+        AssistantDelta(text) => ev_delta(sb, text),
+        ToolCall(id, name, args) => ev_tool_call(sb, id, name, args),
+        ToolResult(id, ok, body) => ev_tool_result(sb, id, ok, body),
+        TurnEnd(reason, tin, tout) => ev_turn_end(sb, reason, tin, tout),
+        ErrorEvent(message) => ev_error(sb, message),
     };
+    term ev_finish(append_str(sb, "}"));
 };
 
 // event_line — one event as a JSONL record: the object plus the line terminator.

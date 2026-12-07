@@ -50,6 +50,7 @@ import "std/json.bv";
 import "std/result.bv";
 import "std/os/fs.bv";
 import "std/string_c.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./protocol.bv";
 
 // ── Data model (DESIGN.md §5) ────────────────────────────────────────────
@@ -146,41 +147,54 @@ defn tool_msg(text: String, call_id: String)
 
 // ── Encoding (message -> one JSON object) ────────────────────────────────
 
-// sess_tool_calls_json_at — fold `calls[i..n)` into `acc`, each as a compact
-// object with `id`/`name` escaped and `args` spliced verbatim.
-defn sess_tool_calls_json_at(calls: List<ToolCall>, i: Int, acc: String)
-    [i >= 0][term::Length >= 0]
-    -> String
+// sess_tool_calls_json_at — fold `calls[i..n)` into `sb`, each as a compact
+// object with `id`/`name` escaped and `args` spliced verbatim. Built directly
+// into the builder (issue #70): no per-call String, no repeated `+`.
+defn sess_tool_calls_json_at(calls: List<ToolCall>, i: Int, sb: StringBuilder)
+    [i >= 0][term.used >= sb.used]
+    -> StringBuilder
 {
     when i >= calls.Count#() {
-        term acc + "]";
+        term append_str(sb, "]");
     };
-    let sep: String = "";
+    let acc: StringBuilder = sb;
     when i > 0 {
-        sep = ",";
+        acc = append_str(acc, ",");
     };
     let c: ToolCall = calls[i];
-    term sess_tool_calls_json_at(calls, i + 1,
-        acc + sep + "{\"id\":" + json_quote(c.id)
-            + ",\"name\":" + json_quote(c.name)
-            + ",\"args\":" + c.args + "}");
+    let s1: StringBuilder = json_quote_into(append_str(acc, "{\"id\":"), c.id);
+    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"name\":"), c.name);
+    let s3: StringBuilder = append_str(append_str(s2, ",\"args\":"), c.args);
+    term sess_tool_calls_json_at(calls, i + 1, append_str(s3, "}"));
+};
+
+// sess_finish — copy a session builder into an owned String and release the
+// builder's `Malloc#` buffer.
+defn sess_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
+    let s: String = builder_to_string(sb);
+    Free#(sb.ptr as Ptr<Bit<8>>);
+    term s;
 };
 
 // sess_tool_calls_json — the `tool_calls` array for a message (`[]` when empty).
 defn sess_tool_calls_json(calls: List<ToolCall>) [true][term::Length >= 2] -> String {
-    term sess_tool_calls_json_at(calls, 0, "[");
+    term sess_finish(sess_tool_calls_json_at(calls, 0, append_str(new_builder(), "[")));
 };
 
 // message_line — one message as a single JSON object, no trailing newline.
-// The role-specific field is included so the shape is stable per role.
+// The role-specific field is included so the shape is stable per role. Built
+// in ONE builder (issue #70); every string field is escaped straight into it.
 defn message_line(m: Message) [true][term::Length >= 2] -> String {
-    let base: String = "{\"role\":" + json_quote(sess_role_wire(m.role))
-        + ",\"text\":" + json_quote(m.text);
+    let sb: StringBuilder = append_str(new_builder(), "{\"role\":");
+    sb = json_quote_into(sb, sess_role_wire(m.role));
+    sb = json_quote_into(append_str(sb, ",\"text\":"), m.text);
     term match m.role {
-        Role.System => base + "}",
-        Role.User => base + "}",
-        Role.Assistant => base + ",\"tool_calls\":" + sess_tool_calls_json(m.tool_calls) + "}",
-        Role.Tool => base + ",\"tool_call_id\":" + json_quote(m.tool_call_id) + "}",
+        Role.System => sess_finish(append_str(sb, "}")),
+        Role.User => sess_finish(append_str(sb, "}")),
+        Role.Assistant => sess_finish(append_str(
+            sess_tool_calls_json_at(m.tool_calls, 0, append_str(sb, ",\"tool_calls\":[")), "}")),
+        Role.Tool => sess_finish(append_str(
+            json_quote_into(append_str(sb, ",\"tool_call_id\":"), m.tool_call_id), "}")),
     };
 };
 

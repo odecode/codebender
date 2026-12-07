@@ -32,6 +32,7 @@
 // owns no policy and reaches no model, tool, or filesystem.
 
 import "./protocol.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 
 // rnd_result_word — the readable word for a tool result's `ok`.
 defn rnd_result_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
@@ -52,34 +53,45 @@ defn render_event(e: Event) [true][term::Length >= 0] -> String {
     };
 };
 
-// render_events_at — fold `evs[i..n)` into `acc`, one rendered line and a line
-// terminator per event.
-defn render_events_at(evs: List<Event>, i: Int, acc: String)
-    [i >= 0][term::Length >= acc::Length]
-    -> String
+// rnd_finish — copy a render builder into an owned String and release the
+// builder's `Malloc#` buffer.
+defn rnd_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
+    let s: String = builder_to_string(sb);
+    Free#(sb.ptr as Ptr<Bit<8>>);
+    term s;
+};
+
+// render_events_at — fold `evs[i..n)` into `sb`, one rendered line and a line
+// terminator per event. Built in ONE buffer (issue #70): the former
+// `acc + render_event(...) + "\n"` copied the whole accumulated stream at every
+// event, which is O(n²) on a long streamed reply.
+defn render_events_at(evs: List<Event>, i: Int, sb: StringBuilder)
+    [i >= 0][term.used >= sb.used]
+    -> StringBuilder
 {
-    when i >= evs.Count#() { term acc; };
-    term render_events_at(evs, i + 1, acc + render_event(evs[i]) + "\n");
+    when i >= evs.Count#() { term sb; };
+    term render_events_at(evs, i + 1, append_str(append_str(sb, render_event(evs[i])), "\n"));
 };
 
 // render_events — the whole event stream as readable text (each event on its
 // own line, trailing newline).
 defn render_events(evs: List<Event>) [true][term::Length >= 0] -> String {
-    term render_events_at(evs, 0, "");
+    term rnd_finish(render_events_at(evs, 0, new_builder()));
 };
 
-// render_raw_at — fold `evs[i..n)` into `acc`, appending each `event_line`
-// verbatim (the identity on the protocol's own JSONL encoding).
-defn render_raw_at(evs: List<Event>, i: Int, acc: String)
-    [i >= 0][term::Length >= acc::Length]
-    -> String
+// render_raw_at — fold `evs[i..n)` into `sb`, appending each `event_line`
+// verbatim (the identity on the protocol's own JSONL encoding). Built in ONE
+// buffer (issue #70); the former growing `+` was O(n²) over the stream.
+defn render_raw_at(evs: List<Event>, i: Int, sb: StringBuilder)
+    [i >= 0][term.used >= sb.used]
+    -> StringBuilder
 {
-    when i >= evs.Count#() { term acc; };
-    term render_raw_at(evs, i + 1, acc + event_line(evs[i]));
+    when i >= evs.Count#() { term sb; };
+    term render_raw_at(evs, i + 1, append_str(sb, event_line(evs[i])));
 };
 
 // render_raw — the JSONL event stream unchanged, for scripts. Byte-for-byte
 // equal to concatenating `event_line` over the stream.
 defn render_raw(evs: List<Event>) [true][term::Length >= 0] -> String {
-    term render_raw_at(evs, 0, "");
+    term rnd_finish(render_raw_at(evs, 0, new_builder()));
 };
