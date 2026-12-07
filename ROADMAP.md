@@ -97,7 +97,11 @@ and frames are pinned by `tests/tier1/tui.bv` + `.golden`.)
   approval model is deferred (D5).
 - Performance: profile JSON, socket reads, string building.
 - Evaluation: a small task suite run against the harness and against
-  opencode/codex for comparison.
+  opencode/codex for comparison. Landed as `eval/` + `scripts/eval.sh`
+  (issue #71): three deterministic tasks with byte-exact checkers, a runner
+  that records success/turns/tokens/wall/peak-RSS, a seeded-regression
+  self-test, and a cross-harness comparison. Evidence:
+  `eval/results/2026-12-07-*`.
 
 **Acceptance:** a benchmark table we trust, and a task suite that catches
 regressions.

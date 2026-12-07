@@ -1,0 +1,4 @@
+service config
+mode = prod
+retries = 3
+timeout_ms = 1500

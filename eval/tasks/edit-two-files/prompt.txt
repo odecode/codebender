@@ -1,0 +1,1 @@
+Read notes.txt and config.txt in the current directory. Then: 1) append the line "reviewed: yes" to notes.txt, and 2) change the value of "mode" in config.txt from "dev" to "prod". Use your file tools. Do not do anything else.
