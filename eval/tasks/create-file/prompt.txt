@@ -1,0 +1,1 @@
+Create a new file named greeting.txt in the current directory containing exactly two lines: "hello" and then "world", each terminated by a newline. Use your file tools. Do not modify any other file.

@@ -1,0 +1,4 @@
+Project notes
+- owner: otto
+- status: draft
+- next: review the config
