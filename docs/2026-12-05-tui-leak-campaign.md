@@ -23,9 +23,10 @@ drifts ~0.3 MB across sessions, so compare within a run, not across days.
 | + compiler iteration regions (#223) | ~54 KB | ~4.8 MB | on `codebender` (no TUI change) |
 | + iterative JSON parser (stdlib) | ~50 KB | ~4.7 MB | on `codebender` |
 | + aggregate-return escape partitioning (#223 residual) | **~43 KB** | ~4.3 MB | on `codebender` |
+| + per-site allocation partitioning (#223 residual) | **~36.4 KB** | ~4.06 MB | on `codebender` |
 
-**Combined: ~2.7 MB/turn → ~43 KB/turn (~98.4% reduction).** The residual ~43
-KB/turn is not fixed by anything above (see *Remaining*).
+**Combined: ~2.7 MB/turn → ~36.4 KB/turn (~98.7% reduction).** The residual
+~36.4 KB/turn is not fixed by anything above (see *Remaining*).
 
 ## What the leak actually was
 
@@ -151,6 +152,35 @@ evidence gaps kept them barred:
   alloc/concat within noise).
 - **Filed upstream as PR #225** (`fix/aggregate-escape-partition`).
 
+### 10. Per-site allocation partitioning (compiler; on `codebender`)
+Stream 9 left **113 `BARRIER` functions**. The residual is transient storage
+allocated under escape barriers: a callable owning *any* allocation reachable
+from an escape root is emitted as an all-or-nothing barrier, so everything
+below it is plain `malloc` with no owner.
+
+Per-site partition: an escaping `Alloc#`/`Malloc#` site (carrying an
+`analysis_id`) is **permanently untracked** — the walks record it in
+`ReclamationPlan.untracked_allocations`, the emitter marks the IR call
+`; briev.untracked_alloc`, and `reclamation::lower` leaves it plain `malloc`
+(never adopts). The enclosing owner can then be a region for everything else,
+so callee transfer-region results re-home into its frame and are freed at
+leave. Construction sites (no `analysis_id`) keep the owner a barrier —
+conservative, never unsound.
+
+- **Effect:** TUI ~40.0 → **~36.4 KB/turn** (interleaved, 2×40 turns);
+  barriers **113 → 104**; the `coll_resize <- tui_window` per-turn site is
+  gone.
+- **Cost:** none measured (compile-time unchanged within noise).
+- **Residual:** the turn path (`stream_step`, `turn_next`, `delta_step`, …)
+  stays barred — its escaping allocations are returned aggregates
+  (`TurnStep`, the `StreamCall` copy) and publisher/incoming stores, i.e.
+  construction sites with no `analysis_id`. Dominant remaining sites:
+  `builder_string`/`briev_str_substr`/`char_to_str` transfer results and
+  `append_str` (StringBuilder buffer) growth. Needs a parity-safe site
+  identity for construction sites (or an owner-level partitioned-region
+  lowering).
+- **Branch:** `fix/per-site-allocation-partition`.
+
 ## Rejected / dead-end approaches (do not retry)
 
 - **Collection arena (`std/coll_arena.bv`) as a TUI workaround.** Only
@@ -166,13 +196,18 @@ evidence gaps kept them barred:
 
 ## Remaining
 
-The residual **~43 KB/turn** is still storage that escapes the region into
-caller aggregates. Stream 9 reclaimed the publisher/barrier share; what is left
-is dominated by `builder_string`/`to_string` results that **transfer to a null
-parent** because the turn path stays barred by i64 aggregate-handle stores into
-`%State`. Closing it needs **per-site allocation partitioning** (partition the
-returned aggregate: free the container storage, transfer the retained strings),
-and possibly **whole-cluster (SCC) iteration scopes** for the remaining
+The residual **~36.4 KB/turn** is still storage that escapes the region into
+caller aggregates. Stream 9 reclaimed the publisher/barrier share and stream 10
+partitioned the escaping `Alloc#`/`Malloc#` sites; what is left is dominated by
+`builder_string`/`briev_str_substr`/`char_to_str` transfer results and
+`append_str` (StringBuilder buffer) growth, all under the still-barred turn path
+(`stream_step`, `turn_next`, `delta_step`, …). Those functions' escaping
+allocations are **returned aggregates** (`TurnStep`, the `StreamCall` copy) and
+**publisher/incoming stores** — construction sites with no `analysis_id`, so
+stream 10's per-site partition cannot mark them. Closing it needs a parity-safe
+site identity for construction sites (or an owner-level partitioned-region
+lowering that untracks a returned aggregate's construction closure), and
+possibly **whole-cluster (SCC) iteration scopes** for the remaining
 mutual-recursion parse loops. Tracked in Randozart/briev-lang#223.
 
 ## Method / evidence
