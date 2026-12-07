@@ -49,6 +49,16 @@
 //     `default_max_steps`), and each tool's own caps bound its output. A tool
 //     error, an unknown tool, and unparseable args are fed back to the model as
 //     a tool result with ok=false — never fatal.
+//   * COMPACTION (D8, docs/compaction.md): before opening each model call the
+//     loop estimates the transcript and, when it crosses the model's threshold,
+//     runs ONE summarizer model call through the same source, folds the summary
+//     back as `system prefix + summary message + verbatim tail` (the policy is
+//     src/agent/compaction.bv, pure and offline), and carries the prior summary
+//     forward so the next compaction merges (incremental). The summarizer call
+//     is a model call, so it is logged verbatim too (D3) and advances the
+//     scripted cursor; `TurnResult.model_calls` exposes the true count. Every
+//     turn reports the D8 token accounting: `window`, `context_used`,
+//     `context_remaining`.
 //
 // The model is injectable AS DATA, not as a callback: the seam is
 // `model_source.ModelSource` (`Live(endpoint, key)` or `Scripted(bodies)`),
@@ -63,7 +73,9 @@
 // through model_source.
 //
 // Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden) for the
-// settled turn and tests/tier1/loop_step.bv (+ .golden) for the step sequence.
+// settled turn, tests/tier1/loop_step.bv (+ .golden) for the step sequence, and
+// tests/tier1/loop_compaction.bv (+ .golden) for the compaction wiring and the
+// token accounting.
 
 import "std/json.bv";
 import "std/result.bv";
@@ -73,6 +85,7 @@ import "./session.bv";
 import "./prompt.bv";
 import "./request.bv";
 import "./model_source.bv";
+import "./compaction.bv";
 import "../tools/read.bv";
 import "../tools/write.bv";
 import "../tools/edit.bv";
@@ -127,14 +140,25 @@ struct TurnConfig {
 // it produced, why it stopped, and the token totals. `ok` is false only for a
 // model/transport error or an unwritable wire log; a tool error is a normal
 // result fed back to the model, so it leaves `ok` true.
+//
+// `steps` counts the settled model calls in the turn; `model_calls` counts
+// EVERY model call (a compaction summarizer call is a model call but not a
+// step), which is the cursor a scripted source advances by. `window`,
+// `context_used`, and `context_remaining` are the D8 per-turn token accounting:
+// the model's context window, the estimated tokens of the settled transcript,
+// and the room left (`window − used`).
 struct TurnResult {
     ok: Bool;
     messages: List<Message>;
     events: List<Event>;
     reason: String;
     steps: Int;
+    model_calls: Int;
     tokens_in: Int;
     tokens_out: Int;
+    window: Int;
+    context_used: Int;
+    context_remaining: Int;
     error: String;
     persisted: Bool;
 };
@@ -439,11 +463,16 @@ defn with_source(cfg: TurnConfig, src: ModelSource)
     };
 };
 
-// turn_result — package the settled state.
-defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, tin: Int,
-                 tout: Int, persisted: Bool, ok: Bool, reason: String, err: String)
-    [steps >= 0]
-    [term.steps == steps && term.reason == reason && term.ok == ok]
+// turn_result — package the settled state. `calls` is the total model calls
+// this turn (steps + any compaction summarizer calls); `window`/`used`/
+// `remaining` are the D8 token accounting.
+defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, calls: Int,
+                 tin: Int, tout: Int, window: Int, used: Int, remaining: Int,
+                 persisted: Bool, ok: Bool, reason: String, err: String)
+    [steps >= 0 && calls >= 0 && window >= 0 && used >= 0]
+    [term.steps == steps && term.reason == reason && term.ok == ok
+        && term.model_calls == calls && term.window == window
+        && term.context_used == used && term.context_remaining == remaining]
     -> TurnResult
 {
     term TurnResult {
@@ -452,8 +481,12 @@ defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, tin: Int,
         events: events,
         reason: reason,
         steps: steps,
+        model_calls: calls,
         tokens_in: tin,
         tokens_out: tout,
+        window: window,
+        context_used: used,
+        context_remaining: remaining,
         error: err,
         persisted: persisted,
     };
@@ -499,6 +532,17 @@ defn safe_append_wire(path: String, request: String, response: String)
     term append_wire(path, request, response);
 };
 
+// ── compaction wiring (issue #69; D8, docs/compaction.md) ────────────────
+//
+// The policy lives in `compaction.bv` (pure, offline). The loop decides WHEN to
+// invoke it and performs the one impure act: the summarizer model call. Before
+// each model call, the loop estimates the transcript and, when it crosses the
+// model's D8 threshold, runs a summarizer call through the SAME injectable
+// source, folds the summary back (`prefix ++ [summary] ++ tail`), and logs the
+// call verbatim in the D3 sidecar (every model call is logged). The prior
+// summary is threaded forward so the next compaction merges rather than
+// restarts (D8).
+
 // ── the step machine (issue #49) ─────────────────────────────────────────
 //
 // A turn is driven one step at a time so a front end renders deltas as they
@@ -525,6 +569,8 @@ obj TurnState {
     messages: List<Message>;
     events: List<Event>;
     steps: Int;
+    model_calls: Int;
+    summary: String;
     tokens_in: Int;
     tokens_out: Int;
     persisted: Bool;
@@ -546,6 +592,8 @@ obj TurnState {
     defn set_events(v: List<Event>) [true][events.Count#() == v.Count#()] { events = v; };
     defn set_messages(v: List<Message>) [true][messages.Count#() == v.Count#()] { messages = v; };
     defn set_steps(v: Int) [true][steps == v] { steps = v; };
+    defn set_model_calls(v: Int) [true][model_calls == v] { model_calls = v; };
+    defn set_summary(v: String) [true][summary == v] { summary = v; };
     defn set_tokens(uin: Int, uout: Int) [true][tokens_in == uin && tokens_out == uout] {
         tokens_in = uin;
         tokens_out = uout;
@@ -604,6 +652,33 @@ defn emit(st: TurnState, new_evs: List<Event>)
     term new_evs;
 };
 
+// safe_model_call — `model_call` over the turn's configured source at the
+// current model-call cursor, with a total precondition (the state field cannot
+// be proven non-negative through the object). Err is the transport/parse
+// failure or an exhausted script.
+defn safe_model_call(st: TurnState, messages_json: String, tools_json: String)
+    [true][is_ok(term) || is_err(term)]
+    -> Result<ModelExchange, String>
+{
+    when st.model_calls < 0 { term Err("negative model call index"); };
+    term model_call(st.cfg.source, st.model_calls, st.cfg.api_model, messages_json, tools_json);
+};
+
+// apply_plan — fold the summarizer's `summary` back into the turn state: replace
+// the summarized span with the summary message, thread the summary forward, and
+// advance the model-call cursor. The transcript becomes
+// `prefix ++ [summary] ++ tail` (compaction.bv `apply_compaction`).
+defn apply_plan(st: TurnState, plan: CompactionPlan, summary: String)
+    [plan.needed == true]
+    [term.messages.Count#() == st.messages.Count#()]
+    -> TurnState
+{
+    st.set_model_calls(st.model_calls + 1);
+    st.set_summary(summary);
+    st.set_messages(apply_compaction(plan, summary));
+    term st;
+};
+
 // call_is_idle — is no streaming call open?
 defn call_is_idle(c: StreamCall)
     [true][term == true || term == false]
@@ -617,7 +692,8 @@ defn call_is_idle(c: StreamCall)
 
 // finish_turn — settle the turn with `reason` (no error).
 defn finish_turn(st: TurnState, reason: String)
-    [true][term.done == true && term.reason == reason]
+    [true][term.done == true && term.reason == reason
+        && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     let evs: List<Event> = emit(st, one_event(Event.TurnEnd(reason, st.tokens_in, st.tokens_out)));
@@ -630,7 +706,8 @@ defn finish_turn(st: TurnState, reason: String)
 // fail_turn — settle the turn on a model/transport/wire error. `ok` becomes
 // false; a tool error never reaches here (it is a normal result).
 defn fail_turn(st: TurnState, msg: String)
-    [true][term.done == true && term.state.ok == false]
+    [true][term.done == true && term.state.ok == false
+        && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     let e1: List<Event> = emit(st, one_event(Event.ErrorEvent(msg)));
@@ -644,7 +721,7 @@ defn fail_turn(st: TurnState, msg: String)
 
 // delta_step — one streamed content piece.
 defn delta_step(st: TurnState, t: String)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     let evs: List<Event> = emit(st, one_event(Event.AssistantDelta(t)));
@@ -653,7 +730,7 @@ defn delta_step(st: TurnState, t: String)
 
 // pending_step — a read that completed no event.
 defn pending_step(st: TurnState)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     let none: List<Event> = [];
@@ -663,7 +740,7 @@ defn pending_step(st: TurnState)
 // settle_step — the stream ended: settle the reply, log the D3 wire, append the
 // assistant message, and either finish (no tool calls) or move to dispatch.
 defn settle_step(st: TurnState)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     let rr: Result<Reply, String> = stream_call_reply(st.call);
@@ -695,7 +772,7 @@ defn settle_step(st: TurnState)
 
 // read_step — one pull from the open stream, dispatching what it settled.
 defn read_step(st: TurnState)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     let step: StreamStep = stream_call_next(st.call);
@@ -712,24 +789,53 @@ defn read_step(st: TurnState)
 // `max_steps`), then pull one read. The request `messages`/`tools` fragments are
 // rebuilt per call (the transcript changed) but the `tools` array is the
 // session-cached `cfg.tools_json` (issue #65).
+//
+// Before opening the main call, the loop compacts (D8): when the estimated
+// transcript crosses the model's threshold, one summarizer model call is made
+// through the same source, logged verbatim (D3), and folded back so the request
+// that follows is `system prefix + summary message + verbatim tail`. The
+// summarizer consumes a scripted body, so the scripted cursor is the total
+// `model_calls` (not `steps`, which counts only the settled main calls).
 defn stream_step(st: TurnState)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     when call_is_idle(st.call) {
         when st.steps >= st.cfg.max_steps {
             term finish_turn(st, "max_steps");
         };
+        // Compaction gate (D8): compact only when the transcript crosses the
+        // model's threshold. `plan.needed` is false otherwise, so the no-op path
+        // costs one estimate and nothing else. `comp_imax` clamps the window up
+        // to the reserve floor and the keep budget up to 0; its post `term >= b`
+        // is what discharges `plan_compaction`'s preconditions (the prover
+        // cannot unfold the imported constants in a postcondition).
+        let window: Int = comp_imax(window_for(st.cfg.model_id), RESERVE_MIN);
+        let keep: Int = comp_imax(default_keep(), 0);
+        let plan: CompactionPlan = plan_compaction(st.messages, window, keep, st.summary);
+        when plan.needed == true {
+            let sr: Result<ModelExchange, String> =
+                safe_model_call(st, messages_to_openai_json([user_msg(plan.prompt)]), "[]");
+            when is_err(sr) {
+                term fail_turn(st, unwrap_err(sr));
+            };
+            let ex: ModelExchange = unwrap(sr);
+            when safe_append_wire(st.cfg.wire_path, ex.request, ex.response) == false {
+                term fail_turn(st, "cannot write wire log " + st.cfg.wire_path);
+            };
+            let _applied: TurnState = apply_plan(st, plan, ex.reply.text);
+        };
         let mjson: String = messages_to_openai_json(st.messages);
         let tjson: String = st.cfg.tools_json;
         let request: String = build_stream_request(st.cfg.api_model, mjson, tjson);
         let opened: Result<StreamCall, String> =
-            stream_call_open(st.src, st.steps, st.cfg.api_model, mjson, tjson);
+            stream_call_open(st.src, st.model_calls, st.cfg.api_model, mjson, tjson);
         when is_err(opened) {
             term fail_turn(st, unwrap_err(opened));
         };
         st.set_call(unwrap(opened));
         st.set_request(request);
+        st.set_model_calls(st.model_calls + 1);
     };
     term read_step(st);
 };
@@ -737,7 +843,7 @@ defn stream_step(st: TurnState)
 // dispatch_step — run the next pending tool call, or, when all are run, bound
 // the turn or return to streaming.
 defn dispatch_step(st: TurnState)
-    [true][term.state.steps >= st.steps]
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
     when st.call_index >= st.calls.Count#() {
@@ -766,7 +872,8 @@ defn dispatch_step(st: TurnState)
 // system message when the transcript is empty) and return the explicit state.
 defn turn_begin(cfg: TurnConfig, history: List<Message>, user_text: String)
     [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
-    [term.steps == 0 && term.steps >= 0 && term.messages.Count#() >= history.Count#()
+    [term.steps == 0 && term.steps >= 0 && term.model_calls == 0 && term.model_calls >= 0
+        && term.messages.Count#() >= history.Count#()
         && term.done == false && term.ok == true]
     -> TurnState
 {
@@ -786,6 +893,8 @@ defn turn_begin(cfg: TurnConfig, history: List<Message>, user_text: String)
         messages: msgs1,
         events: [],
         steps: 0,
+        model_calls: 0,
+        summary: "",
         tokens_in: 0,
         tokens_out: 0,
         persisted: persisted1,
@@ -805,7 +914,7 @@ defn turn_begin(cfg: TurnConfig, history: List<Message>, user_text: String)
 // `events` are the events this step produced; `done` is true once the turn has
 // settled, with `reason` set.
 defn turn_next(state: TurnState)
-    [true][term.state.steps >= state.steps]
+    [true][term.state.steps >= state.steps && term.state.model_calls >= state.model_calls]
     -> TurnStep
 {
     when state.done {
@@ -817,18 +926,23 @@ defn turn_next(state: TurnState)
     term stream_step(state);
 };
 
-// turn_result_from — package a settled state.
+// turn_result_from — package a settled state, computing the D8 token
+// accounting over the settled transcript (window, estimated used, remaining).
 defn turn_result_from(st: TurnState)
-    [st.steps >= 0][term.steps == st.steps && term.reason == st.reason && term.ok == st.ok]
+    [st.steps >= 0 && st.model_calls >= 0]
+    [term.steps == st.steps && term.reason == st.reason && term.ok == st.ok
+        && term.model_calls == st.model_calls]
     -> TurnResult
 {
-    term turn_result(st.messages, st.events, st.steps, st.tokens_in, st.tokens_out,
-        st.persisted, st.ok, st.reason, st.error);
+    let w: Int = comp_imax(window_for(st.cfg.model_id), 0);
+    let used: Int = transcript_tokens(st.messages);
+    term turn_result(st.messages, st.events, st.steps, st.model_calls, st.tokens_in,
+        st.tokens_out, w, used, w - used, st.persisted, st.ok, st.reason, st.error);
 };
 
 // drive — pull `turn_next` until the turn settles.
 defn drive(st: TurnState)
-    [st.steps >= 0][term.steps >= 0]
+    [st.steps >= 0 && st.model_calls >= 0][term.steps >= 0 && term.model_calls >= 0]
     -> TurnResult
 {
     when st.done { term turn_result_from(st); };
@@ -840,7 +954,7 @@ defn drive(st: TurnState)
 // `turn_next`, so existing callers are unchanged.
 defn run_turn(cfg: TurnConfig, history: List<Message>, user_text: String)
     [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
-    [term.steps >= 0 && term.messages.Count#() >= history.Count#()]
+    [term.steps >= 0 && term.model_calls >= 0 && term.messages.Count#() >= history.Count#()]
     -> TurnResult
 {
     let st: TurnState = turn_begin(cfg, history, user_text);

@@ -1,0 +1,28 @@
+window=200000 threshold=170000
+before_tokens=262207
+before_over_threshold=true
+ok=true reason=stop steps=1 model_calls=2
+acct_window=200000 used=86 remaining=199914
+remaining_positive=true
+used_below_threshold=true
+--- transcript ---
+{"role":"system","text":"SYS: loop compaction fixture"}
+{"role":"user","text":"[compaction summary]\u000aSUMMARY-OF-EARLIER-TURNS"}
+{"role":"user","text":"recent: keep me"}
+{"role":"assistant","text":"recent: and me","tool_calls":[]}
+{"role":"user","text":"Continue please."}
+{"role":"assistant","text":"Done after compaction.","tool_calls":[]}
+--- end ---
+plan_needed=true
+plan_summarize=2 plan_tail=3
+wire_records=2
+summarizer_record_verbatim=true
+main_record_verbatim=true
+main_req_shorter=true
+main_has_summary=true
+main_has_summary_text=true
+main_has_tail=true
+main_excludes_big1=true
+main_excludes_big2=true
+summarizer_has_big1=true
+summarizer_has_big2=true

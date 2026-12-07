@@ -612,7 +612,7 @@ defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
 // events and redrawing after every step. This is the live path: the frame is
 // painted per step, not once at the end.
 defn tui_pump(ts: TurnState, st: TuiState, cols: Int, rows: Int, ansi: Bool)
-    [cols > 0 && rows > 0][term.loop.steps >= ts.steps]
+    [cols > 0 && rows > 0][term.loop.steps >= ts.steps && term.loop.model_calls >= ts.model_calls]
     -> TuiTurn
 {
     when ts.done { term TuiTurn { loop: ts, tui: st }; };
@@ -629,7 +629,7 @@ defn tui_drive(cfg: TurnConfig, history: List<Message>, user_text: String,
                st: TuiState, cols: Int, rows: Int, ansi: Bool)
     [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""
         && cols > 0 && rows > 0]
-    [term.loop.steps >= 0]
+    [term.loop.steps >= 0 && term.loop.model_calls >= 0]
     -> TuiTurn
 {
     st.set_input("");
@@ -684,7 +684,7 @@ defn tui_run_lines_at(base: TurnConfig, source: ModelSource, bodies: List<String
     let cfg: TurnConfig = with_source(base, turn_src);
     let tt: TuiTurn = tui_drive(cfg, history, line, st, cols, rows, ansi);
     term tui_run_lines_at(base, source, bodies, scripted, lines, i + 1,
-        consumed + tt.loop.steps, tt.loop.messages, tt.tui, cols, rows, ansi);
+        consumed + tt.loop.model_calls, tt.loop.messages, tt.tui, cols, rows, ansi);
 };
 
 // tui_run_lines — the whole non-tty / scripted session: one turn per non-blank
