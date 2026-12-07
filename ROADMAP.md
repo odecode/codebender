@@ -93,8 +93,11 @@ and frames are pinned by `tests/tier1/tui.bv` + `.golden`.)
 ## Phase 6 — Hardening, performance, evaluation
 
 - Context management: truncation, summarization, token accounting.
-- Safety: the minimal floor is in place (audit log, caps); the three-mode
-  approval model is deferred (D5).
+- Safety: the minimal floor is in place and audited across the whole tool
+  surface (issue #72) — a verbatim audit log (`<session>.audit.jsonl`),
+  bounded execution (timeouts, output caps), and a hardline floor. Coverage
+  table and known gaps: [docs/safety-floor.md](docs/safety-floor.md). The
+  three-mode approval model is deferred (D5).
 - Performance: profile JSON, socket reads, string building.
 - Evaluation: a small task suite run against the harness and against
   opencode/codex for comparison. Landed as `eval/` + `scripts/eval.sh`

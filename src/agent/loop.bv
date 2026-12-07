@@ -86,6 +86,7 @@ import "./prompt.bv";
 import "./request.bv";
 import "./model_source.bv";
 import "./compaction.bv";
+import "./audit.bv";
 import "../tools/read.bv";
 import "../tools/write.bv";
 import "../tools/edit.bv";
@@ -104,6 +105,12 @@ defn default_max_steps() [true][term == 16] -> Int {
 // tools' own default is not visible across the import, so the loop names the
 // same number in one place.
 const LOOP_DEFAULT_MAX_MATCHES: Int = 200;
+
+// Byte cap on the tool result copied into the audit log. Tool output is already
+// bounded by each tool's own cap; this is the D5 audit's own bound, so a single
+// record can never grow without limit. The truncation marker travels with it
+// and the record's `truncated` flag is set.
+const LOOP_AUDIT_MAX_BYTES: Int = 65536;
 
 // ── value types ──────────────────────────────────────────────────────────
 
@@ -133,6 +140,10 @@ struct TurnConfig {
     source: ModelSource;
     session_path: String;
     wire_path: String;
+    // The D5 audit log, derived from the session path (`<session>.audit.jsonl`).
+    // Not a caller parameter: every session gets one, so the whole tool surface
+    // and the model path are recorded without each front end remembering to.
+    audit_path: String;
     max_steps: Int;
 };
 
@@ -412,6 +423,7 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
     [max_steps > 0 && session_path != "" && wire_path != ""]
     [term.max_steps == max_steps && term.max_steps > 0
         && term.session_path == session_path && term.wire_path == wire_path
+        && term.audit_path == session_path + ".audit.jsonl"
         && term.model_id == model_id && term.api_model::Length > 0
         && term.system_prompt::Length > 0 && term.tools_json::Length >= 2]
     -> TurnConfig
@@ -420,6 +432,9 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
     // The wire id comes from the model table (the internal id and the provider
     // slug differ); an unknown id resolves to itself.
     let api_model: String = model_meta(model_id).api_id;
+    // The audit log sits beside the session (D5); deriving it here means every
+    // caller gets it without passing it.
+    let audit: String = session_path + ".audit.jsonl";
     term TurnConfig {
         cwd: cwd,
         model_id: model_id,
@@ -430,6 +445,7 @@ defn make_turn_config(cwd: String, model_id: String, tools: List<ToolDoc>,
         source: source,
         session_path: session_path,
         wire_path: wire_path,
+        audit_path: audit,
         max_steps: max_steps,
     };
 };
@@ -446,6 +462,7 @@ defn with_source(cfg: TurnConfig, src: ModelSource)
         && term.api_model == cfg.api_model && term.tools.Count#() == cfg.tools.Count#()
         && term.tools_json == cfg.tools_json
         && term.session_path == cfg.session_path && term.wire_path == cfg.wire_path
+        && term.audit_path == cfg.audit_path
         && term.max_steps == cfg.max_steps && term.cwd == cfg.cwd]
     -> TurnConfig
 {
@@ -459,6 +476,7 @@ defn with_source(cfg: TurnConfig, src: ModelSource)
         source: src,
         session_path: cfg.session_path,
         wire_path: cfg.wire_path,
+        audit_path: cfg.audit_path,
         max_steps: cfg.max_steps,
     };
 };
@@ -530,6 +548,39 @@ defn safe_append_wire(path: String, request: String, response: String)
 {
     when path == "" { term false; };
     term append_wire(path, request, response);
+};
+
+// safe_record_model_call — `record_model_call` with a total precondition. The
+// audit path and model id come from a validated `TurnConfig`, but the compiler
+// cannot see that through the state object, so the empty cases are explicit.
+defn safe_record_model_call(path: String, model: String, request: String, response: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    when path == "" { term false; };
+    when model == "" { term false; };
+    term record_model_call(path, model, request, response);
+};
+
+// safe_record_tool_call — `record_tool_call` with a total precondition.
+defn safe_record_tool_call(path: String, tool: String, args: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    when path == "" { term false; };
+    when tool == "" { term false; };
+    term record_tool_call(path, tool, args);
+};
+
+// safe_record_tool_run — `record_tool_run` with a total precondition.
+defn safe_record_tool_run(path: String, tool: String, ok: Bool, text: String, max_bytes: Int)
+    [true][term == true || term == false]
+    -> Bool
+{
+    when path == "" { term false; };
+    when tool == "" { term false; };
+    when max_bytes < 0 { term false; };
+    term record_tool_run(path, tool, ok, text, max_bytes);
 };
 
 // ── compaction wiring (issue #69; D8, docs/compaction.md) ────────────────
@@ -748,8 +799,16 @@ defn settle_step(st: TurnState)
         term fail_turn(st, unwrap_err(rr));
     };
     let reply: Reply = unwrap(rr);
-    when safe_append_wire(st.cfg.wire_path, st.request, stream_call_response(st.call)) == false {
+    // Read the raw response ONCE: the live path accumulates it, so quoting it
+    // twice would be wasteful. Both the D3 wire log and the D5 audit log get
+    // the same bytes.
+    let response: String = stream_call_response(st.call);
+    when safe_append_wire(st.cfg.wire_path, st.request, response) == false {
         term fail_turn(st, "cannot write wire log " + st.cfg.wire_path);
+    };
+    // D5: every model call is recorded verbatim in the audit log too.
+    when safe_record_model_call(st.cfg.audit_path, st.cfg.api_model, st.request, response) == false {
+        term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
     };
     let _c: Int = stream_call_close(st.call);
     st.set_call(StreamCall.Idle);
@@ -823,6 +882,10 @@ defn stream_step(st: TurnState)
             when safe_append_wire(st.cfg.wire_path, ex.request, ex.response) == false {
                 term fail_turn(st, "cannot write wire log " + st.cfg.wire_path);
             };
+            // D5: the summarizer call is a model call, so it is audited too.
+            when safe_record_model_call(st.cfg.audit_path, st.cfg.api_model, ex.request, ex.response) == false {
+                term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
+            };
             let _applied: TurnState = apply_plan(st, plan, ex.reply.text);
         };
         let mjson: String = messages_to_openai_json(st.messages);
@@ -858,7 +921,15 @@ defn dispatch_step(st: TurnState)
         term TurnStep { events: none, state: st, done: false, reason: "" };
     };
     let call: ToolCall = st.calls[st.call_index];
+    // D5: record the call (verbatim args) before it runs, and the result after.
+    // The whole tool surface goes through here, so no tool is unaudited.
+    when safe_record_tool_call(st.cfg.audit_path, call.name, call.args) == false {
+        term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
+    };
     let run: ToolRun = dispatch_tool(st.cfg.cwd, call.name, call.args);
+    when safe_record_tool_run(st.cfg.audit_path, call.name, run.ok, run.text, LOOP_AUDIT_MAX_BYTES) == false {
+        term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
+    };
     let tm: Message = tool_msg(run.text, call.id);
     let landed: Bool = safe_append_message(st.cfg.session_path, tm);
     st.set_persisted(st.persisted && landed);

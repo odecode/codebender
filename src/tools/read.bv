@@ -13,7 +13,9 @@
 // starts, so a caller pages a large file instead of pulling it whole. A file
 // larger than the window reports `truncated = true` and the FULL size in
 // `total_bytes`; `content` stays byte-exact — the human marker is added by
-// `render_read`, never stored. `max_bytes <= 0` selects DEFAULT_MAX_BYTES.
+// `render_read`, never stored. `max_bytes <= 0` selects DEFAULT_MAX_BYTES; a
+// positive request is clamped to READ_MAX_BYTES, so the window is always
+// bounded (D5) even when the caller asks for the whole file.
 //
 // Layer: L5 agent (src/tools/*). Depends only on std/os/fs.bv (file I/O) and
 // std/result.bv (error values).
@@ -24,6 +26,12 @@ import "std/os/fs.bv";
 // The default read window: large enough for ordinary source files, small
 // enough that a stray huge file cannot blow the loop's context.
 const READ_DEFAULT_MAX_BYTES: Int = 65536;
+
+// The hard ceiling a request cannot exceed. `max_bytes` is caller-set, so
+// without a ceiling a model could ask for a whole gigabyte and the "bounded"
+// read would not be bounded (D5: bounded execution). A request may ask for a
+// *smaller* window; it may not lift the cap. Matches bash's MAX_MAX_OUTPUT.
+const READ_MAX_BYTES: Int = 1048576;
 
 // ── value types ──────────────────────────────────────────────────────────
 
@@ -56,9 +64,11 @@ defn read_clamp_offset(off: Int) [true][term >= 0] -> Int {
     term off;
 };
 
-// read_effective_cap — the byte cap actually used (default when <= 0).
+// read_effective_cap — the byte cap actually used: the default when <= 0, a
+// request clamped to READ_MAX_BYTES, so the window is always bounded (D5).
 defn read_effective_cap(max_bytes: Int) [true][term > 0] -> Int {
     when max_bytes <= 0 { term READ_DEFAULT_MAX_BYTES; };
+    when max_bytes > READ_MAX_BYTES { term READ_MAX_BYTES; };
     term max_bytes;
 };
 

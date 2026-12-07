@@ -7,8 +7,11 @@
 //   * a file containing a NUL byte is treated as BINARY and skipped;
 //   * matches are reported as `path:line: text` with 1-based line numbers and
 //     paths relative to the search root, files in sorted order;
-//   * output is bounded by `max_matches`; when the cap is reached the result is
-//     flagged truncated and `render_grep` appends an explicit marker line.
+//   * output is bounded by BOTH a match count (`max_matches`) and bytes: each
+//     hit line is capped at `GREP_MAX_LINE_BYTES` and the rendered output at
+//     `GREP_MAX_BYTES`. Reaching the match cap flags the result truncated; a
+//     capped line and a capped aggregate each carry an explicit marker line
+//     (issue #39 — the count alone did not bound a pathological long line).
 //
 // The walk rules (sorted, dot-directories skipped) live in `./tree.bv`.
 //
@@ -23,7 +26,21 @@ import { resolve_path, join_path, walk_files, errno_name } from "./tree.bv";
 // Default cap on returned matches; a request may lower it.
 const DEFAULT_MAX_MATCHES: Int = 200;
 
-// Appended as a final line when the cap was reached. Greppable by design.
+// Byte cap on a single hit's text. The match-count cap alone does NOT bound the
+// output: a pathologically long line (a minified bundle, one-line JSON, a
+// generated file) is one match but can be megabytes, so it would be returned
+// whole and blow the context budget (issue #39). Each hit line is therefore
+// also capped, with an explicit marker.
+const GREP_MAX_LINE_BYTES: Int = 2048;
+
+// Appended to a hit line whose text was capped (issue #39).
+const GREP_LINE_MARKER: String = "[codebender: line truncated]";
+
+// Total byte cap on the rendered output — all hit lines plus markers. Bounds
+// the aggregate even when every line is at GREP_MAX_LINE_BYTES (issue #39).
+const GREP_MAX_BYTES: Int = 65536;
+
+// Appended as a final line when the match cap was reached. Greppable by design.
 const GREP_TRUNCATION_MARKER: String = "[codebender: grep output truncated]";
 
 // GrepHit — one matching line, 1-based `line`, `path` relative to the root.
@@ -83,9 +100,19 @@ export defn has_nul(s: String, i: Int) [i >= 0][term == true || term == false] -
 
 // ── line scan ────────────────────────────────────────────────────────────
 
+// grep_cap_line — `text` unchanged when it is no longer than
+// GREP_MAX_LINE_BYTES; otherwise the first GREP_MAX_LINE_BYTES bytes followed
+// by the explicit line marker. This is the per-hit byte bound (issue #39): a
+// single pathological line can no longer be returned whole.
+export defn grep_cap_line(text: String) [true][term::Length >= 0] -> String {
+    when text::Length <= GREP_MAX_LINE_BYTES { term text; };
+    term text[0:GREP_MAX_LINE_BYTES] + GREP_LINE_MARKER;
+};
+
 // scan_line — test one line `content[start:end]` (terminator excluded) and
 // append a hit when it matches and the cap is not yet reached. Reaching the
-// cap on a real match sets `truncated` and drops the match.
+// cap on a real match sets `truncated` and drops the match. A stored hit's
+// text is capped by `grep_cap_line`.
 defn scan_line(path: String, content: String, pattern: String, hits: List<GrepHit>,
                trunc: Bool, max: Int, line: Int, start: Int, end: Int)
     [true][term.hits.Count#() >= 0] -> GrepState {
@@ -96,7 +123,7 @@ defn scan_line(path: String, content: String, pattern: String, hits: List<GrepHi
     when hits.Count#() >= max {
         term GrepState { hits: hits, truncated: true };
     };
-    hits <- GrepHit { path: path, line: line, text: text };
+    hits <- GrepHit { path: path, line: line, text: grep_cap_line(text) };
     term GrepState { hits: hits, truncated: trunc };
 };
 
@@ -179,12 +206,23 @@ export defn grep(req: GrepRequest, cwd: String) [true][term.ok == true || term.o
     term grep_ok(st.hits, st.truncated);
 };
 
+// grep_cap_bytes — cap the assembled output at GREP_MAX_BYTES, appending the
+// count marker when it was cut so a reader can tell it was bounded (issue #39).
+// The output is then bounded by `GREP_MAX_BYTES + marker` regardless of how
+// many matches or how long each line was.
+export defn grep_cap_bytes(s: String) [true][term::Length >= 0] -> String {
+    when s::Length <= GREP_MAX_BYTES { term s; };
+    term s[0:GREP_MAX_BYTES] + GREP_TRUNCATION_MARKER;
+};
+
 // render_grep — one `path:line: text` per hit; a final marker line when the
-// cap was hit. An error renders as a single `error: ...` line.
+// match cap was hit, or when the byte cap cut the aggregate. An error renders
+// as a single `error: ...` line.
 export defn render_grep(r: GrepResult) [true][term::Length >= 0] -> String {
     when r.ok == false { term "error: " + r.error; };
     let sb = new_builder();
-    term render_grep_loop(r, sb, 0);
+    let body: String = render_grep_loop(r, sb, 0);
+    term grep_cap_bytes(body);
 };
 
 defn render_grep_loop(r: GrepResult, sb: StringBuilder, i: Int)

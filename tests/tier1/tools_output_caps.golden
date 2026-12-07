@@ -1,0 +1,6 @@
+line_short_passthrough=true
+line_capped shorter=true bounded=true marker=true
+grep_total shorter=true marker=true
+glob_total shorter=true marker=true
+huge_written=true huge_bytes=131080
+grep_huge ok=true n=1 rendered_bounded=true line_marker=true needle_kept=true

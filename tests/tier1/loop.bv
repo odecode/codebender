@@ -42,6 +42,10 @@ const LB_SESSION2: String = "/tmp/codebender-loop-session-max.jsonl";
 const LB_WIRE2: String = "/tmp/codebender-loop-wire-max.jsonl";
 const LB_SESSION3: String = "/tmp/codebender-loop-session-err.jsonl";
 const LB_WIRE3: String = "/tmp/codebender-loop-wire-err.jsonl";
+// The D5 audit log is derived from the session path (`<session>.audit.jsonl`).
+const LB_AUDIT: String = "/tmp/codebender-loop-session.jsonl.audit.jsonl";
+const LB_AUDIT2: String = "/tmp/codebender-loop-session-max.jsonl.audit.jsonl";
+const LB_AUDIT3: String = "/tmp/codebender-loop-session-err.jsonl.audit.jsonl";
 
 // ── small helpers ────────────────────────────────────────────────────────
 
@@ -273,6 +277,7 @@ node main [done == false][done == true] {
     lb_write(LB_TARGET, "hello world\n");
     remove_file(LB_SESSION);
     remove_file(LB_WIRE);
+    remove_file(LB_AUDIT);
 
     let edit_body: String = lb_edit_body(LB_TARGET, "world", "briev");
     let final_body: String = lb_text_body("Edited the file.");
@@ -314,9 +319,28 @@ node main [done == false][done == true] {
     println!("req1_verbatim=" + lb_bool(lb_contains(wire, json_quote(want1))));
     println!("resp1_verbatim=" + lb_bool(lb_contains(wire, json_quote(final_body))));
 
+    // D5 (issue #72): the audit log records EVERY model call and EVERY tool
+    // call verbatim — the whole floor, not just the wire sidecar. The model
+    // request/response are byte-identical to `json_quote` (one escaping
+    // convention across the harness); the tool call's args and result are the
+    // bytes the loop dispatched and fed back.
+    let audit: String = lb_read(LB_AUDIT);
+    println!("== audit ==");
+    println!("tool_call_logged=" + lb_bool(lb_contains(audit, "\"kind\":\"tool_call\"")));
+    println!("tool_name_logged=" + lb_bool(lb_contains(audit, "\"name\":\"edit\"")));
+    println!("tool_args_verbatim=" + lb_bool(lb_contains(audit, "old_string")));
+    println!("tool_result_logged=" + lb_bool(lb_contains(audit, "\"kind\":\"tool_result\"")));
+    println!("tool_result_ok=" + lb_bool(lb_contains(audit, "ok: replaced 1 occurrence(s) via exact")));
+    println!("model_call_logged=" + lb_bool(lb_contains(audit, "\"kind\":\"model_call\"")));
+    println!("model_req_verbatim=" + lb_bool(lb_contains(audit, json_quote(want0))));
+    println!("model_resp_verbatim=" + lb_bool(lb_contains(audit, json_quote(edit_body))));
+    println!("model_calls=" + (lb_count_occ(audit, "\"kind\":\"model_call\"") as String));
+    println!("tool_calls=" + (lb_count_occ(audit, "\"kind\":\"tool_call\"") as String));
+
     // ── Scenario 2: max_steps bounds a looping script ──
     remove_file(LB_SESSION2);
     remove_file(LB_WIRE2);
+    remove_file(LB_AUDIT2);
     let bodies2: List<String> = [lb_read_body("AGENTS.md"), lb_read_body("AGENTS.md")];
     let cfg2: TurnConfig = make_turn_config(LB_CWD, LB_MODEL, tools,
         ModelSource.Scripted(bodies2), LB_SESSION2, LB_WIRE2, 2);
@@ -331,6 +355,7 @@ node main [done == false][done == true] {
     lb_write(LB_TARGET, "alpha\n");
     remove_file(LB_SESSION3);
     remove_file(LB_WIRE3);
+    remove_file(LB_AUDIT3);
     let bodies3: List<String> = [lb_edit_body(LB_TARGET, "zzz", "yyy"), lb_text_body("Recovered.")];
     let cfg3: TurnConfig = make_turn_config(LB_CWD, LB_MODEL, tools,
         ModelSource.Scripted(bodies3), LB_SESSION3, LB_WIRE3, 4);
@@ -346,10 +371,13 @@ node main [done == false][done == true] {
     remove_file(LB_TARGET);
     remove_file(LB_SESSION);
     remove_file(LB_WIRE);
+    remove_file(LB_AUDIT);
     remove_file(LB_SESSION2);
     remove_file(LB_WIRE2);
+    remove_file(LB_AUDIT2);
     remove_file(LB_SESSION3);
     remove_file(LB_WIRE3);
+    remove_file(LB_AUDIT3);
 
     done = true;
     term;

@@ -6,3 +6,4 @@ page mid=true mid_trunc=true tail=true tail_trunc=false
 past ok=true empty=true truncated=false
 render_read=ok: read 4 of 10 bytes (truncated; page with offset)
 render_write=ok: wrote 17 bytes
+ceiling ok=true len=1048576 total=2097152 truncated=true capped=true

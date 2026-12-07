@@ -27,6 +27,15 @@ defn slen(s: String) [true][term >= 0] -> Int {
     term s::Length;
 };
 
+// rw_dup — `acc` doubled until it is at least `n` bytes; cheap large input.
+defn rw_dup(acc: String, n: Int)
+    [acc::Length > 0 && n > 0][term::Length >= acc::Length] -> String {
+    when acc::Length >= n { term acc; };
+    let doubled: String = acc + acc;
+    when doubled::Length == 0 { term acc; };
+    term rw_dup(doubled, n);
+};
+
 let done: Bool = false;
 
 node main [done == false][done == true] {
@@ -75,6 +84,19 @@ node main [done == false][done == true] {
     //    no parent to create.
     println!("render_read=" + render_read(t));
     println!("render_write=" + render_write(w1));
+
+    // 8. Hard ceiling (D5/#72): a request above READ_MAX_BYTES is clamped, so a
+    //    read is bounded even when the caller asks for the whole file.
+    let p8: String = "/tmp/codebender-rw-ceiling.txt";
+    let big: String = rw_dup("ab", 1200000);
+    write_bytes(make_write_request(p8, big), "");
+    let ceil: ReadOutcome = read_bytes(make_read_request(p8, 0, 999999999), "");
+    println!("ceiling ok=" + bstr(ceil.ok)
+        + " len=" + (slen(ceil.content) as String)
+        + " total=" + (ceil.total_bytes as String)
+        + " truncated=" + bstr(ceil.truncated)
+        + " capped=" + bstr(slen(ceil.content) <= 1048576));
+    remove_file(p8);
 
     remove_file(p1);
     remove_file(p4);
