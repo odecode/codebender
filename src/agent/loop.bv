@@ -45,7 +45,7 @@
 //   * EVERY MODEL CALL IS LOGGED VERBATIM (D3): the request body and the raw
 //     SSE bytes received are appended to a `<...>.wire.jsonl` sidecar, one
 //     {"request":...,"response":...} object per call.
-//   * BOUNDED: `max_steps` bounds the model calls in one turn (default 16,
+//   * BOUNDED: `max_steps` bounds the model calls in one turn (default 100,
 //     `default_max_steps`), and each tool's own caps bound its output. A tool
 //     error, an unknown tool, and unparseable args are fed back to the model as
 //     a tool result with ok=false — never fatal.
@@ -97,8 +97,8 @@ import "../tools/grep.bv";
 // The named default step bound: a turn makes at most this many model calls
 // before stopping with reason "max_steps". The transcript of the last call's
 // tool results is kept; the loop simply stops asking.
-defn default_max_steps() [true][term == 16] -> Int {
-    term 16;
+defn default_max_steps() [true][term == 100] -> Int {
+    term 100;
 };
 
 // Default cap on glob/grep matches when the request omits `max_matches`. The
