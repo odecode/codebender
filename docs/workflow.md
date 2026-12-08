@@ -86,6 +86,9 @@ iterating wastes minutes per edit.
 ## Verification
 
 - The verifier works from a **clean checkout** at the pinned toolchain.
+- **Do not re-run the full test suite.** `scripts/test.sh -j` is expensive and
+  redundant — the implementer already ran it green pre-commit (cited in the PR).
+  Verify the *behavior* directly (scope, build, the specific acceptance) instead.
 - **The implementer stops when the PR is open.** Do not review your own diff,
   re-run suites, or polish after the PR — independent review is the verifier's
   job (see `AGENTS.md` §"Stop when done").
