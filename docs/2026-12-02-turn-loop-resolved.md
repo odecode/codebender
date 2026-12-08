@@ -31,7 +31,7 @@ repeat until stop, max_steps, or a model error
   full `List<Message>` and the protocol `List<Event>`.
 - The model is injectable **as data** (`ModelSource.Live` / `ModelSource.Scripted`)
   because function-typed parameters are still broken upstream (#202); no callback.
-- `max_steps` (default 16) bounds the model calls. A tool error, an unknown tool,
+- `max_steps` (default 100) bounds the model calls. A tool error, an unknown tool,
   and unparseable args are fed back as a tool result with `ok=false` — never fatal.
 - Each model call's raw request body and raw response body are appended verbatim
   to the `<session>.wire.jsonl` sidecar (D3).
