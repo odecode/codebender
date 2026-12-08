@@ -9,4 +9,5 @@ cwd ok=true captured=[/tmp
 quote=['a b'\''c']
 clamp timeout=120000 600000 output=65536 1048576
 env ok=true exit=0 path_present=true
+leak seeded=true key_absent=true key_exit=1 path_present=true
 render=exit 0

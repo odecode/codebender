@@ -5,11 +5,44 @@
 // Every line is a fixed string or a boolean/exit code.
 import "../../src/agent/bounded.bv";
 import "../../src/tools/bash.bv";
+import "std/env.bv";
+import { to_c_string } from "std/string_c.bv";
 
 // bstr — Bool → "true"/"false" for the golden lines.
 defn bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
     when b { term "true"; };
     term "false";
+};
+
+// last_env_slot — index of the last non-NULL slot in the NULL-terminated
+// environ array (or -1 when it is empty). The array's length is not stored, so
+// the terminator is the only end marker.
+defn last_env_slot(environ: Int, i: Int, last: Int) [true][term >= -1] -> Int {
+    let e: Int = Load#(environ + 8 * i, 8);
+    when e == 0 { term last; };
+    term last_env_slot(environ, i + 1, i);
+};
+
+// seed_env_key — put `KEY=VALUE` into the harness's captured environ so the
+// test controls the key's presence regardless of the ambient environment (CI
+// has no key; a dev box may). The entry overwrites the array's last slot, so
+// the array stays NULL-terminated and its length is unchanged; the clobbered
+// variable is one the curated child env does not forward anyway. Returns false
+// when there is no environ to seed. The allocated entry is deliberately never
+// freed: it must stay valid for the life of the process, and the test exits
+// immediately after.
+defn seed_env_key(key: String, value: String)
+    [true][term == true || term == false] -> Bool {
+    let environ: Int = Environ#();
+    when environ > 0 {
+        let slot: Int = last_env_slot(environ, 0, 0 - 1);
+        when slot >= 0 {
+            let s: Int = to_c_string(key + "=" + value);
+            Store#(environ + 8 * slot, s, 8);
+            term true;
+        };
+    };
+    term false;
 };
 
 // req — a shorthand request builder for the cases below.
@@ -63,18 +96,32 @@ node main [done == false][done == true] {
         + " output=" + (clamp_max_output(0) as String)
         + " " + (clamp_max_output(999999999) as String));
 
-    // 9. Environment: the child inherits the harness's environment, so PATH
-    //    is present and a grandchild (clang's linker, make's cc) can resolve a
-    //    helper by name. `printenv` reads the real environment array; `$PATH`
-    //    alone would not do — dash fills it with an internal default even when
-    //    the environment carries no PATH, which is exactly the bug this pins
-    //    (#80: the linker died with `posix_spawn ... No such file or
-    //    directory` because grandchildren inherited no PATH).
+    // 9. Environment: the child gets a curated environment (issue #85), but
+    //    PATH is in the allow-list, so it is present and a grandchild (clang's
+    //    linker, make's cc) can resolve a helper by name. `printenv` reads the
+    //    real environment array; `$PATH` alone would not do — dash fills it with
+    //    an internal default even when the environment carries no PATH, which is
+    //    exactly the bug this pins (#80: the linker died with `posix_spawn ...
+    //    No such file or directory` because grandchildren inherited no PATH).
     let o7: BashOutcome = bash_run(req("printenv PATH", 5000, 4096), "/tmp");
     println!("env ok=" + bstr(o7.ok) + " exit=" + (o7.exit_code as String)
         + " path_present=" + bstr(o7.captured::Length > 0));
 
-    // 10. Render summary.
+    // 10. Secret leak (issue #85): the harness's own environment carries the
+    //     API key, but the bash tool must pass a CURATED envp, so the child
+    //     cannot read it. Seed the key (hermetic — present even on a keyless CI
+    //     box), then run `printenv CODEBENDER_API_KEY` through the tool: it must
+    //     find nothing (empty capture, non-zero exit), while PATH stays present.
+    //     The sentinel value never appears in the golden; only lengths do.
+    let seeded: Bool = seed_env_key("CODEBENDER_API_KEY", "leak-sentinel-value");
+    let o8: BashOutcome = bash_run(req("printenv CODEBENDER_API_KEY", 5000, 4096), "/tmp");
+    let o9: BashOutcome = bash_run(req("printenv PATH", 5000, 4096), "/tmp");
+    println!("leak seeded=" + bstr(seeded)
+        + " key_absent=" + bstr(o8.captured::Length == 0)
+        + " key_exit=" + (o8.exit_code as String)
+        + " path_present=" + bstr(o9.captured::Length > 0));
+
+    // 11. Render summary.
     println!("render=" + render_bash_outcome(o1));
 
     done = true;

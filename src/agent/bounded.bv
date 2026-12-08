@@ -12,6 +12,14 @@
 // closes its descriptors but keeps running is reaped with a non-blocking wait
 // and killed when the deadline passes, rather than being awaited without a bound.
 //
+// The child gets a CURATED environment, never the harness's whole `environ`
+// (issue #85): the harness runs with `CODEBENDER_API_KEY` exported, so passing
+// `Environ#()` straight through would let any model-chosen command exfiltrate
+// the OpenRouter bearer token. Only an allow-list (`PATH`, `HOME`, `LANG`,
+// `TERM`, `CC`, `CFLAGS`) crosses the exec boundary — enough for a grandchild
+// (clang's linker, make's `cc`) to resolve a helper by name, which is the #80
+// fix this must preserve.
+//
 // Layering: this module sits on the raw syscall interface (std/posix) plus
 // std/os/time and std/os/poll. It owns no policy; the agent loop decides which
 // commands and limits apply.
@@ -45,6 +53,25 @@ const REAP_SLICE_MS: Int = 10;
 // design: a reader can find every truncation without parsing the record.
 const TRUNCATION_MARKER: String = "\n[codebender: output truncated]\n";
 
+// ── curated child environment (issue #85) ─────────────────────────────────
+// The bash tool must NOT hand its own `environ` to the child: the harness runs
+// with `CODEBENDER_API_KEY` exported (the OpenRouter bearer token — see
+// src/client.bv's `live_key`), so a model-chosen or prompt-injected command
+// could exfiltrate it with a bare `printenv`. We pass only an allow-list of
+// keys the child legitimately needs, so the token never crosses the exec
+// boundary. PATH must be present: a child with no PATH breaks clang's linker
+// spawn (`posix_spawn failed: No such file or directory`, issue #80).
+const ENV_ALLOW_PATH:   String = "PATH";
+const ENV_ALLOW_HOME:   String = "HOME";
+const ENV_ALLOW_LANG:   String = "LANG";
+const ENV_ALLOW_TERM:   String = "TERM";
+const ENV_ALLOW_CC:     String = "CC";
+const ENV_ALLOW_CFLAGS: String = "CFLAGS";
+const ENV_ALLOW_COUNT:  Int = 6;
+// Fallback PATH when the parent has none: the standard system search path, so
+// a grandchild can still resolve a helper by name.
+const ENV_FALLBACK_PATH: String = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 // ExecOutcome — the bounded result of one command. `captured` holds what the
 // child wrote (stdout+stderr) up to the cap, with the marker appended when
 // capped; `exit_code` is the process exit status, or -1 when the process was
@@ -68,6 +95,15 @@ obj Drain {
 obj WaitResult {
     status: Int;
     killed: Bool;
+};
+
+// ChildEnv — the curated exec environment for a child process: a
+// NULL-terminated `char *envp[]` array (as an Int address) plus the address of
+// any entry string this module allocated itself (0 when every entry belongs to
+// the parent environment and must not be freed). See `free_child_envp`.
+obj ChildEnv {
+    entries: Int;
+    owned: Int;
 };
 
 // truncation_marker — the exact marker appended to capped output.
@@ -185,6 +221,117 @@ defn wait_bounded(pid: Int, st: Int, start: Int, timeout_ms: Int)
     term wait_bounded(pid, st, start, timeout_ms);
 };
 
+// env_allow_key — the allow-listed key at index `i` (0..ENV_ALLOW_COUNT-1).
+// Any other index yields "". The order is fixed, so the produced envp is
+// deterministic.
+defn env_allow_key(i: Int) [true][term::Length >= 0] -> String {
+    when i == 0 { term ENV_ALLOW_PATH; };
+    when i == 1 { term ENV_ALLOW_HOME; };
+    when i == 2 { term ENV_ALLOW_LANG; };
+    when i == 3 { term ENV_ALLOW_TERM; };
+    when i == 4 { term ENV_ALLOW_CC; };
+    when i == 5 { term ENV_ALLOW_CFLAGS; };
+    term "";
+};
+
+// env_entry_matches — does the NUL-terminated C string at `entry` begin with
+// `key`'s bytes followed by '='? The stdlib exposes only value lookup
+// (`get_env`), not the raw `KEY=VALUE` entries `execve(2)` needs; rebuilding
+// them from `get_env` would allocate-and-leak a String per key
+// (docs/stdlib-gaps.md #13). So this is a local read of the captured environ —
+// not a vendored module (AGENTS.md rule 2); the gap is recorded as #14. Same
+// KEY=VALUE test as std/cast_lanes.bv's walkers. No precondition: the walkers
+// below call it only on a non-NULL entry, which the compiler cannot prove.
+defn env_entry_matches(entry: Int, key: String, i: Int)
+    [true][term == true || term == false] -> Bool {
+    when i >= key::Length {
+        when Load#(entry + i, 1) == 61 {
+            term true;
+        };
+        term false;
+    };
+    when Load#(entry + i, 1) != Load#((key as Data) as Int + 8 + i, 1) {
+        term false;
+    };
+    term env_entry_matches(entry, key, i + 1);
+};
+
+// environ_entry — the address of the `KEY=VALUE` entry for `key` in the
+// NULL-terminated `environ` array, or 0 when it is absent. Entry pointers live
+// at `environ + 8*i`; a NULL entry ends the array. No precondition: the caller
+// passes the compiler-owned environ pointer (>= 0), but the prover cannot
+// discharge that over `Environ#()`; the walk terminates on the NULL terminator.
+defn environ_entry(environ: Int, key: String, i: Int)
+    [true][term >= 0] -> Int {
+    let entry: Int = Load#(environ + 8 * i, 8);
+    when entry == 0 {
+        term 0;
+    };
+    when env_entry_matches(entry, key, 0) {
+        term entry;
+    };
+    term environ_entry(environ, key, i + 1);
+};
+
+// envp_collect — copy the allow-listed entries from `environ` into the
+// NULL-terminated array `arr`, starting at output index `n`. When PATH is
+// absent from the parent, a synthesized `PATH=<fallback>` is allocated and
+// recorded as `owned` so the caller can free it. Returns the owned address.
+// No precondition: it is called once, from `build_child_envp`, with the
+// compiler-owned environ pointer and a freshly Malloc#'d array.
+defn envp_collect(environ: Int, arr: Int, i: Int, n: Int, owned: Int)
+    [true][term >= 0] -> Int {
+    when i >= ENV_ALLOW_COUNT {
+        Store#(arr + 8 * n, 0, 8);
+        term owned;
+    };
+    let key: String = env_allow_key(i);
+    let entry: Int = environ_entry(environ, key, 0);
+    when entry != 0 {
+        Store#(arr + 8 * n, entry, 8);
+        term envp_collect(environ, arr, i + 1, n + 1, owned);
+    };
+    when key == ENV_ALLOW_PATH {
+        let p: Int = to_c_string(ENV_ALLOW_PATH + "=" + ENV_FALLBACK_PATH);
+        Store#(arr + 8 * n, p, 8);
+        term envp_collect(environ, arr, i + 1, n + 1, p);
+    };
+    term envp_collect(environ, arr, i + 1, n, owned);
+};
+
+// build_child_envp — the curated `envp` for the bash tool's child. An array of
+// ENV_ALLOW_COUNT+1 slots (the last the NULL terminator), holding only the
+// allow-listed keys found in this process's environment; PATH is synthesized
+// from ENV_FALLBACK_PATH when the parent lacks it. `owned` is the synthesized
+// PATH entry's address (0 when the parent already had a PATH). The postcondition
+// states the array is non-empty; the NULL terminator makes it a valid envp even
+// if every key were absent.
+defn build_child_envp() [true][term.entries > 0 && term.owned >= 0] -> ChildEnv {
+    let arr: Int = Malloc#(8 * (ENV_ALLOW_COUNT + 1)) as Int;
+    let environ: Int = Environ#();
+    when environ > 0 {
+        let owned: Int = envp_collect(environ, arr, 0, 0, 0);
+        term ChildEnv { entries: arr, owned: owned };
+    };
+    // No captured environ (unusual): still hand the child a PATH so a
+    // grandchild can resolve a helper by name.
+    let p: Int = to_c_string(ENV_ALLOW_PATH + "=" + ENV_FALLBACK_PATH);
+    Store#(arr, p, 8);
+    Store#(arr + 8, 0, 8);
+    term ChildEnv { entries: arr, owned: p };
+};
+
+// free_child_envp — release the curated envp. Only the array and any entry this
+// module allocated (`owned`) are freed: the other entries point into the
+// process's own environment, which is not ours to free. A no-op for `owned == 0`.
+defn free_child_envp(env: ChildEnv) [true] -> Void {
+    when env.owned > 0 {
+        Free#(env.owned as Ptr);
+    };
+    Free#(env.entries as Ptr);
+    term;
+};
+
 // empty_outcome — the value returned when setup fails before a child exists.
 defn empty_outcome() -> ExecOutcome [true][term.exit_code < 0] {
     term ExecOutcome { captured: "", exit_code: 0 - 1, timed_out: false, truncated: false, duration_ms: 0 };
@@ -208,19 +355,16 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     Store#(argv + 8, dashc, 8);
     Store#(argv + 16, cmdc, 8);
     Store#(argv + 24, 0, 8);
-    // Pass this process's own environment through to the child. A shell tool
-    // that runs with a bare NULL environment breaks every grandchild that
-    // resolves a helper by name: `/bin/sh` supplies a built-in default PATH
-    // for *its own* lookups (so `which cc` succeeds), but the processes it
-    // spawns inherit whatever `envp` names — with a NULL array they inherit
-    // nothing, and clang's linker spawn dies with
-    // `posix_spawn failed: No such file or directory`. `Environ#()` is the
-    // compiler-owned pointer to this process's `environ` array (captured by
-    // the owned `_start`) — exactly the NULL-terminated `char *envp[]`
-    // `execve(2)` wants, so the child sees the same PATH/HOME/LANG and build
-    // variables the harness itself runs under. It is the process image's, not
-    // ours to free.
-    let envp: Int = Environ#();
+    // Hand the child a CURATED environment, never this process's whole
+    // `environ` (issue #85). The harness runs with `CODEBENDER_API_KEY`
+    // exported, so passing `Environ#()` straight through would let any
+    // model-chosen command read the OpenRouter bearer token. `build_child_envp`
+    // copies only the allow-listed keys (PATH, HOME, LANG, TERM, CC, CFLAGS),
+    // which preserves the #80 fix: PATH is present, so clang's linker spawn
+    // still resolves `ld`/`cc` by name. The array is built before the fork, so
+    // the child allocates nothing; the parent frees it after the child is gone.
+    let cenv: ChildEnv = build_child_envp();
+    let envp: Int = cenv.entries;
 
     let fds: Int = Malloc#(8) as Int;
     let pr: Int = syscall(22, fds);
@@ -284,6 +428,9 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     Free#(dashc as Ptr);
     Free#(cmdc as Ptr);
     Free#(st as Ptr);
+    // The child has exec'd (or failed and exited), so its copy of envp is no
+    // longer needed; release the curated array and any entry we allocated.
+    free_child_envp(cenv);
 
     when d.timed || w.killed {
         term ExecOutcome { captured: shown, exit_code: 0 - 1, timed_out: true, truncated: false, duration_ms: duration };
