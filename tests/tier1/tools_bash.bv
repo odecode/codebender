@@ -63,7 +63,18 @@ node main [done == false][done == true] {
         + " output=" + (clamp_max_output(0) as String)
         + " " + (clamp_max_output(999999999) as String));
 
-    // 9. Render summary.
+    // 9. Environment: the child inherits the harness's environment, so PATH
+    //    is present and a grandchild (clang's linker, make's cc) can resolve a
+    //    helper by name. `printenv` reads the real environment array; `$PATH`
+    //    alone would not do — dash fills it with an internal default even when
+    //    the environment carries no PATH, which is exactly the bug this pins
+    //    (#80: the linker died with `posix_spawn ... No such file or
+    //    directory` because grandchildren inherited no PATH).
+    let o7: BashOutcome = bash_run(req("printenv PATH", 5000, 4096), "/tmp");
+    println!("env ok=" + bstr(o7.ok) + " exit=" + (o7.exit_code as String)
+        + " path_present=" + bstr(o7.captured::Length > 0));
+
+    // 10. Render summary.
     println!("render=" + render_bash_outcome(o1));
 
     done = true;
