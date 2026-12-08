@@ -135,6 +135,21 @@ node main [done == false][done == true] {
     println!("empty_ok=" + bstr(is_ok(emptyr))
         + " empty_count=" + (unwrap(emptyr).Count#() as String));
 
+    // 11. Whitespace tolerance (issue #40): a valid JSON line that puts
+    //     insignificant whitespace before the `tool_calls` array or around the
+    //     `args` `:`/value is accepted, and the `args` bytes are still
+    //     recovered verbatim (the rendered `message_line` splices them
+    //     unencoded, so the odd interior spacing below round-trips exactly).
+    println!("ws_before_array=" + load_line(typ,
+        "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\": [{\"id\":\"a\",\"name\":\"b\",\"args\":{\"k\":1}}]}"));
+    println!("ws_before_args=" + load_line(typ,
+        "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\":[{\"id\":\"a\",\"name\":\"b\",\"args\" :{\"k\":1}}]}"));
+    println!("ws_everywhere=" + load_line(typ,
+        "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\" : [ { \"id\" : \"a\" , \"name\" : \"b\" , \"args\" : { \"z\" : 1 , \"a\": [1, 2] } } ] }"));
+    //     Two calls, whitespace before the array and between the entries.
+    println!("ws_two_calls=" + load_line(typ,
+        "{\"role\":\"assistant\",\"text\":\"x\",\"tool_calls\": [{\"id\":\"a\",\"name\":\"b\",\"args\":{\"k\":1}}, {\"id\":\"c\",\"name\":\"d\",\"args\": {\"m\":2}}]}"));
+
     remove_file(path);
     remove_file(bad);
     remove_file(unk);

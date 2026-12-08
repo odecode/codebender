@@ -335,6 +335,29 @@ defn sess_skip_ws(s: String, i: Int) [i >= 0][term >= i && term <= s::Length] ->
     term i;
 };
 
+// sess_find_value_at — the index of the first byte of the JSON value whose key
+// is `key` (a quoted token such as `"args"`), searching at or after `from`.
+// Insignificant whitespace is tolerated around the `:` (issue #40), so a valid
+// line that spells `"args" :` or `"tool_calls" : [` still resolves; the value's
+// own leading whitespace is skipped too. Returns -1 when no occurrence of `key`
+// is followed by a colon. A `key` whose next non-space byte is not `:` (for
+// example a `"key"` that is really inside an escaped string value) is skipped,
+// not accepted, so the scan stays unambiguous.
+defn sess_find_value_at(line: String, key: String, from: Int)
+    [from >= 0 && key::Length > 0][term >= -1 && term <= line::Length]
+    -> Int
+{
+    let k: Int = sess_find(line, key, from);
+    when k < 0 {
+        term 0 - 1;
+    };
+    let c: Int = sess_skip_ws(line, k + key::Length);
+    when c < line::Length && byte_at(line, c) == 58 {
+        term sess_skip_ws(line, c + 1);
+    };
+    term sess_find_value_at(line, key, k + 1);
+};
+
 // sess_string_end — the index one past the JSON string whose opening quote is
 // just before `i`. Escape-aware (`\X` consumes two bytes, so a `\uXXXX` run
 // advances byte by byte safely).
@@ -424,11 +447,10 @@ defn sess_raw_args_loop(line: String, i: Int, acc: List<String>)
         term sess_raw_args_loop(line, i + 1, acc);
     };
     when b == 123 {
-        let a: Int = sess_find(line, "\"args\":", i + 1);
-        when a < 0 {
+        let vstart: Int = sess_find_value_at(line, "\"args\"", i + 1);
+        when vstart < 0 {
             term acc;
         };
-        let vstart: Int = sess_skip_ws(line, a + 7);
         let vend: Int = sess_value_end(line, vstart);
         when vend > line::Length {
             term sess_raw_args_loop(line, line::Length, acc);
@@ -440,15 +462,25 @@ defn sess_raw_args_loop(line: String, i: Int, acc: List<String>)
 };
 
 // sess_raw_args — every tool call's verbatim `args` text, in array order.
-// Empty when the line has no `tool_calls`. The marker cannot occur inside an
-// escaped string value, so the scan is unambiguous.
+// Empty when the line has no `tool_calls`. Whitespace around the `tool_calls`
+// key, the `:` and the opening `[` is tolerated (issue #40); the `args` values
+// are still recovered verbatim from the raw line. Searching for the `[` after
+// the value start (rather than assuming `[` follows `:` immediately) keeps a
+// spelled-out spelling like `"tool_calls" : [` working.
 defn sess_raw_args(line: String) [true][term.Count#() >= 0] -> List<String> {
-    let k: Int = sess_find(line, "\"tool_calls\":[", 0);
-    when k < 0 {
+    let vs: Int = sess_find_value_at(line, "\"tool_calls\"", 0);
+    when vs < 0 {
         let empty: List<String> = [];
         term empty;
     };
-    term sess_raw_args_loop(line, k + 14, []);
+    // `vs` addresses the value: skip any whitespace to the `[` that opens the
+    // array, then scan its elements.
+    let lb: Int = sess_skip_ws(line, vs);
+    when lb >= line::Length || byte_at(line, lb) != 91 {
+        let empty2: List<String> = [];
+        term empty2;
+    };
+    term sess_raw_args_loop(line, lb + 1, []);
 };
 
 // ── Parsing (one line -> Message) ────────────────────────────────────────

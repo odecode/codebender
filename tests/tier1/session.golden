@@ -29,3 +29,7 @@ text_absent=ok {"role":"user","text":""}
 callid_number=err malformed session at line 1: tool_call_id is not a string
 callid_absent=ok {"role":"tool","text":"r","tool_call_id":""}
 empty_ok=true empty_count=0
+ws_before_array=ok {"role":"assistant","text":"x","tool_calls":[{"id":"a","name":"b","args":{"k":1}}]}
+ws_before_args=ok {"role":"assistant","text":"x","tool_calls":[{"id":"a","name":"b","args":{"k":1}}]}
+ws_everywhere=ok {"role":"assistant","text":"x","tool_calls":[{"id":"a","name":"b","args":{ "z" : 1 , "a": [1, 2] }}]}
+ws_two_calls=ok {"role":"assistant","text":"x","tool_calls":[{"id":"a","name":"b","args":{"k":1}},{"id":"c","name":"d","args":{"m":2}}]}
