@@ -208,8 +208,19 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     Store#(argv + 8, dashc, 8);
     Store#(argv + 16, cmdc, 8);
     Store#(argv + 24, 0, 8);
-    let envp: Int = Malloc#(8) as Int;
-    Store#(envp, 0, 8);
+    // Pass this process's own environment through to the child. A shell tool
+    // that runs with a bare NULL environment breaks every grandchild that
+    // resolves a helper by name: `/bin/sh` supplies a built-in default PATH
+    // for *its own* lookups (so `which cc` succeeds), but the processes it
+    // spawns inherit whatever `envp` names — with a NULL array they inherit
+    // nothing, and clang's linker spawn dies with
+    // `posix_spawn failed: No such file or directory`. `Environ#()` is the
+    // compiler-owned pointer to this process's `environ` array (captured by
+    // the owned `_start`) — exactly the NULL-terminated `char *envp[]`
+    // `execve(2)` wants, so the child sees the same PATH/HOME/LANG and build
+    // variables the harness itself runs under. It is the process image's, not
+    // ours to free.
+    let envp: Int = Environ#();
 
     let fds: Int = Malloc#(8) as Int;
     let pr: Int = syscall(22, fds);
@@ -269,7 +280,6 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     Free#(buf as Ptr);
     Free#(fds as Ptr);
     Free#(argv as Ptr);
-    Free#(envp as Ptr);
     Free#(sh as Ptr);
     Free#(dashc as Ptr);
     Free#(cmdc as Ptr);
