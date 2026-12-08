@@ -66,6 +66,16 @@ measurement record. The audit log is the safety record and is self-contained.
   model request/response and tool call/result are present and verbatim) and
   `tests/tier1/audit.bv` (the record shapes, including `model_call` and a non-exec
   `tool_result`).
+- **No secret leak through `bash` (issue #85).** #80 made the bash tool pass the
+  harness's full `environ` to the child to fix an empty-environment link failure,
+  which leaked `CODEBENDER_API_KEY` (the OpenRouter bearer token) to any
+  model-chosen command. `run_with_timeout` now builds a **curated** `envp`
+  (`PATH`, `HOME`, `LANG`, `TERM`, `CC`, `CFLAGS`; PATH synthesized from a
+  standard fallback when the parent lacks it) and passes that to `execve`, so the
+  token never crosses the exec boundary while a clang-linking grandchild still
+  resolves its helpers (the #80 behavior). Test: `tests/tier1/tools_bash.bv`
+  case 10 (`printenv CODEBENDER_API_KEY` finds nothing; `printenv PATH` is
+  present), which fails against the pre-#85 `Environ#()` pass-through.
 
 ## Known gaps
 
