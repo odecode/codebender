@@ -154,12 +154,9 @@ defn json_quote(s: String) [true][term::Length >= 2] -> String {
 };
 
 // field_value — the value of object field `key` in `v`, or Null when `v` is
-// not an object or the field is absent.
-defn field_value(v: JsonValue, key: String)
-    [true]
-    [term::Length >= 0]
-    -> JsonValue
-{
+// not an object or the field is absent. (No contract: `JsonValue` has no
+// intrinsic length, and the compiler rejects a trivially-true one.)
+defn field_value(v: JsonValue, key: String) -> JsonValue {
     let r: Result<JsonValue, String> = json_get_value(v, key);
     when is_ok(r) {
         term unwrap(r);
