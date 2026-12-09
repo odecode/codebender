@@ -2,14 +2,15 @@
 # model: deepseek/deepseek-v4.1-flash (codebender + opencode); codex = its own
 # codebender ff93681 (brievc 6e9da549d); opencode-cli 2.2.5; codex 0.169.0-alpha.11.1
 # 5 runs per (harness, task); cell = median [min-max] passes/total
+# TUI rows include a fixed ~8s quiescence-detection window
 
-| task | codebender | opencode | codex | opencode-tui |
-|---|---|---|---|---|
-| create-file | 2.69s [1.97–4.36] 5/5 | 6.12s [5.47–8.38] 5/5 | 7.77s [6.48–13.69] 5/5 | 14.16s [13.93–14.97] 5/5 |
-| edit-two-files | 4.46s [3.49–5.61] 5/5 | 6.45s [5.32–7.64] 5/5 | 9.82s [8.81–12.77] 5/5 | 14.61s [14.18–15.85] 5/5 |
-| find-and-edit | 4.53s [3.01–6.39] 5/5 | 7.33s [6.53–8.74] 5/5 | 14.12s [11.56–19.23] 5/5 | 15.14s [14.13–16.44] 5/5 |
-| find-all-drafts | 6.02s [4.41–7.27] 5/5 | 8.66s [8.02–10.62] 5/5 | 19.47s [14.72–20.93] 5/5 | 18.13s [16.75–20.26] 5/5 |
-| create-module | 4.18s [3.22–4.79] 5/5 | 8.05s [6.45–9.11] 5/5 | 16.49s [15.59–20.78] 2/5 | 17.06s [15.89–17.59] 5/5 |
+| task | codebender | opencode | codex | opencode-tui | codebender-tui |
+|---|---|---|---|---|---|
+| create-file | 2.69s [1.97–4.36] 5/5 | 6.12s [5.47–8.38] 5/5 | 7.77s [6.48–13.69] 5/5 | 14.16s [13.93–14.97] 5/5 | 11.14s [9.66–12.18] 5/5 |
+| edit-two-files | 4.46s [3.49–5.61] 5/5 | 6.45s [5.32–7.64] 5/5 | 9.82s [8.81–12.77] 5/5 | 14.61s [14.18–15.85] 5/5 | 12.70s [11.27–13.54] 5/5 |
+| find-and-edit | 4.53s [3.01–6.39] 5/5 | 7.33s [6.53–8.74] 5/5 | 14.12s [11.56–19.23] 5/5 | 15.14s [14.13–16.44] 5/5 | 11.75s [10.92–12.96] 5/5 |
+| find-all-drafts | 6.02s [4.41–7.27] 5/5 | 8.66s [8.02–10.62] 5/5 | 19.47s [14.72–20.93] 5/5 | 18.13s [16.75–20.26] 5/5 | 12.76s [11.61–15.37] 5/5 |
+| create-module | 4.18s [3.22–4.79] 5/5 | 8.05s [6.45–9.11] 5/5 | 16.49s [15.59–20.78] 2/5 | 17.06s [15.89–17.59] 5/5 | 11.99s [10.57–13.03] 5/5 |
 
 cell = median wall over PASS runs [min–max over all runs] passes/total
 
@@ -116,4 +117,29 @@ opencode-tui	create-module	2	PASS	17.51
 opencode-tui	create-module	3	PASS	17.06
 opencode-tui	create-module	4	PASS	16.34
 opencode-tui	create-module	5	PASS	15.89
+codebender-tui	create-file	1	PASS	9.66
+codebender-tui	create-file	2	PASS	12.18
+codebender-tui	create-file	3	PASS	10.76
+codebender-tui	create-file	4	PASS	11.14
+codebender-tui	create-file	5	PASS	11.33
+codebender-tui	edit-two-files	1	PASS	12.78
+codebender-tui	edit-two-files	2	PASS	11.69
+codebender-tui	edit-two-files	3	PASS	13.54
+codebender-tui	edit-two-files	4	PASS	12.70
+codebender-tui	edit-two-files	5	PASS	11.27
+codebender-tui	find-and-edit	1	PASS	11.18
+codebender-tui	find-and-edit	2	PASS	11.75
+codebender-tui	find-and-edit	3	PASS	12.96
+codebender-tui	find-and-edit	4	PASS	12.15
+codebender-tui	find-and-edit	5	PASS	10.92
+codebender-tui	find-all-drafts	1	PASS	15.37
+codebender-tui	find-all-drafts	2	PASS	12.85
+codebender-tui	find-all-drafts	3	PASS	12.76
+codebender-tui	find-all-drafts	4	PASS	11.68
+codebender-tui	find-all-drafts	5	PASS	11.61
+codebender-tui	create-module	1	PASS	11.99
+codebender-tui	create-module	2	PASS	10.57
+codebender-tui	create-module	3	PASS	11.15
+codebender-tui	create-module	4	PASS	13.03
+codebender-tui	create-module	5	PASS	12.73
 ```
