@@ -188,7 +188,9 @@ test done_terminates {
     expect asm_is_done(a);
     let after: List<Event> = unwrap(asm_feed(a, mk_text("y")));
     expect after.Count#() == 0;
-    expect a.text == "x";
+    // #90: the running text is a StringBuilder now, so read it through
+    // `asm_text` rather than the (struct-typed) field.
+    expect asm_text(a) == "x";
 };
 
 // protocol: one assistant_delta event per content piece, in arrival order.

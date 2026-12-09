@@ -16,6 +16,13 @@
 //      those events; the caller emits them. This module never writes to stdout,
 //      so a caller (the loop, or a test) owns the wire output.
 //
+//      ACCUMULATION IS INCREMENTAL (#90). The running text lives in a
+//      `StringBuilder` the assembler appends each delta into; the settled
+//      `String` is materialized ONCE, in `asm_finish`. A reply of K deltas
+//      therefore costs O(K) bytes copied, not the O(K^2) that `text = text +
+//      delta` paid (every delta allocated a fresh String of the whole
+//      text-so-far and dropped the old one — the dominant live leak, #89).
+//
 //   2. TOOL CALLS. A streamed tool call is a sequence of fragments keyed by
 //      `delta.tool_calls[i].index`. The FIRST fragment for an index carries
 //      `id` and `function.name`; later fragments carry only an
@@ -43,40 +50,59 @@ import "../agent/protocol.bv";
 import "std/net/sse.bv";
 import "std/result.bv";
 import "std/json.bv";
+import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 
 // ── Value types ──────────────────────────────────────────────────────────
 
 // ToolFrag — the accumulator for ONE streamed tool call, keyed by wire
 // `index`. `id` and `name` fill from the first fragment (later fragments leave
-// them empty); `args` concatenates the `function.arguments` pieces in arrival
+// them empty); `args` accumulates the `function.arguments` pieces in arrival
 // order. A struct because it is a value that is copied into and out of lists.
+//
+// `args` is a `StringBuilder`, not a `String` (#90): a streamed tool call's
+// arguments arrive split across many fragments (`{"path":"src/x.bv"}` is
+// routinely 3+), and rebuilding `args + add_args` per fragment is the same
+// O(deltas^2) allocation the reply text suffered. The builder is appended to
+// one piece at a time and materialized once, in `asm_finish`.
 struct ToolFrag {
     index: Int;
     id: String;
     name: String;
-    args: String;
+    args: StringBuilder;
 };
 
 // ChatAssembler — the mutable accumulation state a live stream threads through
-// `asm_feed`. `text` is the running reply text; `frags` is the index-keyed,
-// index-ordered tool-call accumulator; `usage_in`/`usage_out` are the token
-// counts (0 until a `usage` chunk arrives); `finish_reason` is the last
-// non-null `choices[0].finish_reason` ("" until seen); `done` is set by
-// `[DONE]`.
+// `asm_feed`. `text` is a `StringBuilder` holding the running reply text;
+// `frags` is the index-keyed, index-ordered tool-call accumulator;
+// `usage_in`/`usage_out` are the token counts (0 until a `usage` chunk
+// arrives); `finish_reason` is the last non-null `choices[0].finish_reason`
+// ("" until seen); `done` is set by `[DONE]`.
 //
 // State writes go through the methods (the interpreter does not support free-
 // defn field assignment — the same ownership note as std/net/sse.bv), so each
 // mutator carries the postcondition that names the new state.
+//
+// STRUCT-TYPED FIELDS (#90). The interpreter and the LLVM backend disagree
+// about a struct-typed field read THROUGH A METHOD, so the two rules this
+// module follows are:
+//
+//   1. MUTATE through a method, passing the new whole value computed from a
+//      DIRECT field read at the call site (`a.set_text(push(a.text, s))`) —
+//      not by mutating the field in place inside the method (`text = append(
+//      text, s)` loses appends on the LLVM backend).
+//   2. READ directly (`a.text`, `a.frags[i].args`), never via a method.
+//
+// Both hold on the pinned toolchain (probe + tests/tier1/stream.bv).
 obj ChatAssembler {
-    text: String;
+    text: StringBuilder;
     frags: List<ToolFrag>;
     usage_in: Int;
     usage_out: Int;
     finish_reason: String;
     done: Bool;
 
-    defn set_text(v: String) [true][text == v] { text = v; };
+    defn set_text(v: StringBuilder) [true][text.used == v.used] { text = v; };
     defn set_frags(v: List<ToolFrag>) [true][frags.Count#() == v.Count#()] { frags = v; };
     defn set_usage(uin: Int, uout: Int) [true][usage_in == uin && usage_out == uout] {
         usage_in = uin;
@@ -86,17 +112,50 @@ obj ChatAssembler {
     defn set_done(v: Bool) [true][done == v] { done = v; };
 };
 
+// text_push — append one content piece to the running text, returning the
+// extended builder. The caller stores it back through `set_text`; the field is
+// read directly there, per the note on `ChatAssembler`.
+defn text_push(t: StringBuilder, piece: String)
+    [true]
+    [term.used == t.used + piece::Length && term.chars == t.chars + CharCount#(piece)]
+    -> StringBuilder
+{
+    term append_str(t, piece);
+};
+
+// args_from — a fresh `args` builder seeded with the first fragment's piece.
+defn args_from(piece: String)
+    [true]
+    [term.used == piece::Length && term.chars == CharCount#(piece)]
+    -> StringBuilder
+{
+    term append_str(new_builder(), piece);
+};
+
+// asm_text — the accumulated reply text as an owned `String`, materialized
+// ONCE from the builder (the only whole-text allocation on the stream path).
+// The builder is left intact — `asm_finish` may read it again — so this is a
+// pure read, not a drain.
+defn asm_text(a: ChatAssembler)
+    [true]
+    [term::Length == a.text.used && CharCount#(term) == a.text.chars]
+    -> String
+{
+    term builder_to_string(a.text);
+};
+
 // ── Construction and accessors ───────────────────────────────────────────
 
 // asm_new — a fresh, empty assembler.
 defn asm_new()
     [true]
-    [term.text::Length == 0 && term.done == false && term.usage_in == 0 && term.usage_out == 0]
+    [term.text.used == 0 && term.frags.Count#() == 0 && term.done == false
+        && term.usage_in == 0 && term.usage_out == 0]
     -> ChatAssembler
 {
     let empty: List<ToolFrag> = [];
     term ChatAssembler {
-        text: "",
+        text: new_builder(),
         frags: empty,
         usage_in: 0,
         usage_out: 0,
@@ -128,10 +187,10 @@ defn asm_finish_reason(a: ChatAssembler)
 // frag_merge_from — rebuild `frags` from position `i` into `acc`, applying one
 // fragment (keyed by `target`). An entry already carrying `target` is updated:
 // its `id`/`name` fill from the first non-empty value seen, and `add_args` is
-// appended to `args`. If no entry carries `target`, a new one is inserted at
-// its sorted position (so `acc` is always index-ordered). `matched` records
-// whether the fragment has been applied, which the insertion path sets true.
-// Tail recursion over `i`.
+// appended to its `args` builder (in place, O(fragment) — not rebuilt). If no
+// entry carries `target`, a new one is inserted at its sorted position (so
+// `acc` is always index-ordered). `matched` records whether the fragment has
+// been applied, which the insertion path sets true. Tail recursion over `i`.
 defn frag_merge_from(frags: List<ToolFrag>, i: Int, target: Int, id: String, name: String,
                      add_args: String, acc: List<ToolFrag>, matched: Bool)
     [i >= 0 && target >= 0]
@@ -140,14 +199,14 @@ defn frag_merge_from(frags: List<ToolFrag>, i: Int, target: Int, id: String, nam
 {
     when i >= frags.Count#() {
         when matched == false {
-            acc <- ToolFrag { index: target, id: id, name: name, args: add_args };
+            acc <- ToolFrag { index: target, id: id, name: name, args: args_from(add_args) };
         };
         term acc;
     };
     let f: ToolFrag = frags[i];
     when matched == false {
         when f.index > target {
-            acc <- ToolFrag { index: target, id: id, name: name, args: add_args };
+            acc <- ToolFrag { index: target, id: id, name: name, args: args_from(add_args) };
             term frag_merge_from(frags, i, target, id, name, add_args, acc, true);
         };
     };
@@ -164,7 +223,7 @@ defn frag_merge_from(frags: List<ToolFrag>, i: Int, target: Int, id: String, nam
             index: f.index,
             id: merged_id,
             name: merged_name,
-            args: f.args + add_args
+            args: append_str(f.args, add_args)
         };
         term frag_merge_from(frags, i + 1, target, id, name, add_args, acc, true);
     };
@@ -276,7 +335,7 @@ defn asm_feed(a: ChatAssembler, payload: String)
 
     let content: String = field_str(delta, "content");
     when content::Length > 0 {
-        a.set_text(a.text + content);
+        a.set_text(text_push(a.text, content));
         events <- AssistantDelta(content);
     };
 
@@ -295,7 +354,9 @@ defn asm_feed(a: ChatAssembler, payload: String)
 // ── Settling the message ─────────────────────────────────────────────────
 
 // frags_to_calls — map the accumulator to the settled `ToolCall` list, already
-// index-ordered by construction. Tail recursion over `i`.
+// index-ordered by construction. Each fragment's accumulated `args` builder is
+// materialized into an owned `String` here, once per call (not per fragment).
+// Tail recursion over `i`.
 defn frags_to_calls(frags: List<ToolFrag>, i: Int, acc: List<ToolCall>)
     [i >= 0]
     [term.Count#() >= acc.Count#()]
@@ -307,7 +368,7 @@ defn frags_to_calls(frags: List<ToolFrag>, i: Int, acc: List<ToolCall>)
     acc <- ToolCall {
         id: frags[i].id,
         name: frags[i].name,
-        args: frags[i].args
+        args: builder_to_string(frags[i].args)
     };
     term frags_to_calls(frags, i + 1, acc);
 };
@@ -315,15 +376,16 @@ defn frags_to_calls(frags: List<ToolFrag>, i: Int, acc: List<ToolCall>)
 // asm_finish — the settled assistant message: the concatenated text, the
 // assembled (index-ordered) tool calls, and the captured usage. Mirrors
 // openai.bv's `ChatReply` so the loop treats streamed and non-streamed replies
-// identically.
+// identically. This is the ONE place the accumulated builders are materialized
+// into Strings (#90) — no per-delta whole-text rebuild happens before it.
 defn asm_finish(a: ChatAssembler)
     [true]
-    [term.text == a.text && term.usage_in == a.usage_in && term.usage_out == a.usage_out]
+    [term.text::Length == a.text.used && term.usage_in == a.usage_in && term.usage_out == a.usage_out]
     -> ChatReply
 {
     let empty: List<ToolCall> = [];
     term ChatReply {
-        text: a.text,
+        text: asm_text(a),
         tool_calls: frags_to_calls(a.frags, 0, empty),
         usage_in: a.usage_in,
         usage_out: a.usage_out
