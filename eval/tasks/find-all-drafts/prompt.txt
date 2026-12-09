@@ -1,0 +1,1 @@
+Under the docs/ directory (and only there), change every line that is exactly "status: draft" to "status: final". Leave files whose status is not "draft" unchanged, and do not modify anything outside docs/.
