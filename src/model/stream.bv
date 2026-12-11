@@ -224,7 +224,7 @@ defn frag_merge_from(frags: List<ToolFrag>, i: Int, target: Int, id: String, nam
             index: f.index,
             id: merged_id,
             name: merged_name,
-            args: append_str(f.args, add_args)
+            args: append_str_in_place(f.args, add_args)
         };
         term frag_merge_from(frags, i + 1, target, id, name, add_args, acc, true);
     };

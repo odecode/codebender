@@ -209,27 +209,27 @@ Each run used a fresh home and working directory. The existing loopback HTTP ben
 | Build | Tool calls | Definitely lost bytes | Indirectly lost bytes | Combined MiB |
 |---|---:|---:|---:|---:|
 | Main | 300 | 39,814,663 | 6,228,555 | 43.91 |
-| Patch | 300 | 2,563,374 | 3,451,802 | 5.74 |
+| Patch | 300 | 2,570,532 | 3,425,420 | 5.72 |
 | Main | 500 | 106,224,199 | 12,457,846 | 113.18 |
-| Patch | 500 | 4,251,724 | 5,748,204 | 9.54 |
+| Patch | 500 | 4,268,388 | 5,699,644 | 9.51 |
 
-At 500 calls, the patch reduced lost heap by 91.6%. Memcheck reported 128 bytes possibly lost, 65,536 bytes reachable and zero memory-access errors. A positive residual remains at both workload sizes.
+At 500 calls, the patch reduced lost heap by 91.6%. Memcheck reported 0 bytes possibly lost, 65,536 bytes reachable and zero memory-access errors. A positive residual remains at both workload sizes.
 
 | Native measurement, median of three alternating runs | Main | Patch |
 |---|---:|---:|
-| Peak resident memory (MiB) | 155.15 | 16.97 |
-| Elapsed time (seconds) | 1.63 | 0.98 |
+| Peak resident memory (MiB) | 155.35 | 16.81 |
+| Elapsed time (seconds) | 1.33 | 0.89 |
 
-Peak readings in KiB were 158820, 159104, 158872 on main and 17376, 17088, 17420 on the patch. Peak RSS includes live data and allocator overhead. The heap rows measure allocations Valgrind classified as lost at exit.
+Peak readings in KiB were 159044, 159092, 159076 on main and 17392, 17216, 17136 on the patch. Peak RSS includes live data and allocator overhead. The heap rows measure allocations Valgrind classified as lost at exit.
 
 | Original allocation site | Directly lost bytes on main | Directly lost bytes on patch |
 |---|---:|---:|
-| `append_str` | 48,760,960 | 15,968 |
-| `briev_bits_to_str` | 29,417,778 | 861,384 |
+| `append_str` | 48,760,960 | 0 |
+| `briev_bits_to_str` | 29,417,778 | 890,107 |
 | `json_quote_into` | 24,093,952 | 0 |
 
-The table groups direct losses by the first named frame after the allocator. The remaining profile includes JSON tree construction and lookup and owned string slices produced during HTTP and SSE processing. The measured patch addresses the earlier repeated-request allocations. It does not establish that these other allocations have a shared ownership fix.
+The table groups direct losses by the first named frame after the allocator. The remaining profile includes JSON tree construction and lookup and owned string slices produced during HTTP and SSE processing. An isolated 500-iteration probe created an assembler, fed one tool-call delta, settled the reply, and closed the assembler each time. It returned all 500 expected tool calls and lost 2,210,739 bytes. At 100 iterations it lost 441,939 bytes. A separate 500-iteration parse-and-read probe using the same pinned JSON library lost zero bytes. In the native IR, `asm_feed_content` suspends the compiler’s allocation region while the scalar-only parse helper uses a closed region. These observations narrow the remaining investigation to ownership across the streaming call boundary. The standalone probe uses different inputs from the CLI benchmark, so its bytes cannot be subtracted from the CLI results.
 
-The final executable matched main on stdout, session transcripts, every wire record and final file contents. All audit fields matched after excluding the timestamp and elapsed duration. The benchmark checked every tool name in order and every successful result. Native tests cover replacement by different messages of equal count, request-buffer release on settlement, and JSON escaping across a buffer growth with Unicode and embedded NUL. The full suite was skipped locally at the user's request.
+The final executable matched main on stdout, session transcripts, every wire record and final file contents. All audit fields matched after excluding the timestamp and elapsed duration. The benchmark checked every tool name in order and every successful result. Native tests cover replacement by different messages of equal count, request-buffer release on settlement, and JSON escaping across a buffer growth with Unicode and embedded NUL. Connection failure and unsuccessful wire and audit writes produced the same diagnostics as main, with zero Memcheck errors. Recorded eight-turn serve and TUI sessions matched their reference outputs. A 6,000-fragment stream reproduced its transcript and complete wire response. The full suite was skipped locally at the user's request.
 
 The benchmark runner on the development machine is `scripts/bench/mockbench.sh` from `8f60497`. Pass the CLI executable, one repetition and the call count. For heap measurements, wrap the executable with Valgrind Memcheck using `--leak-check=full --leak-resolution=low --show-leak-kinds=definite --errors-for-leak-kinds=none --error-exitcode=97 --num-callers=12`. Use a separate empty `HOME` and `TMPDIR` for each repetition.
