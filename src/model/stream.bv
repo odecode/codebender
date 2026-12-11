@@ -52,6 +52,7 @@ import "std/result.bv";
 import "std/json.bv";
 import { StringBuilder, new_builder, append_str, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
+import { delta_content } from "./stream_delta.bv";
 
 // ── Value types ──────────────────────────────────────────────────────────
 
@@ -303,6 +304,13 @@ defn asm_feed(a: ChatAssembler, payload: String)
         a.set_done(true);
         let none: List<Event> = [];
         term Ok(none);
+    };
+    let fast_text: String = delta_content(payload);
+    when fast_text::Length > 0 {
+        a.set_text(text_push(a.text, fast_text));
+        let events: List<Event> = [];
+        events <- AssistantDelta(fast_text);
+        term Ok(events);
     };
     let parsed: Result<JsonValue, String> = json_parse(payload);
     when is_err(parsed) {

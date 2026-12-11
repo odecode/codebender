@@ -3,6 +3,7 @@ delta=[Hel]
 delta=[lo, ]
 delta=[world!]
 text=[Hello, world!] calls=0 in=0 out=0 done=true
+escaped_provider_text_ok=true
 == tools ==
 calls=2 done=true
 call0 id=[call_1] name=[read] args=[{"path":"src/x.bv"}] json_ok=true

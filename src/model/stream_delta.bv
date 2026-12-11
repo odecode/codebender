@@ -1,0 +1,136 @@
+// Fast path for a chunk with one choice and only a content delta. Validate
+// the entire envelope before publishing text. The normal JSON parser handles
+// other shapes, so this scanner can decline unfamiliar metadata or key escapes.
+import "std/json.bv";
+import "std/result.bv";
+
+defn delta_literal_at(s: String, pos: Int, literal: String)
+    [true][term == true || term == false]
+    -> Bool
+{
+    when pos < 0 || pos + literal::Length > s::Length { term false; };
+    foreach i in 0..literal::Length {
+        when byte_at(s, pos + i) != byte_at(literal, i) { term false; };
+    };
+    term true;
+};
+
+// Scan a quoted token without allocating. The caller decides whether escapes
+// are allowed. When they are, parse_string subsequently validates and decodes.
+defn delta_string_end(s: String, pos: Int, escapes: Bool)
+    [true][term >= -1]
+    -> Int
+{
+    let b: Int = byte_at(s, pos);
+    when b == 34 { term pos + 1; };
+    when b == 92 {
+        when !escapes { term -1; };
+        term delta_string_end(s, pos + 2, escapes);
+    };
+    when b < 32 { term -1; };
+    let width: Int = json_utf8_width(s, pos);
+    when width == 0 { term -1; };
+    term delta_string_end(s, pos + width, escapes);
+};
+
+// Skip ordinary scalar metadata. Bound integers so the normal parser would
+// accept them as well. Other number forms and nested metadata use the fallback.
+defn delta_scalar_end(s: String, pos: Int)
+    [true][term >= -1]
+    -> Int
+{
+    let b: Int = byte_at(s, pos);
+    when b == 34 { term delta_string_end(s, pos + 1, false); };
+    when delta_literal_at(s, pos, "null") || delta_literal_at(s, pos, "true") { term pos + 4; };
+    when delta_literal_at(s, pos, "false") { term pos + 5; };
+    when b < 48 || b > 57 { term -1; };
+    let end: Int = json_digit_end(s, pos);
+    when end - pos > 18 || (b == 48 && end > pos + 1) { term -1; };
+    term end;
+};
+
+// Find a field before its value, or finish the object after that value. Reject
+// duplicate target keys and defer any semantic sibling (usage, finish reason
+// or tools) unless it is null.
+defn delta_members(s: String, pos: Int, key: String, sibling: String, finding: Bool)
+    [true][term >= -1]
+    -> Int
+{
+    when byte_at(s, pos) != 34 { term -1; };
+    let end: Int = delta_string_end(s, pos + 1, false);
+    when end < 0 { term -1; };
+    let colon: Int = skip_ws(s, end);
+    when byte_at(s, colon) != 58 { term -1; };
+    let value: Int = skip_ws(s, colon + 1);
+    when end - pos == key::Length && delta_literal_at(s, pos, key) {
+        when finding { term value; };
+        term -1;
+    };
+    when end - pos == sibling::Length && delta_literal_at(s, pos, sibling) {
+        when !delta_literal_at(s, value, "null") { term -1; };
+    };
+    let next: Int = delta_scalar_end(s, value);
+    when next < 0 { term -1; };
+    let delimiter: Int = skip_ws(s, next);
+    when byte_at(s, delimiter) == 44 {
+        term delta_members(s, skip_ws(s, delimiter + 1), key, sibling, finding);
+    };
+    when !finding && byte_at(s, delimiter) == 125 { term delimiter + 1; };
+    term -1;
+};
+
+defn delta_field(s: String, pos: Int, key: String, sibling: String)
+    [true][term >= -1]
+    -> Int
+{
+    when byte_at(s, pos) != 123 { term -1; };
+    term delta_members(s, skip_ws(s, pos + 1), key, sibling, true);
+};
+
+defn delta_object_end(s: String, pos: Int, key: String, sibling: String)
+    [true][term >= -1]
+    -> Int
+{
+    let delimiter: Int = skip_ws(s, pos);
+    when byte_at(s, delimiter) == 125 { term delimiter + 1; };
+    when byte_at(s, delimiter) != 44 { term -1; };
+    term delta_members(s, skip_ws(s, delimiter + 1), key, sibling, false);
+};
+
+// An empty result asks the caller to use the normal parser. The scanner
+// handles ordinary provider metadata in any order and validates one complete
+// choice before materializing the content string.
+defn delta_content(s: String)
+    [true][term::Length >= 0]
+    -> String
+{
+    let choices: Int = delta_field(s, skip_ws(s, 0), "\"choices\"", "\"usage\"");
+    when byte_at(s, choices) != 91 { term ""; };
+    let delta: Int = delta_field(s, skip_ws(s, choices + 1), "\"delta\"", "\"finish_reason\"");
+    let content: Int = delta_field(s, delta, "\"content\"", "\"tool_calls\"");
+    when byte_at(s, content) != 34 { term ""; };
+    let plain_end: Int = delta_string_end(s, content + 1, false);
+    let end: Int = plain_end;
+    when plain_end < 0 {
+        end = delta_string_end(s, content + 1, true);
+        when end < 0 { term ""; };
+    };
+    let delta_end: Int = delta_object_end(s, end, "\"content\"", "\"tool_calls\"");
+    when delta_end < 0 { term ""; };
+    let choice_end: Int = delta_object_end(s, delta_end, "\"delta\"", "\"finish_reason\"");
+    when choice_end < 0 { term ""; };
+    let array_end: Int = skip_ws(s, choice_end);
+    when byte_at(s, array_end) != 93 { term ""; };
+    let root_end: Int = delta_object_end(s, array_end + 1, "\"choices\"", "\"usage\"");
+    when root_end < 0 || skip_ws(s, root_end) != s::Length { term ""; };
+
+    when plain_end >= 0 {
+        term fresh_string(s[(content + 1):(end - 1)]);
+    };
+    let parsed: Result<ParseFrame, String> = parse_string(s, content);
+    when is_err(parsed) { term ""; };
+    term match unwrap(parsed).value {
+        StrVal(value) => value,
+        _ => "",
+    };
+};
