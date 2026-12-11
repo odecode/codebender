@@ -50,9 +50,10 @@ import "../agent/protocol.bv";
 import "std/net/sse.bv";
 import "std/result.bv";
 import "std/json.bv";
+import "std/json_view.bv";
 import { StringBuilder, new_builder, append_str, append_str_in_place, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
-import { delta_content } from "./stream_delta.bv";
+import { delta_content, delta_content_span, delta_literal_at } from "./stream_delta.bv";
 
 // ── Value types ──────────────────────────────────────────────────────────
 
@@ -244,44 +245,35 @@ defn frag_merge(frags: List<ToolFrag>, target: Int, id: String, name: String, ad
     when target < 0 {
         term frags;
     };
+    let n = frags.Count#();
+    when n == 0 || target > frags[n - 1].index {
+        frags <- ToolFrag { index: target, id: id, name: name, args: args_from(add_args) };
+        term frags;
+    };
+    // Argument continuations usually add no metadata. Their builder has one
+    // writer, so appending needs no replacement fragment or list.
+    foreach i in 0..n {
+        let f = frags[i];
+        when f.index == target && (id == "" || f.id != "") && (name == "" || f.name != "") {
+            let extended = append_str_in_place(f.args, add_args);
+            term frags;
+        };
+    };
     term frag_merge_from(frags, 0, target, id, name, add_args, [], false);
 };
 
-// frag_apply_call — fold one `delta.tool_calls[i]` object into `frags`. The
-// index defaults to 0 when absent (a provider that sends one call omits it
-// only in non-conformant streams; the first index is 0 either way).
-defn frag_apply_call(frags: List<ToolFrag>, call: JsonValue)
-    [true]
-    [term.Count#() >= frags.Count#()]
-    -> List<ToolFrag>
+// Fold each streamed call in wire order, copying only its selected strings.
+defn frag_apply_view(frags: List<ToolFrag>, payload: String, item: Int)
+    [true][term.Count#() >= frags.Count#()] -> List<ToolFrag>
 {
-    let index_r: Result<Int, String> = field_int(call, "index");
-    let target: Int = 0;
-    when is_ok(index_r) {
-        target = unwrap(index_r);
-    };
-    let fn: JsonValue = field_value(call, "function");
-    term frag_merge(frags, target, field_str(call, "id"), field_str(fn, "name"),
-                    field_str(fn, "arguments"));
-};
-
-// frag_apply_all — fold every entry of the `tool_calls` array into `frags`. An
-// entry that cannot be indexed is skipped rather than aborting the stream, the
-// same tolerance as openai.bv's `parse_tool_calls_at`. Tail recursion over `i`.
-defn frag_apply_all(frags: List<ToolFrag>, calls: JsonValue, i: Int, n: Int)
-    [i >= 0]
-    [term.Count#() >= frags.Count#()]
-    -> List<ToolFrag>
-{
-    when i >= n {
-        term frags;
-    };
-    let entry: Result<JsonValue, String> = json_get_by_index(calls, i);
-    when is_err(entry) {
-        term frag_apply_all(frags, calls, i + 1, n);
-    };
-    let next: List<ToolFrag> = frag_apply_call(frags, unwrap(entry));
-    term frag_apply_all(next, calls, i + 1, n);
+    when item < 0 { term frags; };
+    let index = json_view_int(payload, json_view_member(payload, item, "index"), 0);
+    let id = json_view_string(payload, json_view_member(payload, item, "id"));
+    let fn = json_view_member(payload, item, "function");
+    let name = json_view_string(payload, json_view_member(payload, fn, "name"));
+    let args = json_view_string(payload, json_view_member(payload, fn, "arguments"));
+    let next = frag_merge(frags, index, id, name, args);
+    term frag_apply_view(next, payload, json_view_next(payload, item));
 };
 
 // ── Feeding chunks ───────────────────────────────────────────────────────
@@ -309,60 +301,47 @@ defn asm_feed(a: ChatAssembler, payload: String)
 defn asm_feed_content(a: ChatAssembler, payload: String)
     [true][is_ok(term) || is_err(term)] -> Result<String, String>
 {
+    term asm_feed_span(a, payload, 0, payload::Length);
+};
+
+// Byte offsets refer to one complete SSE data field in the received packet.
+// Only selected values the assembler keeps are materialized as strings.
+defn asm_feed_span(a: ChatAssembler, payload: String, start: Int, limit: Int)
+    [start >= 0 && limit >= start && limit <= payload::Length][is_ok(term) || is_err(term)]
+    -> Result<String, String> {
     when a.done {
         term Ok("");
     };
-    when payload == "[DONE]" {
+    when limit - start == 6 && delta_literal_at(payload, start, "[DONE]") {
         a.set_done(true);
         term Ok("");
     };
-    let fast_text: String = delta_content(payload);
+    let fast_text: String = delta_content_span(payload, start, limit);
     when fast_text::Length > 0 {
         a.set_text(append_str_in_place(a.text, fast_text));
         term Ok(fast_text);
     };
-    let parsed: Result<JsonValue, String> = json_parse(payload);
-    when is_err(parsed) {
+    // Validate before publishing state. The tree used by the validator has
+    // no references in the assembler. On failure retain the parser's diagnostic.
+    when !json_view_valid_span(payload, start, limit) {
+        let parsed = json_parse(payload[start:limit]);
         term Err("malformed_chunk: " + unwrap_err(parsed));
     };
-    let root: JsonValue = unwrap(parsed);
-
-    // usage rides either its own chunk (choices: []) or the final one.
-    let usage: JsonValue = field_value(root, "usage");
-    let in_r: Result<Int, String> = field_int(usage, "prompt_tokens");
-    let out_r: Result<Int, String> = field_int(usage, "completion_tokens");
-    when is_ok(in_r) {
-        a.set_usage(unwrap(in_r), a.usage_out);
+    let root = skip_ws(payload, start);
+    let usage = json_view_member(payload, root, "usage");
+    when usage >= 0 {
+        a.set_usage(json_view_int(payload, json_view_member(payload, usage, "prompt_tokens"), a.usage_in),
+                    json_view_int(payload, json_view_member(payload, usage, "completion_tokens"), a.usage_out));
     };
-    when is_ok(out_r) {
-        a.set_usage(a.usage_in, unwrap(out_r));
-    };
-
-    let choices: JsonValue = field_value(root, "choices");
-    when json_is_array(choices) == false {
-        term Ok("");
-    };
-    let first: Result<JsonValue, String> = json_get_by_index(choices, 0);
-    when is_err(first) {
-        term Ok("");
-    };
-    let choice: JsonValue = unwrap(first);
-    let delta: JsonValue = field_value(choice, "delta");
-
-    let content: String = field_str(delta, "content");
-    when content::Length > 0 {
-        a.set_text(append_str_in_place(a.text, content));
-    };
-
-    let calls: JsonValue = field_value(delta, "tool_calls");
-    when json_is_array(calls) {
-        a.set_frags(frag_apply_all(a.frags, calls, 0, json_length(calls)));
-    };
-
-    let reason: String = field_str(choice, "finish_reason");
-    when reason::Length > 0 {
-        a.set_finish(reason);
-    };
+    let first = json_view_first(payload, json_view_member(payload, root, "choices"));
+    when first < 0 { term Ok(""); };
+    let delta = json_view_member(payload, first, "delta");
+    let content = json_view_string(payload, json_view_member(payload, delta, "content"));
+    when content::Length > 0 { a.set_text(append_str_in_place(a.text, content)); };
+    let call = json_view_first(payload, json_view_member(payload, delta, "tool_calls"));
+    when call >= 0 { a.set_frags(frag_apply_view(a.frags, payload, call)); };
+    let reason = json_view_string(payload, json_view_member(payload, first, "finish_reason"));
+    when reason::Length > 0 { a.set_finish(reason); };
     term Ok(content);
 };
 

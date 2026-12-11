@@ -233,3 +233,36 @@ The table groups direct losses by the first named frame after the allocator. The
 The final executable matched main on stdout, session transcripts, every wire record and final file contents. All audit fields matched after excluding the timestamp and elapsed duration. The benchmark checked every tool name in order and every successful result. Native tests cover replacement by different messages of equal count, request-buffer release on settlement, and JSON escaping across a buffer growth with Unicode and embedded NUL. Connection failure and unsuccessful wire and audit writes produced the same diagnostics as main, with zero Memcheck errors. Recorded eight-turn serve and TUI sessions matched their reference outputs. A 6,000-fragment stream reproduced its transcript and complete wire response. The full suite was skipped locally at the user's request.
 
 The benchmark runner on the development machine is `scripts/bench/mockbench.sh` from `8f60497`. Pass the CLI executable, one repetition and the call count. For heap measurements, wrap the executable with Valgrind Memcheck using `--leak-check=full --leak-resolution=low --show-leak-kinds=definite --errors-for-leak-kinds=none --error-exitcode=97 --num-callers=12`. Use a separate empty `HOME` and `TMPDIR` for each repetition.
+
+## Streamed tool calls and transcript buffers
+
+This round compares Codebender main at `795d8ce1` with the next campaign patch. Both native builds used the same optimized brievc 1.0.0 executable. The previous standard-library pin was `fa7ab8052`. The new pin is `c7110c4f0` on the fork branch `fix/codebender-json-view`.
+
+The Briev standard library now lets a caller validate a JSON document or a framed range, walk object members and array entries by byte offset, and decode the selected values. The validator returns a boolean, so the assembler keeps no reference to the validation tree. The emitted code for the framed validation helper enters a closed allocation region. [Briev PR #233](https://github.com/Randozart/briev-lang/pull/233)
+
+Codebender uses those offsets for streamed replies and tool arguments. Complete SSE frames can share the received packet. A continuation appends to the existing argument builder when the tool ID and name are already settled. The socket reader accumulates partial HTTP headers in one temporary byte buffer and scans only the new bytes plus up to three bytes of overlap. The session, wire and audit writers can emit JSONL from an owned encoder buffer and release it after a successful or failed write. Bulk session serialization uses one growing builder, and the audit result writer appends fields directly.
+
+### End-to-end measurements
+
+The local mock model served one HTTP request per tool call plus a final assistant response. The tools performed real file reads, edits and searches. Each measurement used an empty home and working directory. Heap figures come from Memcheck. Peak RSS comes from three alternating pairs of native runs.
+
+| Build | Tools | Model requests | Definitely lost bytes | Indirectly lost bytes | Total lost MiB |
+|---|---:|---:|---:|---:|---:|
+| Main | 300 | 301 | 2,566,448 | 3,429,147 | 5.72 |
+| Patch | 300 | 301 | 833,898 | 902,165 | 1.66 |
+| Main | 500 | 501 | 4,269,397 | 5,698,677 | 9.51 |
+| Patch | 500 | 501 | 1,355,230 | 1,516,007 | 2.74 |
+
+At 500 calls, lost heap fell by 71.2%. Native peak RSS fell from 16.86 to 7.12 MiB. The individual peaks in KiB were 16964, 17368, 17268 on main and 7256, 7288, 7568 on the patch. The patched 500-call process had 0 bytes possibly lost and 65,536 bytes still reachable at exit. Both heap workloads reported zero invalid memory accesses.
+
+There is still a leak. The patched 500-call run lost 1,135,174 more bytes than the 300-call run, about 5.5 KiB per additional model/tool iteration across those two measurements. An isolated assembler released its explicit buffers, returned all 500 expected tool calls, and lost 178,880 bytes, down from 2,210,739 on main. Those probe bytes measure a different workload and cannot be subtracted from the CLI total.
+
+A diagnostic build with frame pointers enabled traced direct losses over 100 tool calls. The largest identified paths from the string allocator included 48,847 bytes copied from socket buffers in the stream step, 43,680 bytes in key slices made by the JSON parser, 17,226 bytes copying HTTP headers, and 15,147 bytes extracting the header block. Builder descriptors allocated by `with_capacity` accounted for another 28,032 directly lost bytes. The separately owned backing buffers are explicitly released. Direct-site counts exclude indirect losses and come from the diagnostic executable.
+
+A separate upstream-only reproducer retains a single four-byte field while repeatedly parsing and discarding the rest of a JSON document. On upstream main `fa78e51c1`, it lost 157,104 bytes at 100 iterations and 787,504 at 500. Removing the allocating global and passing the same input inline produced zero lost bytes at both counts. This establishes a compiler ownership case independently of Codebender. It does not account for every remaining CLI allocation. [Briev issue #232](https://github.com/Randozart/briev-lang/issues/232)
+
+### Reproduction and compatibility checks
+
+Use the local `scripts/bench/mockbench.sh` runner from Codebender commit `8f60497` with the executable, `1` repetition and either `300` or `500` tools. For heap runs, wrap the executable with the Memcheck flags listed in the preceding section. All ordered tool results, stdout, session JSONL, wire records and final files matched the main build. Audit records matched after excluding only timestamps and elapsed times.
+
+The focused fixtures were `stream`, `stream_live`, `session`, `audit`, `loop`, `loop_step` and `loop_compaction`. A separate 32-case comparison matched field reads against the existing tree parser, including overflow, fractional numbers, nested values, duplicate keys and Unicode strings. Additional loopback checks split the HTTP header delimiter at all three interior boundaries and compared short and oversized headers, unsupported transfer encoding, and an HTTP error with a response body. Connection, wire-log and audit-log failures matched main under Memcheck. Recorded serve and TUI sessions matched the reference, as did the complete transcript and wire response for 6,000 streamed fragments. The full suite was skipped locally at the user's request.

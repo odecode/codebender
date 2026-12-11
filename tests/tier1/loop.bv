@@ -271,6 +271,15 @@ defn lb_has_tool_error(ms: List<Message>) [true][term == true || term == false] 
 let done: Bool = false;
 
 node main [done == false][done == true] {
+    let invalid = dispatch_tool(".", "read", "{\"path\":\"ignored\"} trailing");
+    let missing = dispatch_tool(".", "read", "{}");
+    let mistyped = dispatch_tool(".", "read", "{\"path\":1}");
+    when invalid.ok || invalid.text != "error: invalid args for read: trailing_input" { endprogram 2; };
+    when missing.ok || missing.text != "error: missing argument \"path\"" { endprogram 3; };
+    when mistyped.ok || mistyped.text != "error: argument \"path\" must be a string" { endprogram 4; };
+    let args = " {\"p\\u0061th\":\"first\",\"path\":\"last\",\"empty\":\"\",\"all\":false,\"n\":1.5}";
+    when unwrap(arg_str(args, "path")) != "first" || arg_str_or(args, "empty", "fallback") != "" { endprogram 5; };
+    when arg_bool_or(args, "all", true) || arg_int_or(args, "n", 12) != 12 { endprogram 6; };
     let tools: List<ToolDoc> = registered_tools;
 
     // ── Scenario 1: a scripted turn drives a real edit of a real file ──

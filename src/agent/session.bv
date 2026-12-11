@@ -49,7 +49,7 @@
 import "std/json.bv";
 import "std/result.bv";
 import "std/os/fs.bv";
-import "std/string_c.bv";
+import { append_owned_record } from "./jsonl_writer.bv";
 import { StringBuilder, new_builder, append_str_in_place, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./protocol.bv";
 
@@ -181,21 +181,24 @@ defn sess_tool_calls_json(calls: List<ToolCall>) [true][term::Length >= 2] -> St
     term sess_finish(sess_tool_calls_json_at(calls, 0, append_str_in_place(new_builder(), "[")));
 };
 
-// message_line — one message as a single JSON object, no trailing newline.
-// The role-specific field is included so the shape is stable per role. Built
-// in ONE builder (issue #70); every string field is escaped straight into it.
-defn message_line(m: Message) [true][term::Length >= 2] -> String {
-    let sb: StringBuilder = append_str_in_place(new_builder(), "{\"role\":");
+// Append one message, including role-specific fields, to the caller's buffer.
+defn message_line_into(dst: StringBuilder, m: Message) [true][term.used >= 2] -> StringBuilder {
+    let sb = append_str_in_place(dst, "{\"role\":");
     sb = write_json_string(sb, sess_role_wire(m.role));
     sb = write_json_string(append_str_in_place(sb, ",\"text\":"), m.text);
     term match m.role {
-        Role.System => sess_finish(append_str_in_place(sb, "}")),
-        Role.User => sess_finish(append_str_in_place(sb, "}")),
-        Role.Assistant => sess_finish(append_str_in_place(
-            sess_tool_calls_json_at(m.tool_calls, 0, append_str_in_place(sb, ",\"tool_calls\":[")), "}")),
-        Role.Tool => sess_finish(append_str_in_place(
-            write_json_string(append_str_in_place(sb, ",\"tool_call_id\":"), m.tool_call_id), "}")),
+        Role.System => append_str_in_place(sb, "}"),
+        Role.User => append_str_in_place(sb, "}"),
+        Role.Assistant => append_str_in_place(
+            sess_tool_calls_json_at(m.tool_calls, 0, append_str_in_place(sb, ",\"tool_calls\":[")), "}"),
+        Role.Tool => append_str_in_place(
+            write_json_string(append_str_in_place(sb, ",\"tool_call_id\":"), m.tool_call_id), "}"),
     };
+};
+
+// One message as a single JSON object, without a trailing newline.
+defn message_line(m: Message) [true][term::Length >= 2] -> String {
+    term sess_finish(message_line_into(new_builder(), m));
 };
 
 // Size the same wire format without allocating an encoded transcript just
@@ -240,10 +243,12 @@ defn messages_to_jsonl_at(ms: List<Message>, i: Int, acc: String)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= ms.Count#() {
-        term acc;
+    when i >= ms.Count#() { term acc; };
+    let sb = append_str_in_place(new_builder(), acc);
+    foreach j in i..ms.Count#() {
+        sb = append_str_in_place(message_line_into(sb, ms[j]), "\n");
     };
-    term messages_to_jsonl_at(ms, i + 1, acc + message_line(ms[i]) + "\n");
+    term sess_finish(sb);
 };
 
 // messages_to_jsonl — the whole transcript as JSONL bytes (each message on its
@@ -254,46 +259,16 @@ defn messages_to_jsonl(ms: List<Message>) [true][term::Length >= 0] -> String {
 
 // ── Append ───────────────────────────────────────────────────────────────
 
-// open(2) flags/mode for an append (O_APPEND is not declared in fs.bv).
-const SESS_O_WRONLY: Int = 1;
-const SESS_O_CREAT:  Int = 64;
-const SESS_O_APPEND: Int = 1024;
-const SESS_MODE_0644: Int = 420;
-
-// sess_write_all — short-write loop over a String's data area (base + 8).
-// Returns the byte count, or -1 on the first write error.
-defn sess_write_all(fd: Int, s: String, done: Int) [done >= 0][term >= -1] -> Int {
-    when done >= s::Length {
-        term done;
-    };
-    let n: Int = fs_write(fd, (s as Data) as Int + 8 + done, s::Length - done);
-    when n <= 0 {
-        term 0 - 1;
-    };
-    term sess_write_all(fd, s, done + n);
+// Append an already encoded line, including its terminator in the write.
+defn append_line(path: String, line: String) [path != ""][term || !term] -> Bool {
+    let record = append_str_in_place(new_builder(), line);
+    term append_owned_record(path, append_str_in_place(record, "\n"));
 };
 
-// append_line — append one line (a trailing `\n` is added) to `path`,
-// creating it if absent. Idempotent append, O_APPEND, single writer.
-defn append_line(path: String, line: String) [path != ""][term == true || term == false] -> Bool {
-    let cpath: Int = to_c_string(path);
-    let fd: Int = fs_open(cpath, SESS_O_WRONLY + SESS_O_CREAT + SESS_O_APPEND, SESS_MODE_0644);
-    Free#(cpath as Ptr);
-    when fd < 0 {
-        term false;
-    };
-    // Write the line and its terminator separately: `line + "\n"` copies the
-    // whole line each call, and the model-call escape barrier never reclaims
-    // that copy (issue #66).
-    let w: Int = sess_write_all(fd, line, 0);
-    let _nl: Int = sess_write_all(fd, "\n", 0);
-    fs_close(fd);
-    term w >= 0;
-};
-
-// append_message — append one message as a JSONL record. True iff it landed.
-defn append_message(path: String, m: Message) [path != ""][term == true || term == false] -> Bool {
-    term append_line(path, message_line(m));
+// Write from the encoder's buffer and release it on success or failure.
+defn append_message(path: String, m: Message) [path != ""][term || !term] -> Bool {
+    let record = message_line_into(new_builder(), m);
+    term append_owned_record(path, append_str_in_place(record, "\n"));
 };
 
 // append_messages_at — append `ms[i..n)` in order, stopping at the first
@@ -305,7 +280,7 @@ defn append_messages_at(path: String, ms: List<Message>, i: Int)
     when i >= ms.Count#() {
         term true;
     };
-    when append_line(path, message_line(ms[i])) == false {
+    when append_message(path, ms[i]) == false {
         term false;
     };
     term append_messages_at(path, ms, i + 1);
