@@ -1,0 +1,58 @@
+== absent ==
+absent_ok=true absent_count=0
+== first ==
+first ok=true steps=1 messages=3
+resume1_count=3
+== second ==
+second ok=true steps=1 messages=5
+wire2_has_first_reply=true
+wire2_has_second_prompt=true
+fresh_has_first_reply=false
+fresh_messages=3
+== malformed ==
+bad_is_err=true
+bad_msg=malformed session at line 2: invalid JSON: unexpected_token
+== chat ==
+chat_seed ok=true count=3
+chat_resumed ok=true messages=5
+{"type":"assistant_delta","text":"serve seed"}
+{"type":"turn_end","reason":"stop","tokens":{"in":4,"out":1}}
+== serve ==
+serve_seed ok=true count=3
+{"type":"assistant_delta","text":"serve more"}
+{"type":"turn_end","reason":"stop","tokens":{"in":4,"out":2}}
+serve_resumed ok=true messages=5
+serve_wire_has_seed=true
+[user] seed
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee[user] seed
+[assistant] tui seed
+
+
+
+[streaming] model=openrouter/deepseek/de[user] seed
+[assistant] tui seed
+[turn_end] stop in=4 out=1
+
+
+[idle] model=openrouter/deepseek/deepsee== tui ==
+tui_seed count=3
+[user] more
+
+
+
+
+[idle] model=openrouter/deepseek/deepsee[user] more
+[assistant] tui more
+
+
+
+[streaming] model=openrouter/deepseek/de[user] more
+[assistant] tui more
+[turn_end] stop in=4 out=2
+
+
+[idle] model=openrouter/deepseek/deepseetui_wire_has_seed=true

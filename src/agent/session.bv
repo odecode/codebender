@@ -650,3 +650,22 @@ defn load_session(path: String) [true][is_ok(term) || is_err(term)] -> Result<Li
     };
     term sess_load_lines(unwrap(r), 0, []);
 };
+
+// load_session_or_empty — the resume entry point (issue #81): the transcript a
+// new invocation continues. An **absent** session file is an empty transcript
+// — a fresh session — while a present file is loaded with the same fail-fast
+// policy as `load_session` (a malformed line is an Err, never a silently
+// truncated transcript; cf. D4). `run` / `chat` / `serve` / `tui` all start
+// from this, so a `--session <id>` naming an existing file continues the prior
+// conversation and an absent one starts empty.
+defn load_session_or_empty(path: String)
+    [path != ""]
+    [is_ok(term) || is_err(term)]
+    -> Result<List<Message>, String>
+{
+    when file_exists(path) == false {
+        let empty: List<Message> = [];
+        term Ok(empty);
+    };
+    term load_session(path);
+};

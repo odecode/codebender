@@ -63,7 +63,10 @@ and a tool call byte-for-byte. Then a live OpenRouter call.
 - `tools/{read,write,edit,bash,glob,grep}.bv` — the first tool set, each a pure
   `(args, cwd) → result` function. The edit tool is `str_replace`, exact +
   fail-fast, with a stubbed cascade (D4, [docs/edit-contract.md](docs/edit-contract.md)).
-- `agent/session.bv` — transcript persistence (JSONL), resume.
+- `agent/session.bv` — transcript persistence (JSONL), resume. The resume half
+  is wired into every client (issue #81): `run` / `chat` / `serve` / `tui` load
+  an existing `--session` transcript at start and continue it; an absent file
+  starts empty. Evidence: [docs/2026-12-11-session-resume.md](docs/2026-12-11-session-resume.md).
 - Context: AGENTS.md discovery, and compaction using OpenCode's thresholds (D8,
   [docs/compaction.md](docs/compaction.md)).
 - A **minimal client**: `codebender chat` prints events as readable text, so we
