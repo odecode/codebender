@@ -439,6 +439,15 @@ defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json:
     -> Result<StreamHandle, String>
 {
     let body: String = build_stream_request(model, messages_json, tools_json);
+    term stream_open_body_ms(ep, key, body, deadline_ms);
+};
+
+// stream_open_body_ms — send the request already encoded by the caller so
+// the bytes recorded in the wire log are the same bytes sent on the socket.
+defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_ms: Int)
+    [deadline_ms > 0][is_ok(term) || is_err(term)]
+    -> Result<StreamHandle, String>
+{
     let headers: String = "Content-Type: application/json\r\nAccept: text/event-stream";
     when key::Length > 0 {
         headers = headers + "\r\nAuthorization: Bearer " + key;
