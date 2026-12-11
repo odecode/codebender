@@ -55,3 +55,55 @@ An experimental cursor for the live stream's delta queue was dropped after it cr
 The TUI consumes each step's events as it draws them. It now disables the turn-wide event list. The serve driver emits the same JSONL and appends returned events directly to its session list. The default `turn_begin` API still retains all events for buffered callers.
 
 On `34c69cc` plus this change, `scripts/pin-check.sh` confirmed Briev `49d7050`. `brievc check src/codebender.bv` and individual checks of `tests/tier1/{loop_step,tui,serve}.bv` each returned `OK`. An isolated native probe using the production event-list functions delivered 20,000 assistant deltas in each mode. Its turn state contained 20,000 entries with history enabled and zero with history disabled. This count measures event retention within one turn. Whole-session RSS also includes the transcript, display blocks, and compiler-managed allocations.
+
+## Full CLI follow-up on the optimized Briev pin
+
+The baseline is the local event-retention commit `3019507`. Both release binaries used Briev and its matching standard library at `59469be0`. All changes measured here are in Codebender.
+
+- The TUI writes visible rows and the status line straight to buffered output, so a streamed fragment no longer requires assembling and copying a second full frame.
+- The streaming assembler passes one content fragment directly to its caller. The serve CLI emits each event and discards it after use. Clients that request buffered event history still receive it. Common printable fragments go directly to stdout, with the original JSON encoder handling quotes, backslashes and control characters.
+- The turn loop writes messages into the final request builder and writes wire records from their owned buffer. The chunked HTTP decoder copies only a nonempty unread tail. Compaction counts the exact encoded size of each message without allocating a serialized copy. Its parity test covers every role, raw tool arguments, escapes and multibyte text.
+
+### Process memory
+
+Each turn used two streamed responses from a deterministic loopback HTTP model and ran a real file read or edit. Each response included 160 eight-byte fragments. The server verified every tool result and checked the file after edits. Peak resident memory is Linux VmHWM for the Codebender process alone, sampled every 2 ms and at each model request. The table gives medians of three fresh processes per cell. Baseline values are from the preceding event-retention measurement on the same host and benchmark. TUI runs used plain frames.
+
+| Mode | Turns | Baseline MiB | Revised MiB | Reduction |
+|---|---:|---:|---:|---:|
+| serve | 4 | 5.61 | 4.96 | 11.6% |
+| serve | 16 | 17.17 | 13.52 | 21.2% |
+| serve | 64 | 86.62 | 60.11 | 30.6% |
+| tui | 4 | 8.70 | 5.32 | 38.8% |
+| tui | 16 | 29.89 | 15.96 | 46.6% |
+| tui | 64 | 137.04 | 70.79 | 48.3% |
+
+### Lost heap
+
+Valgrind Memcheck measured definitely plus indirectly lost bytes at exit. Scripted runs replayed identical recorded responses and executed the tools. The HTTP runs exercised real sockets and chunk decoding against the local model fixture. TCP batching can affect allocation counts in the HTTP runs. Each heap cell represents one run.
+
+| Model source | Mode | Turns | Baseline lost bytes | Revised lost bytes | Reduction |
+|---|---|---:|---:|---:|---:|
+| scripted | serve | 2 | 2,090,797 | 1,796,162 | 14.1% |
+| scripted | serve | 8 | 8,689,196 | 7,327,984 | 15.7% |
+| scripted | tui | 2 | 3,105,565 | 1,988,754 | 36.0% |
+| scripted | tui | 8 | 12,761,510 | 8,098,442 | 36.5% |
+| HTTP | serve | 8 | 6,008,561 | 4,903,509 | 18.4% |
+| HTTP | tui | 8 | 10,658,293 | 6,684,073 | 37.3% |
+
+Both modes still leak. The largest loss record in each revised HTTP profile involved `q_take`, which rebuilds the remaining delta list on each dequeue. Other large records included string copying, slicing and turn-step allocations. These records identify allocation sites and include indirectly lost data. An experimental queue replacement failed the native streaming check and was dropped. Session history and visible transcript state also consume legitimate memory as turns accumulate.
+
+### Validation
+
+The two versions produced byte-identical stdout, session transcripts, wire logs and final files in every benchmark comparison. Audit records matched after excluding only timestamps and durations. A separate native check compared a scrolled ANSI frame containing multibyte text with the original frame encoder, byte for byte.
+
+The following commands passed with the pinned compiler and standard library selected through the build script environment. The full suite was skipped at the user's request.
+
+```bash
+scripts/pin-check.sh
+scripts/build.sh "$out"
+"$out/codebender" version
+scripts/test.sh -j3 tests/tier1/{stream_live,loop_compaction,serve,tui,tui_long_run,loop_step,request,protocol,stream,session,audit}.bv
+scripts/test.sh tests/tier1/compaction.bv
+```
+
+All 12 focused native test files passed. The release executable reported `codebender 0.0.1`.

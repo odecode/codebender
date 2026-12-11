@@ -175,28 +175,20 @@ defn req_msg_obj_into(sb: StringBuilder, m: Message)
     };
 };
 
-// messages_to_openai_json_at — fold `msgs[i..n)` into `sb`, comma-separated.
-// The opening bracket is written into the builder by the caller and the closing
-// bracket is appended here before the buffer is finished, so the array is built
-// in ONE buffer (issue #65): the former `"[" + ... + "]"` copied the whole
-// array a second time, and on the model-call path that copy is never reclaimed.
-// Each message is now rendered straight into that buffer (issue #70), so there
-// is no per-message String either.
-defn messages_to_openai_json_at(ms: List<Message>, i: Int, sb: StringBuilder)
-    [i >= 0][term::Length >= 0]
-    -> String
+// Append the complete messages array to the caller’s request builder.
+defn req_messages_into(sb: StringBuilder, ms: List<Message>)
+    [true][term.used >= sb.used] -> StringBuilder
 {
-    when i >= ms.Count#() { term req_finish(append_str(sb, "]")); };
-    let acc: StringBuilder = sb;
-    when i > 0 { acc = append_str(acc, ","); };
-    term messages_to_openai_json_at(ms, i + 1, req_msg_obj_into(acc, ms[i]));
+    let acc: StringBuilder = append_str(sb, "[");
+    foreach i in 0..ms.Count#() {
+        when i > 0 { acc = append_str(acc, ","); };
+        acc = req_msg_obj_into(acc, ms[i]);
+    };
+    term append_str(acc, "]");
 };
 
-// messages_to_openai_json — the whole transcript as the request `messages`
-// array ("[]" for an empty transcript), built in one sized builder buffer.
 defn messages_to_openai_json(ms: List<Message>) [true][term::Length >= 2] -> String {
-    let sb: StringBuilder = new_builder();
-    term messages_to_openai_json_at(ms, 0, append_str(sb, "["));
+    term req_finish(req_messages_into(new_builder(), ms));
 };
 
 // ── tools ────────────────────────────────────────────────────────────────

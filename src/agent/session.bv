@@ -198,6 +198,42 @@ defn message_line(m: Message) [true][term::Length >= 2] -> String {
     };
 };
 
+// Size the same wire format without allocating an encoded transcript just
+// to check the compaction threshold on every model call.
+defn sess_escaped_bytes(s: String) [true][term >= s::Length] -> Int {
+    let n: Int = s::Length;
+    foreach i in 0..s::Length {
+        let b: Int = byte_at(s, i);
+        when b == 34 || b == 92 { n = n + 1; };
+        when b < 32 { n = n + 5; };
+    };
+    term n;
+};
+
+defn message_line_bytes(m: Message) [true][term >= 2] -> Int {
+    let base: String = "{\"role\":\"\",\"text\":\"\"}";
+    let n: Int = base::Length + sess_role_wire(m.role)::Length + sess_escaped_bytes(m.text);
+    match m.role {
+        Role.Tool => {
+            let field: String = ",\"tool_call_id\":\"\"";
+            n = n + field::Length + sess_escaped_bytes(m.tool_call_id);
+        },
+        Role.Assistant => {
+            let field: String = ",\"tool_calls\":[]";
+            let call_shape: String = "{\"id\":\"\",\"name\":\"\",\"args\":}";
+            n = n + field::Length;
+            foreach i in 0..m.tool_calls.Count#() {
+                let c: ToolCall = m.tool_calls[i];
+                when i > 0 { n = n + 1; };
+                n = n + call_shape::Length + sess_escaped_bytes(c.id)
+                    + sess_escaped_bytes(c.name) + c.args::Length;
+            };
+        },
+        _ => {},
+    };
+    term n;
+};
+
 // messages_to_jsonl_at — fold `ms[i..n)` into `acc`, one `message_line` and a
 // line terminator per message.
 defn messages_to_jsonl_at(ms: List<Message>, i: Int, acc: String)

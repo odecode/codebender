@@ -14,6 +14,7 @@ sig_108801_128k=true
 sig_108800_128k=false
 sig_1_16k=true
 sig_0_16k=false
+exact_serialized_sizes=true
 used_positive=true
 below_triggers=false
 above_triggers=true

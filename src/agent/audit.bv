@@ -33,7 +33,7 @@
 import "./bounded.bv";
 import { json_quote_into } from "./protocol.bv";
 import { StringBuilder, new_builder, append_str, builder_free } from "std/string_builder.bv";
-import { syscall } from "std/posix/syscall.bv";
+import { fs_open, fs_write, fs_close } from "std/os/fs.bv";
 import { to_c_string } from "std/string_c.bv";
 import { now_ns } from "std/os/time.bv";
 
@@ -47,7 +47,7 @@ const MODE_0644: Int = 420;
 defn audit_write_all(fd: Int, ptr: Int, count: Int, done: Int)
     [done >= 0][term >= -1] -> Int {
     when done >= count { term done; };
-    let n: Int = syscall(1, fd, ptr + done, count - done);
+    let n: Int = fs_write(fd, ptr + done, count - done);
     when n <= 0 { term -1; };
     term audit_write_all(fd, ptr, count, done + n);
 };
@@ -64,14 +64,14 @@ defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
 defn audit_write_record(path: String, record: StringBuilder)
     [path != ""][term == true || term == false] -> Bool {
     let cpath: Int = to_c_string(path);
-    let fd: Int = syscall(2, cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
+    let fd: Int = fs_open(cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
     Free#(cpath as Ptr);
     when fd < 0 {
         builder_free(record);
         term false;
     };
     let written: Int = audit_write_all(fd, record.ptr, record.used, 0);
-    syscall(3, fd);
+    fs_close(fd);
     builder_free(record);
     term written >= 0;
 };

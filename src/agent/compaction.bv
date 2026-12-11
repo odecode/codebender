@@ -110,7 +110,7 @@ defn estimate_tokens(s: String) [true][term >= 0] -> Int {
 
 // message_tokens — the estimated tokens of one serialized message.
 defn message_tokens(m: Message) [true][term >= 0] -> Int {
-    term estimate_tokens(message_line(m));
+    term (message_line_bytes(m) + (COMPACT_BYTES_PER_TOKEN - 1)) / COMPACT_BYTES_PER_TOKEN;
 };
 
 // transcript_tokens_at — sum `message_tokens(ms[i..n))` onto `acc`.

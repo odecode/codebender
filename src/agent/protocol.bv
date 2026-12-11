@@ -258,11 +258,30 @@ defn event_line(e: Event) [true][term::Length >= 3] -> String {
     term event_to_json(e) + "\n";
 };
 
+// Text fragments are normally printable UTF-8. Stream those bytes directly;
+// keep the ordinary JSON encoder for fragments containing special characters.
+defn emit_delta(text: String) -> Void {
+    foreach i in 0..text::Length {
+        let b: Int = byte_at(text, i);
+        when b < 32 || b == 34 || b == 92 {
+            print!(event_line(AssistantDelta(text)));
+            term;
+        };
+    };
+    print!("{{\"type\":\"assistant_delta\",\"text\":\"");
+    print!(text);
+    print!("\"}}\n");
+    term;
+};
+
 // emit_event — write one event to stdout as a JSONL record.
 // No contract: the only effect is a stdout write, which the prover cannot
 // observe, so a `[true][true]` pair would assert nothing (the compiler rejects
 // it as indistinguishable from an omitted contract).
 defn emit_event(e: Event) -> Void {
-    print!(event_line(e));
+    match e {
+        AssistantDelta(text) => emit_delta(text),
+        _ => print!(event_line(e)),
+    };
     term;
 };

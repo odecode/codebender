@@ -243,21 +243,17 @@ defn absorb(h: StreamHandle, evs: List<SseEvent>, i: Int)
         let _d: Bool = absorb_done(h);
         term absorb(h, evs, i + 1);
     };
-    let r: Result<List<Event>, String> = asm_feed(h.asm, e.data);
+    let r: Result<String, String> = asm_feed_content(h.asm, e.data);
     when is_err(r) {
         h.set_err("malformed_chunk: " + unwrap_err(r));
         term -1;
     };
-    let es: List<Event> = unwrap(r);
-    let q: List<String> = h.queue;
-    foreach j in 0..es.Count#() {
-        let t: String = match es[j] {
-            AssistantDelta(x) => x,
-            _ => "",
-        };
-        q <- t;
+    let text: String = unwrap(r);
+    when text::Length > 0 {
+        let q: List<String> = h.queue;
+        q <- text;
+        h.set_queue(q);
     };
-    h.set_queue(q);
     term absorb(h, evs, i + 1);
 };
 
@@ -312,7 +308,8 @@ defn dechunk(raw: String)
     };
     // Own the tail: it is a slice of `raw`, and the caller releases the previous
     // `raw` when it stores this back (the sse.bv ownership note).
-    let tail: String = fresh_string(raw[pos:n]);
+    let tail: String = "";
+    when pos < n { tail = buf_slice_string(view, pos, n - pos); };
     when scan.status == CHUNK_DONE {
         term Dechunk { payload: payload, tail: tail, status: 1, msg: "" };
     };
@@ -330,16 +327,22 @@ defn pump_chunked(h: StreamHandle, piece: String)
     [true][term == 0 || term == 1 || term == -1]
     -> Int
 {
-    h.set_raw(h.raw + piece);
-    let dc: Dechunk = dechunk(h.raw);
+    let input: String = piece;
+    when h.raw::Length > 0 {
+        input = h.raw;
+        when piece::Length > 0 { input = h.raw + piece; };
+    };
+    let dc: Dechunk = dechunk(input);
     when dc.status == 2 {
         h.set_err("malformed_chunk: " + dc.msg);
         term -1;
     };
     h.set_raw(dc.tail);
     // D3 (#49): the decoded SSE bytes are the verbatim response body.
-    h.set_raw_body(append_str(h.raw_body, dc.payload));
-    let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
+    when dc.payload::Length > 0 {
+        h.set_raw_body(append_str(h.raw_body, dc.payload));
+        let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
+    };
     when h.err::Length > 0 { term -1; };
     when dc.status == 1 { term 1; };
     term 0;
@@ -360,15 +363,21 @@ defn build_stream_request(model: String, messages_json: String, tools_json: Stri
     [true][term::Length >= model::Length]
     -> String
 {
-    let sb: StringBuilder = new_builder();
-    sb = append_str(sb, "{\"model\":");
-    sb = append_str(sb, json_quote(model));
-    sb = append_str(sb, ",\"messages\":");
-    sb = append_str(sb, messages_json);
-    sb = append_str(sb, ",\"tools\":");
-    sb = append_str(sb, tools_json);
-    sb = append_str(sb, ",\"tool_choice\":\"auto\",\"stream\":true}");
-    term stream_finish(sb);
+    term finish_stream_request(append_str(stream_request_prefix(model), messages_json), tools_json);
+};
+
+// Share the envelope with the turn loop, which writes messages directly
+// into the builder as it traverses the transcript.
+defn stream_request_prefix(model: String) [true][term.used > 0] -> StringBuilder {
+    let sb: StringBuilder = append_str(new_builder(), "{\"model\":");
+    term append_str(append_str(sb, json_quote(model)), ",\"messages\":");
+};
+
+defn finish_stream_request(sb: StringBuilder, tools_json: String)
+    [true][term::Length >= 1] -> String
+{
+    let tools: StringBuilder = append_str(append_str(sb, ",\"tools\":"), tools_json);
+    term stream_finish(append_str(tools, ",\"tool_choice\":\"auto\",\"stream\":true}"));
 };
 
 // ── Head reading ─────────────────────────────────────────────────────────

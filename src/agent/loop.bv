@@ -527,8 +527,7 @@ defn append_wire(path: String, request: String, response: String)
     sb = json_quote_into(sb, request);
     sb = append_str(sb, ",\"response\":");
     sb = json_quote_into(sb, response);
-    sb = append_str(sb, "}");
-    term append_line(path, req_finish(sb));
+    term audit_write_record(path, append_str(sb, "}\n"));
 };
 
 // safe_append_message — `append_message` with a total precondition. The loop's
@@ -894,9 +893,8 @@ defn stream_step(st: TurnState)
             };
             let _applied: TurnState = apply_plan(st, plan, ex.reply.text);
         };
-        let mjson: String = messages_to_openai_json(st.messages);
-        let tjson: String = st.cfg.tools_json;
-        let request: String = build_stream_request(st.cfg.api_model, mjson, tjson);
+        let prefix: StringBuilder = stream_request_prefix(st.cfg.api_model);
+        let request: String = finish_stream_request(req_messages_into(prefix, st.messages), st.cfg.tools_json);
         let opened: Result<StreamCall, String> =
             stream_call_open(st.src, st.model_calls, request);
         when is_err(opened) {

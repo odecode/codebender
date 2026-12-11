@@ -318,14 +318,14 @@ defn scripted_next(s: ScriptedStream) -> StreamStep {
         s.set_done(true);
         term StreamStep.Done;
     };
-    let r: Result<List<Event>, String> = asm_feed(s.asm, e.data);
+    let r: Result<String, String> = asm_feed_content(s.asm, e.data);
     when is_err(r) {
         s.set_err("malformed_chunk: " + unwrap_err(r));
         term StreamStep.Error(s.err);
     };
-    let es: List<Event> = unwrap(r);
-    when es.Count#() > 0 {
-        term StreamStep.Delta(delta_text(es[0]));
+    let text: String = unwrap(r);
+    when text::Length > 0 {
+        term StreamStep.Delta(text);
     };
     term StreamStep.Pending;
 };
