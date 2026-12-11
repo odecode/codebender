@@ -384,13 +384,14 @@ defn stream_call_response(c: StreamCall)
     };
 };
 
-// stream_call_close — release an open call's socket. Always called.
+// stream_call_close — release an open call's accumulators and any live socket.
 defn stream_call_close(c: StreamCall)
     [true][term >= -4096]
     -> Int
 {
     term match c {
         StreamCall.Live(h) => stream_close(h),
-        _ => 0,
+        StreamCall.Scripted(s) => asm_close(s.asm),
+        StreamCall.Idle => 0,
     };
 };

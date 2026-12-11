@@ -61,7 +61,7 @@ import "std/os/poll.bv";
 import { now_ns } from "std/os/time.bv";
 import "std/result.bv";
 import "std/json.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import "./stream.bv";
 
@@ -130,7 +130,8 @@ obj StreamHandle {
     chunked: Bool;
     remaining: Int;
     raw: String;
-    raw_body: String;
+    raw_body: StringBuilder;
+    closed: Bool;
     done: Bool;
     err: String;
     deadline_ms: Int;
@@ -138,7 +139,8 @@ obj StreamHandle {
     defn set_queue(v: List<String>) [true][queue.Count#() == v.Count#()] { queue = v; };
     defn set_remaining(v: Int) [true][remaining == v] { remaining = v; };
     defn set_raw(v: String) [true][raw == v] { raw = v; };
-    defn set_raw_body(v: String) [true][raw_body == v] { raw_body = v; };
+    defn set_raw_body(v: StringBuilder) [true][raw_body.used == v.used] { raw_body = v; };
+    defn mark_closed() [true][closed] { closed = true; };
     defn set_done(v: Bool) [true][done == v] { done = v; };
     defn set_err(v: String) [true][err == v] { err = v; };
 };
@@ -336,7 +338,7 @@ defn pump_chunked(h: StreamHandle, piece: String)
     };
     h.set_raw(dc.tail);
     // D3 (#49): the decoded SSE bytes are the verbatim response body.
-    h.set_raw_body(h.raw_body + dc.payload);
+    h.set_raw_body(append_str(h.raw_body, dc.payload));
     let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
     when h.err::Length > 0 { term -1; };
     when dc.status == 1 { term 1; };
@@ -520,7 +522,8 @@ defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json:
         chunked: chunked,
         remaining: remaining,
         raw: "",
-        raw_body: "",
+        raw_body: new_builder(),
+        closed: false,
         done: false,
         err: "",
         deadline_ms: deadline_ms,
@@ -532,11 +535,11 @@ defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json:
     };
     when !chunked {
         // D3 (#49): body bytes that rode the head read are part of the response.
-        h.set_raw_body(leftover);
+        h.set_raw_body(append_str(h.raw_body, leftover));
         let _a: Int = absorb(h, sse_feed(h.sse, leftover), 0);
     };
     when h.err::Length > 0 {
-        let _c: Int = sock_close(s);
+        let _c: Int = stream_close(h);
         term Err(h.err);
     };
     term Ok(h);
@@ -552,6 +555,7 @@ defn stream_open_ms(ep: ChatEndpoint, key: String, model: String, messages_json:
 // `[true][true]` pair is rejected as vacuous (the same reason `emit_event`
 // carries none).
 defn stream_next(h: StreamHandle) -> StreamStep {
+    when h.closed { term StreamStep.Error("socket_closed"); };
     when h.err::Length > 0 { term StreamStep.Error(h.err); };
     when h.queue.Count#() > 0 {
         let qh: QHead = q_take(h.queue);
@@ -614,7 +618,7 @@ defn stream_next(h: StreamHandle) -> StreamStep {
 
     when !h.chunked {
         // D3 (#49): every decoded body byte is retained verbatim.
-        h.set_raw_body(h.raw_body + piece);
+        h.set_raw_body(append_str(h.raw_body, piece));
         let _a: Int = absorb(h, sse_feed(h.sse, piece), 0);
         when h.err::Length > 0 { term StreamStep.Error(h.err); };
         when h.remaining >= 0 {
@@ -638,10 +642,11 @@ defn stream_next(h: StreamHandle) -> StreamStep {
 // framing stripped), which is the verbatim response the D3 sidecar records
 // (#49). Empty before any body byte arrives.
 defn stream_raw(h: StreamHandle)
-    [true][term == h.raw_body]
+    [true][term::Length == h.raw_body.used && !h.closed || term::Length == 0 && h.closed]
     -> String
 {
-    term h.raw_body;
+    when h.closed { term ""; };
+    term builder_string(h.raw_body);
 };
 
 // stream_reply — the settled reply: the assembler's `asm_finish` (#9), so it is
@@ -651,17 +656,22 @@ defn stream_reply(h: StreamHandle)
     [true][is_ok(term) || is_err(term)]
     -> Result<ChatReply, String>
 {
+    when h.closed { term Err("socket_closed"); };
     when h.err::Length > 0 {
         term Err(h.err);
     };
     term Ok(asm_finish(h.asm));
 };
 
-// stream_close — close the socket. Always called by the caller, on every path.
+// stream_close — release both accumulators and close the socket once.
 defn stream_close(h: StreamHandle)
     [true][term >= -4096]
     -> Int
 {
+    when h.closed { term 0; };
+    h.mark_closed();
+    let _a: Int = asm_close(h.asm);
+    builder_free(h.raw_body);
     when h.sock.fd < 0 { term 0; };
     term sock_close(h.sock);
 }; 

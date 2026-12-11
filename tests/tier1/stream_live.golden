@@ -3,10 +3,12 @@ step delta:Hel
 step delta:lo, 
 step delta:world!
 step done
+raw_matches=true
 reply text=[Hello, world!] calls=0 in=11 out=7
 matches_assemble=true
 == tools ==
 step done
+raw_matches=true
 reply calls=1
 call0 id=[call_9] name=[edit] args=[{"a":1,"b":2}]
 matches_assemble=true
@@ -15,6 +17,7 @@ step delta:Hel
 step delta:lo, 
 step delta:world!
 step done
+raw_matches=true
 reply text=[Hello, world!]
 matches_assemble=true
 == length ==
@@ -22,6 +25,7 @@ step delta:Hel
 step delta:lo, 
 step delta:world!
 step done
+raw_matches=true
 reply text=[Hello, world!]
 matches_assemble=true
 == stall ==

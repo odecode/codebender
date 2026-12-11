@@ -572,11 +572,13 @@ node main [beginprogram][true] {
         let h: StreamHandle = unwrap(open1);
         print_steps("step ", drain_until(h, []));
         let rep: ChatReply = unwrap(stream_reply(h));
+        let raw: String = stream_raw(h);
+        let _c: Int = stream_close(h);
         let ref: ChatReply = unwrap(assemble(text_body));
+        println!("raw_matches=" + ((raw == text_body) as String));
         println!("reply text=[" + rep.text + "] calls=" + (rep.tool_calls.Count#() as String)
             + " in=" + (rep.usage_in as String) + " out=" + (rep.usage_out as String));
         println!("matches_assemble=" + (replies_equal(rep, ref) as String));
-        let _c: Int = stream_close(h);
     };
     when is_err(open1) {
         println!("open err=[" + unwrap_err(open1) + "]");
@@ -589,14 +591,16 @@ node main [beginprogram][true] {
         let h: StreamHandle = unwrap(open2);
         print_steps("step ", drain_until(h, []));
         let rep: ChatReply = unwrap(stream_reply(h));
+        let raw: String = stream_raw(h);
+        let _c: Int = stream_close(h);
         let ref: ChatReply = unwrap(assemble(tool_body));
+        println!("raw_matches=" + ((raw == tool_body) as String));
         println!("reply calls=" + (rep.tool_calls.Count#() as String));
         foreach i in 0..rep.tool_calls.Count#() {
             println!("call" + (i as String) + " id=[" + rep.tool_calls[i].id
                 + "] name=[" + rep.tool_calls[i].name + "] args=[" + rep.tool_calls[i].args + "]");
         };
         println!("matches_assemble=" + (replies_equal(rep, ref) as String));
-        let _c: Int = stream_close(h);
     };
     when is_err(open2) {
         println!("open err=[" + unwrap_err(open2) + "]");
@@ -609,10 +613,12 @@ node main [beginprogram][true] {
         let h: StreamHandle = unwrap(open3);
         print_steps("step ", drain_until(h, []));
         let rep: ChatReply = unwrap(stream_reply(h));
+        let raw: String = stream_raw(h);
+        let _c: Int = stream_close(h);
         let ref: ChatReply = unwrap(assemble(text_body));
+        println!("raw_matches=" + ((raw == text_body) as String));
         println!("reply text=[" + rep.text + "]");
         println!("matches_assemble=" + (replies_equal(rep, ref) as String));
-        let _c: Int = stream_close(h);
     };
     when is_err(open3) {
         println!("open err=[" + unwrap_err(open3) + "]");
@@ -625,10 +631,12 @@ node main [beginprogram][true] {
         let h: StreamHandle = unwrap(open4);
         print_steps("step ", drain_until(h, []));
         let rep: ChatReply = unwrap(stream_reply(h));
+        let raw: String = stream_raw(h);
+        let _c: Int = stream_close(h);
         let ref: ChatReply = unwrap(assemble(text_body));
+        println!("raw_matches=" + ((raw == text_body) as String));
         println!("reply text=[" + rep.text + "]");
         println!("matches_assemble=" + (replies_equal(rep, ref) as String));
-        let _c: Int = stream_close(h);
     };
     when is_err(open4) {
         println!("open err=[" + unwrap_err(open4) + "]");

@@ -762,6 +762,8 @@ defn fail_turn(st: TurnState, msg: String)
         && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
+    let _c: Int = stream_call_close(st.call);
+    st.set_call(StreamCall.Idle);
     let e1: List<Event> = emit(st, one_event(Event.ErrorEvent(msg)));
     let e2: List<Event> = emit(st, one_event(Event.TurnEnd("error", st.tokens_in, st.tokens_out)));
     st.set_done(true);

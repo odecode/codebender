@@ -50,7 +50,7 @@ import "../agent/protocol.bv";
 import "std/net/sse.bv";
 import "std/result.bv";
 import "std/json.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 
 // ── Value types ──────────────────────────────────────────────────────────
@@ -392,6 +392,26 @@ defn asm_finish(a: ChatAssembler)
     };
 };
 
+// asm_free_args — release the current buffer of each tool fragment.
+defn asm_free_args(frags: List<ToolFrag>, i: Int)
+    [i >= 0][term == 0]
+    -> Int
+{
+    when i >= frags.Count#() { term 0; };
+    builder_free(frags[i].args);
+    term asm_free_args(frags, i + 1);
+};
+
+// asm_close — release the assembler's buffers exactly once. Strings already
+// returned by asm_text or asm_finish are independent copies.
+defn asm_close(a: ChatAssembler)
+    [true][term == 0]
+    -> Int
+{
+    builder_free(a.text);
+    term asm_free_args(a.frags, 0);
+};
+
 // ── Whole-body convenience ───────────────────────────────────────────────
 
 // asm_feed_body — feed each framed event's payload into `a` until `[DONE]` or
@@ -430,7 +450,10 @@ defn assemble(body: String)
     let evs: List<SseEvent> = sse_parse(body);
     let r: Result<Bool, String> = asm_feed_body(a, evs, 0);
     when is_err(r) {
+        let _c: Int = asm_close(a);
         term Err(unwrap_err(r));
     };
-    term Ok(asm_finish(a));
+    let reply: ChatReply = asm_finish(a);
+    let _c: Int = asm_close(a);
+    term Ok(reply);
 };

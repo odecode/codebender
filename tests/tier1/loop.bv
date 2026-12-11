@@ -367,6 +367,17 @@ node main [done == false][done == true] {
         + " fed_back=" + lb_bool(lb_has_tool_error(tr3.messages))
         + " file_untouched=" + lb_bool(lb_read(LB_TARGET) == "alpha\n"));
 
+    // A malformed event after a tool fragment must release the active call.
+    let bad_body: String = lb_sse(lb_tool_open(0, "partial", "edit")) + lb_sse("{");
+    let bad_cfg: TurnConfig = with_source(cfg3, ModelSource.Scripted([bad_body]));
+    let bad_state: TurnState = turn_begin(bad_cfg, [], "Read a malformed model reply.");
+    let partial: TurnStep = turn_next(bad_state);
+    let failed: TurnStep = turn_next(partial.state);
+    println!("== stream error ==");
+    println!("partial=" + lb_bool(!partial.done)
+        + " reason=" + failed.reason
+        + " idle=" + lb_bool(call_is_idle(failed.state.call)));
+
     // Cleanup: the fixed /tmp artifacts do not accumulate.
     remove_file(LB_TARGET);
     remove_file(LB_SESSION);

@@ -34,3 +34,5 @@ tool_calls=1
 reason=max_steps steps=2 ok=true bounded=true turn_end_max=true
 == tool error ==
 reason=stop steps=2 ok=true failed_event=true fed_back=true file_untouched=true
+== stream error ==
+partial=true reason=error idle=true
