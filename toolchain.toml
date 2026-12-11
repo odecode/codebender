@@ -7,17 +7,16 @@
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
 # under active development and the harness intentionally tracks it.
 #
-# Temporary memory-campaign pin to the compiler measured in upstream PR #228.
-# This revision is on perf/reclamation-storage in the fork. The usual downstream
-# integration branch (codebender) is maintained by scripts/toolchain-sync.sh.
+# Memory-campaign toolchain. This fork branch adds the JSON stdlib fix on
+# top of 59469be0, the compiler measured in upstream PR #228.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "perf/reclamation-storage"
-commit  = "59469be0b1c7074bd52a128364e55ab2f466de4b"
+branch  = "fix/codebender-recording-stdlib"
+commit  = "dc692811ff21406696652401a93038b81aac21fd"
 version = "1.0.0"
 
-# sha256 of target/release/brievc built from `commit` on this host.
+# sha256 of the local brievc binary used to verify this pin.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
 binary_sha256_prefix = "b42deaef39b81b1e"
