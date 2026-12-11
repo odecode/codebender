@@ -5,49 +5,49 @@
 
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 1 --
 [user] Say hello.
 [assistant] Hel
 
 
 
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 2 --
 [user] Say hello.
 [assistant] Hello, 
 
 
 
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 3 --
 [user] Say hello.
 [assistant] Hello, world!
 
 
 
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 4 --
 [user] Say hello.
 [assistant] Hello, world!
 
 
 
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 5 --
 [user] Say hello.
 [assistant] Hello, world!
 
 
 
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 6 --
 [user] Say hello.
 [assistant] Hello, world!
 [turn_end] stop in=11 out=7
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 incremental=true
 text: ok=true reason=stop steps=1
 == tool frames ==
@@ -57,77 +57,77 @@ text: ok=true reason=stop steps=1
 
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 1 --
 [user] Read the fixture.
 
 
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 2 --
 [user] Read the fixture.
 
 
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 3 --
 [user] Read the fixture.
 
 
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 4 --
 [user] Read the fixture.
 [tool] read {"path":"AGENTS.md"}
 
 
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 5 --
 # Loop fixture rules
 
 Only edit the target file the user names
 .
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 6 --
 # Loop fixture rules
 
 Only edit the target file the user names
 .
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 -- frame 7 --
 
 Only edit the target file the user names
 .
 
 [assistant] Read the fixture.
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 8 --
 
 Only edit the target file the user names
 .
 
 [assistant] Read the fixture.
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 9 --
 
 Only edit the target file the user names
 .
 
 [assistant] Read the fixture.
-[streaming] model=openrouter/deepseek/de
+[streaming] mode=full model=openrouter/d
 -- frame 10 --
 Only edit the target file the user names
 .
 
 [assistant] Read the fixture.
 [turn_end] stop in=20 out=5
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 tool_incremental=true
 tool: ok=true reason=stop steps=2 in=20 out=5
 == scroll ==
@@ -136,16 +136,16 @@ scrolled_up_2=# Loop fixture rules
 Only edit the target file the user names
 .
 
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 scrolled_down_1=
 Only edit the target file the user names
 .
 
 [assistant] Read the fixture.
-[idle] model=openrouter/deepseek/deepsee
+[idle] mode=full model=openrouter/deepse
 scroll_floor=0
 == status ==
-status_line=[idle] model=openrouter/deepseek/deepsee
+status_line=[idle] mode=full model=openrouter/deepse
 ansi_has_clear=true
 ansi_has_bold=true
 ansi_has_status=true
@@ -154,5 +154,22 @@ ansi=<E>[2J<E>[HOnly edit the target file the user names<E>[K
 <E>[K
 [assistant] Read the fixture.<E>[K
 [turn_end] stop in=20 out=5<E>[K
-<E>[1m[idle] model=openrouter/deepseek/deepsee<E>[0m
+<E>[1m[idle] mode=full model=openrouter/deepse<E>[0m
 
+== compact ==
+mode_default=full
+mode_after_m=compact
+compact_has_file_contents=false
+compact_frame=[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
+[assistant] Read the fixture.
+[turn_end] stop in=20 out=5
+[idle] mode=compact model=openrouter/dee
+compact_edit=[tool] edit {"path":"src/client.bv","old_string":"this is a lo…,"new_string":"this is a lo…}
+compact_edit_has_path=true
+compact_edit_has_old=true
+compact_edit_has_new=true
+compact_edit_one_line=true
+compact_edit_ellipsised=true
+mode_after_second_m=full

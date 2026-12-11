@@ -14,6 +14,40 @@ import { buf_slice_string } from "std/net/http.bv";
 // least two rows.
 const TUI_MIN_ROWS: Int = 2;
 
+// ── display-mode constants (issue #114) ──────────────────────────────────
+
+// The two views of the same transcript. `TUI_MODE_FULL` is the default, so an
+// untouched TUI renders exactly as before.
+const TUI_MODE_FULL: Int = 0;
+const TUI_MODE_COMPACT: Int = 1;
+
+// In compact mode a tool-argument string value is capped to this many bytes
+// (including room for the 3-byte ellipsis), so the field fits one display line:
+// `old_string: "this is a lon…"`. Every attribute key still survives.
+const TUI_ARG_VALUE_MAX: Int = 16;
+
+// The single-glyph ellipsis (U+2026, 3 UTF-8 bytes).
+const TUI_ELLIPSIS: String = "…";
+
+// tui_mode_toggle — flip `full` <-> `compact`. Any value that is not
+// `TUI_MODE_COMPACT` toggles to compact (the default and only other mode is
+// full), so the result is always one of the two known modes.
+defn tui_mode_toggle(m: Int) [true][term == TUI_MODE_FULL || term == TUI_MODE_COMPACT] -> Int {
+    when m == TUI_MODE_COMPACT { term TUI_MODE_FULL; };
+    term TUI_MODE_COMPACT;
+};
+
+// tui_is_compact — is `m` the compact view? True only for the compact mode.
+defn tui_is_compact(m: Int) [true][term == true || term == false] -> Bool {
+    term m == TUI_MODE_COMPACT;
+};
+
+// tui_mode_label — the one-word name a status line shows for `m`.
+defn tui_mode_label(m: Int) [true][term::Length > 0] -> String {
+    when tui_is_compact(m) { term "compact"; };
+    term "full";
+};
+
 // ── the display state ────────────────────────────────────────────────────
 
 // TuiState — the pure display model. The frame builders read it; the event
@@ -31,6 +65,7 @@ obj TuiState {
     tokens_out: Int;
     scroll: Int;
     quit: Bool;
+    mode: Int;
 
     defn set_blocks(v: List<String>) [true][blocks.Count#() == v.Count#()] { blocks = v; };
     defn set_pending(v: StringBuilder) [true][pending.used == v.used] { pending = v; };
@@ -43,6 +78,7 @@ obj TuiState {
     };
     defn set_scroll(v: Int) [true][scroll == v] { scroll = v; };
     defn set_quit(v: Bool) [true][quit == v] { quit = v; };
+    defn set_mode(v: Int) [true][mode == v] { mode = v; };
 };
 
 // A zero pointer owns no allocation. Start a builder only on the first delta.
@@ -53,11 +89,13 @@ defn tui_no_pending() [true][term.ptr == 0 && term.used == 0] -> StringBuilder {
 const TUI_ASSISTANT_PREFIX: String = "[assistant] ";
 
 // tui_new — a fresh state for `model` and `session`. The transcript is empty,
-// the status is "idle", and the view follows the tail (`scroll` 0).
+// the status is "idle", the view follows the tail (`scroll` 0) and the display
+// mode is the default full view.
 defn tui_new(model: String, session: String)
     [true]
     [term.model == model && term.session == session && term.blocks.Count#() == 0
-        && term.pending.used == 0 && term.scroll == 0 && term.quit == false]
+        && term.pending.used == 0 && term.scroll == 0 && term.quit == false
+        && term.mode == TUI_MODE_FULL]
     -> TuiState
 {
     term TuiState {
@@ -72,6 +110,7 @@ defn tui_new(model: String, session: String)
         tokens_out: 0,
         scroll: 0,
         quit: false,
+        mode: TUI_MODE_FULL,
     };
 };
 
@@ -132,6 +171,139 @@ defn tui_truncate(s: String, cols: Int) [cols >= 0][term::Length <= cols] -> Str
 defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
     when ok { term "ok"; };
     term "error";
+};
+
+// ── compact rendering (issue #114) ───────────────────────────────────────
+//
+// The compact view is a render-time projection of the same transcript: a tool
+// result's body (file contents) is dropped to its `[result ok]` marker, and a
+// tool call keeps its name but its argument VALUES are ellipsised to one line.
+// Every attribute key survives — only the values shrink. Because the projection
+// happens at render time, pressing `m` re-renders the whole transcript,
+// including the blocks recorded before the toggle.
+
+// tui_str_end — the offset just past the JSON string value whose opening quote
+// is at `q`. A backslash escape passes two bytes; an unterminated string stops
+// at the end. Always in [q, s::Length].
+defn tui_str_end(s: String, q: Int) [q >= 0][term >= 0 && term <= s::Length] -> Int {
+    when q >= s::Length { term s::Length; };
+    when byte_at(s, q) == 34 { term q + 1; };
+    when byte_at(s, q) == 92 { term tui_str_end(s, q + 2); };
+    term tui_str_end(s, q + 1);
+};
+
+// tui_preceded_by_colon — is the nearest non-space byte before offset `q` a
+// `:`? A JSON string preceded by `:` is a member VALUE; one preceded by `{`, `,`
+// or `[` is a key or array element. (Offset 0 has nothing before it.)
+defn tui_preceded_by_colon(s: String, q: Int) [q >= 0][term == true || term == false] -> Bool {
+    when q == 0 { term false; };
+    let c: Int = byte_at(s, q - 1);
+    when c == 32 || c == 9 || c == 10 || c == 13 { term tui_preceded_by_colon(s, q - 1); };
+    term c == 58;
+};
+
+// tui_compact_value — the compact form of one argument value: a quoted string
+// longer than `TUI_ARG_VALUE_MAX` bytes is shortened to that width with a
+// trailing ellipsis (so it fits one line); every other value is verbatim. The
+// result is never longer than the value it was given.
+defn tui_compact_value(v: String) [true][term::Length <= v::Length] -> String {
+    when v::Length == 0 { term v; };
+    when byte_at(v, 0) != 34 { term v; };
+    when v::Length <= TUI_ARG_VALUE_MAX { term v; };
+    term v[0:TUI_ARG_VALUE_MAX - TUI_ELLIPSIS::Length] + TUI_ELLIPSIS;
+};
+
+// tui_compact_args — a tool call's `args` JSON with every string VALUE
+// ellipsised to one line; keys are copied verbatim, so every attribute key is
+// still shown. Any value that is not an object, or a malformed body, is
+// returned verbatim. The result is never longer than its input.
+defn tui_compact_args(s: String) [true][term::Length >= 0 && term::Length <= s::Length] -> String {
+    when s::Length == 0 || byte_at(s, 0) != 123 { term s; };
+    term tui_compact_args_at(s, 0, new_builder());
+};
+
+// tui_compact_args_at — copy `s[i..n)` to `b`, transcoding each string value.
+// A value term at the end returns the whole copy.
+defn tui_compact_args_at(s: String, i: Int, b: StringBuilder)
+    [i >= 0][term::Length >= b.used && term::Length <= s::Length]
+    -> String
+{
+    when i >= s::Length || byte_at(s, i) == 125 {
+        when i < s::Length { b = append_str(b, s[i:s::Length]); };
+        term into_string(b);
+    };
+    when byte_at(s, i) == 34 {
+        let q: Int = tui_str_end(s, i + 1);
+        let field: String = s[i:q];
+        let emitted: String = field;
+        when tui_preceded_by_colon(s, i) { emitted = tui_compact_value(field); };
+        term tui_compact_args_at(s, q, append_str(b, emitted));
+    };
+    term tui_compact_args_at(s, i + 1, append_str(b, s[i:i + 1]));
+};
+
+// tui_prefix_eq — do `s` and `p` share the bytes from offset `i`? (The `p`
+// substring of `s` starting at `i`.)
+defn tui_prefix_eq(s: String, p: String, i: Int) [true][term == true || term == false] -> Bool {
+    when i >= p::Length { term true; };
+    when i >= s::Length { term false; };
+    when byte_at(s, i) != byte_at(p, i) { term false; };
+    term tui_prefix_eq(s, p, i + 1);
+};
+
+// tui_starts_with — does `s` begin with `p`?
+defn tui_starts_with(s: String, p: String) [true][term == true || term == false] -> Bool {
+    when p::Length > s::Length { term false; };
+    term tui_prefix_eq(s, p, 0);
+};
+
+// tui_index_of — the first offset at or after `i` whose byte is `b`, or -1.
+defn tui_index_of(s: String, b: Int, i: Int) [i >= 0][term >= -1] -> Int {
+    when i >= s::Length { term -1; };
+    when byte_at(s, i) == b { term i; };
+    term tui_index_of(s, b, i + 1);
+};
+
+// tui_compact_block — one transcript block in compact form. A tool result
+// loses its body (the file contents) and keeps only its `[result ok]` marker
+// line; a tool call keeps its name but its argument values are ellipsised; any
+// other block is unchanged.
+defn tui_compact_block(s: String) [true][term::Length >= 0 && term::Length <= s::Length] -> String {
+    when tui_starts_with(s, "[result ") {
+        let e: Int = tui_index_of(s, 93, 0);
+        when e < 0 { term s; };
+        term s[0:e + 1];
+    };
+    when tui_starts_with(s, "[tool] ") {
+        let ne: Int = tui_index_of(s, 32, 7);
+        when ne < 0 { term s; };
+        term s[0:ne + 1] + tui_compact_args(s[ne + 1:s::Length]);
+    };
+    term s;
+};
+
+// tui_compact_blocks_at — `acc` followed by every block of `blocks[i..n)` in
+// compact form.
+defn tui_compact_blocks_at(blocks: List<String>, i: Int, acc: List<String>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= blocks.Count#() { term acc; };
+    acc <- tui_compact_block(blocks[i]);
+    term tui_compact_blocks_at(blocks, i + 1, acc);
+};
+
+// tui_view_blocks — the blocks a frame renders: the transcript itself in full
+// mode (unchanged), the compact projection of it in compact mode.
+defn tui_view_blocks(st: TuiState) [true][term.Count#() >= 0] -> List<String> {
+    when !tui_is_compact(st.mode) { term st.blocks; };
+    term tui_compact_blocks_at(st.blocks, 0, []);
+};
+
+// tui_toggle_mode — flip the display mode between full and compact.
+defn tui_toggle_mode(st: TuiState) -> Void {
+    st.set_mode(tui_mode_toggle(st.mode));
+    term;
 };
 
 // ── the display model (pure) ─────────────────────────────────────────────
@@ -234,7 +406,8 @@ defn tui_window(st: TuiState, cols: Int, rows: Int)
     -> List<String>
 {
     let pane: Int = rows - 1;
-    let base: Int = tui_total_lines_at(st.blocks, 0, cols, 0);
+    let view: List<String> = tui_view_blocks(st);
+    let base: Int = tui_total_lines_at(view, 0, cols, 0);
     let total: Int = base;
     let pending: StringBuilder = st.pending;
     when pending.used > 0 {
@@ -243,7 +416,7 @@ defn tui_window(st: TuiState, cols: Int, rows: Int)
     let max_scroll: Int = tui_imax(total - pane, 0);
     let end: Int = total - tui_clamp_scroll(st.scroll, max_scroll);
     let start: Int = tui_imax(end - pane, 0);
-    let win: List<String> = tui_window_from(st.blocks, 0, cols, 0, start, pane, []);
+    let win: List<String> = tui_window_from(view, 0, cols, 0, start, pane, []);
     when pending.used > 0 && win.Count#() < pane {
         let view: ByteBuf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
         win = tui_wrap_slice(view, cols, tui_imax(start - base, 0), pane - win.Count#(), win);
@@ -258,7 +431,7 @@ defn tui_status_line(st: TuiState, cols: Int)
     [cols > 0][term::Length <= cols]
     -> String
 {
-    let base: String = "[" + st.status + "] model=" + st.model
+    let base: String = "[" + st.status + "] mode=" + tui_mode_label(st.mode) + " model=" + st.model
         + " steps=" + (st.steps as String)
         + " in=" + (st.tokens_in as String) + " out=" + (st.tokens_out as String)
         + " session=" + st.session;

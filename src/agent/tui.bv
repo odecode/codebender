@@ -36,8 +36,9 @@
 // (byte wrap, not word wrap — v1; see D10).
 //
 // KEY LOOP (live tty only, `tui_interactive`): 'q', Ctrl-C and Ctrl-D quit;
-// 'j'/'k' and the arrow keys scroll; Enter submits the input line; DEL edits
-// it. Single-threaded and blocking: a key pressed while a model call is in
+// 'j'/'k' and the arrow keys scroll; 'm' toggles the display mode (full <->
+// compact, issue #114); Enter submits the input line; DEL edits it.
+// Single-threaded and blocking: a key pressed while a model call is in
 // flight is handled after the turn settles (the stdlib tty lane has no
 // non-blocking input; docs/phase5-tui.md records the scope).
 //
@@ -195,6 +196,7 @@ const TUI_KEY_ESC: Int = 27;
 const TUI_KEY_Q: Int = 113;
 const TUI_KEY_J: Int = 106;
 const TUI_KEY_K: Int = 107;
+const TUI_KEY_M: Int = 109;
 const TUI_KEY_BRACKET: Int = 91;
 const TUI_KEY_UP: Int = 65;
 const TUI_KEY_DOWN: Int = 66;
@@ -255,6 +257,10 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
     when k == TUI_KEY_Q { term st; };
     when k == TUI_KEY_K {
         tui_scroll_up(st);
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    };
+    when k == TUI_KEY_M {
+        tui_toggle_mode(st);
         term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
     };
     when k == TUI_KEY_J {
