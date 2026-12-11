@@ -169,7 +169,15 @@ defn run_command() -> Void {
         source = ModelSource.Scripted(unwrap(sr));
     };
 
-    let tr: TurnResult = run_source(req, source);
+    // Resume (issue #81): continue the session's prior transcript when the
+    // resolved file exists; an absent file is a fresh, empty session.
+    let hr: Result<List<Message>, String> = resume_history(req.session_path);
+    when is_err(hr) {
+        println!("error: " + unwrap_err(hr));
+        term;
+    };
+
+    let tr: TurnResult = run_source_with(req, source, unwrap(hr));
     emit_events(tr.events, req.raw);
     term;
 };
@@ -233,7 +241,15 @@ defn chat_command() -> Void {
         source = ModelSource.Scripted(bodies);
     };
 
-    let cr: ChatResult = chat_lines(req, source, bodies, lines);
+    // Resume (issue #81): continue the session's prior transcript when the
+    // resolved file exists; an absent file is a fresh, empty session.
+    let hr: Result<List<Message>, String> = resume_history(req.session_path);
+    when is_err(hr) {
+        println!("error: " + unwrap_err(hr));
+        term;
+    };
+
+    let cr: ChatResult = chat_lines_with(req, source, bodies, lines, unwrap(hr));
     emit_events(cr.events, req.raw);
     term;
 };
@@ -310,7 +326,15 @@ defn serve_command() -> Void {
     };
     let lines: List<String> = unwrap(linesr);
 
-    let _cr: ChatResult = serve_session(req, source, bodies, lines, false);
+    // Resume (issue #81): continue the session's prior transcript when the
+    // resolved file exists; an absent file is a fresh, empty session.
+    let hr: Result<List<Message>, String> = resume_history(req.session_path);
+    when is_err(hr) {
+        serve_error(unwrap_err(hr));
+        term;
+    };
+
+    let _cr: ChatResult = serve_session_with(req, source, bodies, lines, unwrap(hr), false);
     term;
 };
 
@@ -388,11 +412,20 @@ defn tui_command() -> Void {
     };
     let st: TuiState = tui_new(req.model_id, req.session_path);
 
+    // Resume (issue #81): continue the session's prior transcript when the
+    // resolved file exists; an absent file is a fresh, empty session.
+    let hr: Result<List<Message>, String> = resume_history(req.session_path);
+    when is_err(hr) {
+        println!("error: " + unwrap_err(hr));
+        term;
+    };
+    let tui_history: List<Message> = unwrap(hr);
+
     // A terminal gets the live key loop; `size()` is the real window there.
     when is_tty() {
         let sz: TermSize = size();
-        let _live: TuiState = tui_interactive(cfg, source, bodies, scripted, st,
-            sz.cols, sz.rows);
+        let _live: TuiState = tui_interactive_with(cfg, source, bodies, scripted,
+            tui_history, st, sz.cols, sz.rows);
         term;
     };
 
@@ -405,8 +438,8 @@ defn tui_command() -> Void {
     };
     let lines: List<String> = unwrap(linesr);
     let sz2: TermSize = size();
-    let _plain: TuiState = tui_run_lines(cfg, source, bodies, scripted, lines, st,
-        sz2.cols, sz2.rows, false);
+    let _plain: TuiState = tui_run_lines_with(cfg, source, bodies, scripted, lines,
+        tui_history, st, sz2.cols, sz2.rows, false);
     term;
 };
 

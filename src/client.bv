@@ -310,6 +310,29 @@ defn with_session_paths(req: ClientRequest, session_path: String, wire_path: Str
     };
 };
 
+// ── session resume (issue #81) ───────────────────────────────────────────
+//
+// The transcript is durable state (session.bv): a new invocation continues the
+// prior conversation by loading the session file back in and handing it to the
+// loop as the turn's starting history. `load_session` already returns the same
+// `List<Message>` the loop threads; this is the one production caller that was
+// missing. Absence and corruption are distinct (the module's fail-fast policy,
+// D4): an absent session file is an empty transcript — a fresh session — while
+// a present-but-malformed file propagates its `Err`, never a silently
+// truncated transcript.
+
+// resume_history — the transcript a new turn continues: the messages of an
+// existing `session_path`, or `[]` when the file is absent. A present file
+// that fails to load is an explicit Err (fail-fast). Thin wrapper over
+// `session.bv`'s `load_session_or_empty` so the client names its intent.
+defn resume_history(session_path: String)
+    [session_path != ""]
+    [is_ok(term) || is_err(term)]
+    -> Result<List<Message>, String>
+{
+    term load_session_or_empty(session_path);
+};
+
 // ── argument parsing (pure) ──────────────────────────────────────────────
 //
 // `args` is the argv tail that begins with the subcommand: `["run",
@@ -470,15 +493,27 @@ defn load_scripted(path: String)
 // ── one turn ─────────────────────────────────────────────────────────────
 
 // run_source — run one turn against `source` (live or scripted) and return the
-// settled `TurnResult`. The transcript is persisted by the loop.
+// settled `TurnResult`. The transcript is persisted by the loop. Starts from an
+// **empty** history; the resuming variants below load the prior transcript.
 defn run_source(req: ClientRequest, source: ModelSource)
     [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
     [term.steps >= 0]
     -> TurnResult
 {
+    term run_source_with(req, source, []);
+};
+
+// run_source_with — run one turn continuing `history` (issue #81). Used by the
+// resuming `run` path with the session's prior transcript; `history` is `[]`
+// for a fresh session.
+defn run_source_with(req: ClientRequest, source: ModelSource, history: List<Message>)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.steps >= 0 && term.messages.Count#() >= history.Count#()]
+    -> TurnResult
+{
     let cfg: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
         source, req.session_path, req.wire_path, req.max_steps);
-    term run_turn(cfg, [], req.prompt);
+    term run_turn(cfg, history, req.prompt);
 };
 
 // ── a chat session ───────────────────────────────────────────────────────
@@ -558,16 +593,28 @@ defn chat_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
 
 // chat_lines — run the whole stdin session: one turn per line, in order. The
 // session config is assembled ONCE here; each turn advances the scripted
-// cursor through `with_source` (issue #65).
+// cursor through `with_source` (issue #65). Starts from an empty history; the
+// resuming entry point is `chat_lines_with`.
 defn chat_lines(req: ClientRequest, source: ModelSource, bodies: List<String>,
                 lines: List<String>)
     [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
     [term.turns >= 0]
     -> ChatResult
 {
+    term chat_lines_with(req, source, bodies, lines, []);
+};
+
+// chat_lines_with — the whole stdin session continuing `history` (issue #81):
+// the prior session transcript for a resuming `chat`, `[]` for a fresh one.
+defn chat_lines_with(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                     lines: List<String>, history: List<Message>)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0 && term.messages.Count#() >= history.Count#()]
+    -> ChatResult
+{
     let base: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
         source, req.session_path, req.wire_path, req.max_steps);
-    term chat_lines_at(base, req, source, bodies, lines, 0, 0, [], []);
+    term chat_lines_at(base, req, source, bodies, lines, 0, 0, history, []);
 };
 
 // ── a serve session (issue #52) ──────────────────────────────────────────
@@ -693,7 +740,18 @@ defn serve_session(req: ClientRequest, source: ModelSource, bodies: List<String>
     [term.turns >= 0]
     -> ChatResult
 {
+    term serve_session_with(req, source, bodies, lines, [], collect_events);
+};
+
+// serve_session_with — the serve session continuing `history` (issue #81): the
+// prior session transcript for a resuming `serve`, `[]` for a fresh one.
+defn serve_session_with(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                        lines: List<String>, history: List<Message>, collect_events: Bool)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0 && term.messages.Count#() >= history.Count#()]
+    -> ChatResult
+{
     let base: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
         source, req.session_path, req.wire_path, req.max_steps);
-    term serve_lines_at(base, req, source, bodies, lines, 0, 0, 0, [], [], collect_events);
+    term serve_lines_at(base, req, source, bodies, lines, 0, 0, 0, history, [], collect_events);
 };

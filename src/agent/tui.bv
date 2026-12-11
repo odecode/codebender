@@ -165,7 +165,8 @@ defn tui_run_lines_at(base: TurnConfig, source: ModelSource, bodies: List<String
 };
 
 // tui_run_lines — the whole non-tty / scripted session: one turn per non-blank
-// line, in order, with frames for visible updates.
+// line, in order, with frames for visible updates. Starts from an empty
+// history; the resuming entry point is `tui_run_lines_with`.
 defn tui_run_lines(base: TurnConfig, source: ModelSource, bodies: List<String>,
                    scripted: Bool, lines: List<String>, st: TuiState,
                    cols: Int, rows: Int, ansi: Bool)
@@ -175,6 +176,21 @@ defn tui_run_lines(base: TurnConfig, source: ModelSource, bodies: List<String>,
     -> TuiState
 {
     term tui_run_lines_at(base, source, bodies, scripted, lines, 0, 0, [], st,
+        cols, rows, ansi);
+};
+
+// tui_run_lines_with — the whole non-tty / scripted session continuing
+// `history` (issue #81): the prior session transcript for a resuming `tui`,
+// `[]` for a fresh one.
+defn tui_run_lines_with(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                        scripted: Bool, lines: List<String>, history: List<Message>,
+                        st: TuiState, cols: Int, rows: Int, ansi: Bool)
+    [cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.steps >= 0]
+    -> TuiState
+{
+    term tui_run_lines_at(base, source, bodies, scripted, lines, 0, 0, history, st,
         cols, rows, ansi);
 };
 
@@ -287,9 +303,23 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
 };
 
 // tui_interactive — the live tty entry: enter raw mode (restored on every exit
-// path via `defer`), then run the key loop.
+// path via `defer`), then run the key loop. Starts from an empty history; the
+// resuming entry point is `tui_interactive_with`.
 defn tui_interactive(base: TurnConfig, source: ModelSource, bodies: List<String>,
                      scripted: Bool, st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0
+        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
+    [term.steps >= 0]
+    -> TuiState
+{
+    term tui_interactive_with(base, source, bodies, scripted, [], st, cols, rows);
+};
+
+// tui_interactive_with — the live tty entry continuing `history` (issue #81):
+// the prior session transcript for a resuming `tui`, `[]` for a fresh one.
+defn tui_interactive_with(base: TurnConfig, source: ModelSource, bodies: List<String>,
+                          scripted: Bool, history: List<Message>, st: TuiState,
+                          cols: Int, rows: Int)
     [cols > 0 && rows > 0
         && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
     [term.steps >= 0]
@@ -299,5 +329,5 @@ defn tui_interactive(base: TurnConfig, source: ModelSource, bodies: List<String>
     defer {
         restore_raw(saved);
     };
-    term tui_key_loop(base, source, bodies, scripted, st, cols, rows, 0, []);
+    term tui_key_loop(base, source, bodies, scripted, st, cols, rows, 0, history);
 };
