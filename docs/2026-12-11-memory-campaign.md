@@ -1,0 +1,51 @@
+# Codebender memory campaign
+
+**Branch** `fix/codebender-memory-campaign`
+
+**Status** Targeted native tests and memory probes. The full application build and suite are deferred.
+
+Long agent sessions grew in resident memory as Codebender streamed replies, ran tools, and logged each exchange. This campaign removes allocations that Codebender can avoid or release at a clear ownership boundary. Peak resident set size (RSS) includes temporary allocations and allocator overhead, so a lower peak does not by itself identify a leak or prove that a long session will stay flat.
+
+## Changes and where they live
+
+| Change | Layer | What changed and why |
+| --- | --- | --- |
+| Stream buffer teardown and raw SSE accumulation, `40313d5` ([PR #104](https://github.com/odecode/codebender/pull/104), merged into main) | Codebender | [The assembler](../src/model/stream.bv) releases its text builder and every tool-argument builder on completion or discard. Materialized reply strings survive teardown. [The live transport](../src/model/stream_live.bv) uses a builder for the decoded SSE body, which avoids recopying the entire response on every read. [The call wrapper](../src/agent/model_source.bv) and [turn loop](../src/agent/loop.bv) clean up on malformed input, timeout, and log-write failure. |
+| Content-only SSE JSON path, `eb43ccd` ([#96](https://github.com/odecode/codebender/issues/96)) | Codebender | [The scanner](../src/model/stream_delta.bv) validates a common single-choice envelope and materializes just the content string. It reuses the stdlib decoder for escapes. Usage, tool fragments, finish reasons, unfamiliar shapes, and malformed input go through the ordinary JSON parser. This avoids allocating a full JSON tree for each ordinary content delta. |
+| File-tool and compaction buffers, `5c02e38` | Codebender | [Edit](../src/tools/edit.bv), [grep](../src/tools/grep.bv), and [glob](../src/tools/glob.bv) release builder backing storage at terminal conversion. Edit canonicalization reads line offsets from the builder's used byte count, so it avoids materializing a growing text prefix for each line. Its iterative scan also keeps stack usage flat. [Compaction](../src/agent/compaction.bv) appends transcript text directly to the summary prompt builder and releases it after conversion. |
+| Shell setup and audit output, `cf11908` | Codebender | [The shell runner](../src/agent/bounded.bv) creates the pipe and poll set before allocating exec vectors or forking. It releases the parent's exec buffers immediately after fork and closes descriptors and frees the poll set if fork fails. [Audit logging](../src/agent/audit.bv) escapes large fields directly into the final record builder, writes its bytes including the newline, and frees the buffer even when the file cannot be opened. |
+| Shared streaming request body, `82eeda2` | Codebender | [The turn loop](../src/agent/loop.bv) encodes the request once and passes those bytes to [the transport](../src/model/stream_live.bv) and both logs. It clears the stored request when the call settles or fails. This removes a whole-body serialization from every live request. |
+| TUI pending replies and frame rendering, `ca53fbb` | Codebender | [The display](../src/agent/tui_display.bv) accumulates a pending reply in one lazily allocated builder. Wrapping reads its bytes directly and copies only visible lines. The completed transcript takes ownership of the settled string and the builder is released. Each frame is assembled in one builder. [The TUI driver](../src/agent/tui.bv) draws the prompt immediately and skips transport steps that leave the display unchanged. |
+
+## Measurements
+
+These Linux measurements used production components in small native probes. The streaming probes used a loopback model server and verified that Codebender's file tools really ran. The before and after variants of each comparison used the same compiler, workload, and probe. RSS figures are medians of three runs unless indicated otherwise.
+
+| Comparison | Workload | Peak RSS before | Peak RSS after |
+| --- | --- | ---: | ---: |
+| `40313d5` stream teardown and accumulation | 64 streamed requests and 32 verified file-tool calls, one run per version on the repository pin | 313.4 MiB | 207.8 MiB |
+| `eb43ccd` content scanner | 16 requests and eight verified file-tool calls, 8,000 content characters split into 50 events per reply | 8.9 MiB | 5.0 MiB |
+| `eb43ccd` content scanner | Same workload, split into 500 events per reply | 52.6 MiB | 15.4 MiB |
+| `5c02e38` edit canonicalization | 1,000 lines with CRLF and trailing whitespace, with byte offsets verified | 63.8 MiB | 2.3 MiB |
+| `cf11908` audit encoding | 64 model records containing roughly 64 KiB in each body | 10.7 MiB | 2.1 MiB |
+| `cf11908` pipe-failure cleanup | 200 shell setup attempts under a forced file-descriptor limit | 14.4 MiB | 2.0 MiB |
+| `82eeda2` request reuse | 16 streamed requests with 128 KiB of repeated context | 6.36 MiB | 6.05 MiB |
+| TUI pending replies and frames | 500 content deltas, a redraw for each delta, and a final frame containing a tool call and result | 12.0 MiB | 3.7 MiB |
+
+The audit logs, request bodies, and TUI frame output matched byte-for-byte in their respective comparisons. The baseline edit probe crashed at 2,000 lines. The revised edit completed all three runs at that size, with a median peak of 2.8 MiB.
+
+The savings in this table cannot be added together. Each row measures a different path, baseline, or workload. The 64-request streaming run still showed growing memory after the fix. The full CLI baseline was measured earlier, but the patched full build was stopped during compiler analysis, so there is no matched full CLI result for this campaign.
+
+## Compiler and standard library
+
+All campaign fixes above live in **Codebender source and tests**. [Codebender’s toolchain pin](../toolchain.toml) still selects the downstream compiler and stdlib at `49d7050`.
+
+- **Compiler validation.** The initial comparisons and focused stream tests used the repository pin `49d7050`. We also built upstream Briev `fa78e51c18a79a46eec10cd15b5b06b5105b282c` from [upstream main](https://github.com/Randozart/briev-lang/commit/fa78e51c18a79a46eec10cd15b5b06b5105b282c) and ran its native hello example. The later probes used that compiler and its matching stdlib. Use `BRIEVC` and `BRIEV_STDLIB_PATH` when repeating those runs.
+- **Stdlib facilities used.** Codebender uses `StringBuilder`, `builder_free`, `into_string`, the existing JSON string decoder, and the stdlib byte-buffer slice helper. The campaign changes where Codebender uses these APIs and who owns the resulting allocations.
+- **Upstream ownership work.** The upstream commit strengthens the compiler analysis for calls that retain values. It is separate from the observed Codebender savings. Earlier compiler and stdlib reclamation work is recorded in the [previous TUI memory campaign](2026-12-05-tui-leak-campaign.md).
+
+## Validation and remaining work
+
+Focused checks included native assembler and live-stream tests, edit and UTF-8 byte mapping, grep/glob, output caps, compaction, bounded shell execution, audit output, and a TUI render golden. The application was type-checked without a full native build. No full-suite result is claimed.
+
+An experimental cursor for the live stream's delta queue was dropped after it crashed in the native loopback probe. A separate larger coalescing probe also crashed on its baseline. Neither result is evidence of a validated queue fix. The TUI still retains session display history, and the turn state still collects emitted events. Those are places to measure in longer interactive sessions. The file read tool also still loads the whole file before applying its output cap.
