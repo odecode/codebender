@@ -77,6 +77,16 @@ test missing_with_no_similar_line_says_so {
 
 // ── stage 2: canonicalize ────────────────────────────────────────────────
 
+test canonical_line_map_counts_bytes_after_trimming {
+    let c: CanonText = canonicalize("é  \r\n😀 \nlast\t");
+    expect c.text == "é\n😀\nlast";
+    expect c.lines.Count#() == 3;
+    expect c.lines[1].orig_start == 6;
+    expect c.lines[1].canon_start == 3;
+    expect c.lines[2].orig_start == 12;
+    expect c.lines[2].canon_start == 8;
+};
+
 test canonical_stage_matches_crlf_file {
     let req: EditRequest = make_request("f.txt", "beta\n", "BETA\n", false);
     let o: EditOutcome = apply_default("alpha\r\nbeta\r\ngamma\r\n", req);

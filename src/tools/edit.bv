@@ -23,7 +23,7 @@
 // std/result.bv (error values) and std/string_builder.bv (linear assembly).
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, into_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 
 // ── cascade depth ────────────────────────────────────────────────────────
@@ -336,7 +336,7 @@ defn not_found_message(content: String, req: EditRequest) [true][term::Length >=
     sb = append_str(sb, "not found: old_string does not appear in " + req.path);
     when top.Count#() == 0 {
         sb = append_str(sb, "\nnearest regions: none found");
-        term builder_string(sb);
+        term into_string(sb);
     };
     sb = append_str(sb, "\nnearest regions:");
     term nearest_lines_loop(lines, top, sb, 0);
@@ -345,7 +345,7 @@ defn not_found_message(content: String, req: EditRequest) [true][term::Length >=
 defn nearest_lines_loop(lines: List<String>, top: List<Int>, sb: StringBuilder, i: Int)
     [true][term::Length >= 0] -> String
 {
-    when i >= top.Count#() { term builder_string(sb); };
+    when i >= top.Count#() { term into_string(sb); };
     let li: Int = top[i];
     let snippet: String = truncate_visible(normalize_line(lines[li]), SNIPPET_MAX);
     sb = append_str(sb, "\n  line " + ((li + 1) as String) + ": " + snippet);
@@ -367,10 +367,10 @@ defn non_unique_message(content: String, req: EditRequest, offs: List<Int>)
 defn non_unique_loop(content: String, offs: List<Int>, n: Int, sb: StringBuilder, i: Int)
     [true][term::Length >= 0] -> String
 {
-    when i >= n { term builder_string(sb); };
+    when i >= n { term into_string(sb); };
     when i >= MAX_CANDIDATES {
         sb = append_str(sb, "\n  ... (" + ((n - MAX_CANDIDATES) as String) + " more)");
-        term builder_string(sb);
+        term into_string(sb);
     };
     let off: Int = offs[i];
     let snippet: String = truncate_visible(normalize_line(line_at(content, off)), SNIPPET_MAX);
@@ -408,7 +408,7 @@ defn apply_mapped_loop(content: String, starts: List<Int>, ends: List<Int>, new:
 {
     when i >= starts.Count#() {
         sb = append_str(sb, content[prev:content::Length]);
-        term builder_string(sb);
+        term into_string(sb);
     };
     sb = append_str(sb, content[prev:starts[i]]);
     sb = append_str(sb, new);
@@ -438,7 +438,7 @@ defn to_lf(s: String) [true][term::Length >= 0] -> String {
 };
 
 defn to_lf_loop(s: String, sb: StringBuilder, i: Int) [true][term::Length >= 0] -> String {
-    when i >= s::Length { term builder_string(sb); };
+    when i >= s::Length { term into_string(sb); };
     let b: Int = byte_at(s, i);
     when b == 13 {
         when i + 1 < s::Length && byte_at(s, i + 1) == 10 {
@@ -458,7 +458,7 @@ defn crlf_from_lf(s: String) [true][term::Length >= 0] -> String {
 };
 
 defn crlf_from_lf_loop(s: String, sb: StringBuilder, i: Int) [true][term::Length >= 0] -> String {
-    when i >= s::Length { term builder_string(sb); };
+    when i >= s::Length { term into_string(sb); };
     when byte_at(s, i) == 10 {
         sb = append_str(sb, "\r\n");
         term crlf_from_lf_loop(s, sb, i + 1);
@@ -481,29 +481,22 @@ defn adapt_newlines(s: String, crlf: Bool) [true][term::Length >= 0] -> String {
 // edit can be applied to the original bytes. Unicode normalization is NOT
 // done (a documented later stage; see docs/edit-contract.md).
 defn canonicalize(content: String) [true][term.text::Length >= 0] -> CanonText {
-    let sb = new_builder();
+    let sb: StringBuilder = new_builder();
     let lines: List<CanonLine> = [];
-    term canon_loop(content, sb, lines, 0, 0);
-};
-
-defn canon_loop(content: String, sb: StringBuilder, lines: List<CanonLine>, line_start: Int, cursor: Int)
-    [true][term.text::Length >= 0]
-    -> CanonText
-{
-    when cursor >= content::Length {
-        when line_start < content::Length {
-            lines <- CanonLine { orig_start: line_start, canon_start: builder_string(sb)::Length };
-            sb = append_str(sb, strip_trailing_ws(content[line_start:content::Length]));
+    let line_start: Int = 0;
+    foreach cursor in 0..content::Length {
+        when byte_at(content, cursor) == 10 {
+            lines <- CanonLine { orig_start: line_start, canon_start: sb.used };
+            sb = append_str(sb, strip_trailing_ws(content[line_start:cursor]));
+            sb = append_str(sb, "\n");
+            line_start = cursor + 1;
         };
-        term CanonText { text: builder_string(sb), lines: lines };
     };
-    when byte_at(content, cursor) == 10 {
-        lines <- CanonLine { orig_start: line_start, canon_start: builder_string(sb)::Length };
-        sb = append_str(sb, strip_trailing_ws(content[line_start:cursor]));
-        sb = append_str(sb, "\n");
-        term canon_loop(content, sb, lines, cursor + 1, cursor + 1);
+    when line_start < content::Length {
+        lines <- CanonLine { orig_start: line_start, canon_start: sb.used };
+        sb = append_str(sb, strip_trailing_ws(content[line_start:content::Length]));
     };
-    term canon_loop(content, sb, lines, line_start, cursor + 1);
+    term CanonText { text: into_string(sb), lines: lines };
 };
 
 // canon_line_for — index of the line whose canonical range contains `x`
