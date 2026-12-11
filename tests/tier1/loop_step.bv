@@ -209,7 +209,9 @@ node main [done == false][done == true] {
     // ── Scenario A: a text-only reply streams three deltas then stops ──
     remove_file(LS_SESSION);
     remove_file(LS_WIRE);
-    let text_body: String = ls_sse(ls_text("Hel")) + ls_sse(ls_text("lo, "))
+    // Begin with a canonical LF event, then switch to a CRLF event with
+    // metadata. Both cursor paths must deliver the same single step per event.
+    let text_body: String = ls_sse(ls_text("Hel")) + "id: 2\r\ndata: " + ls_text("lo, ") + "\r\n\r\n"
         + ls_sse(ls_text("world!")) + ls_sse(ls_finish("stop"))
         + ls_sse(ls_usage(11, 7)) + ls_sse("[DONE]");
     let cfg: TurnConfig = make_turn_config(LS_CWD, LS_MODEL, tools,

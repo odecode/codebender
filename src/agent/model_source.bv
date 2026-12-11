@@ -224,18 +224,23 @@ defn to_stream_source(src: ModelSource)
     };
 };
 
-// ScriptedStream — the incremental cursor over a canned SSE body. `body` is the
-// raw body (the D3 response); `events` is the parsed framing; `cursor` is the
-// next event; `asm` is the SAME assembler the live path drives, so a scripted
-// delta surfaces one pull at a time exactly as a socket delta would.
+// Read ordinary single-line frames directly from the recorded body. If the
+// recording uses general SSE framing, parse the remaining suffix once and
+// consume its events using the same one-step interface.
 obj ScriptedStream {
     body: String;
     events: List<SseEvent>;
+    body_offset: Int;
     cursor: Int;
     asm: ChatAssembler;
     done: Bool;
     err: String;
 
+    defn set_offset(v: Int) [true][body_offset == v] { body_offset = v; };
+    defn use_events(v: List<SseEvent>) [true][body_offset == -1 && events.Count#() == v.Count#()] {
+        events = v;
+        body_offset = -1;
+    };
     defn set_cursor(v: Int) [true][cursor == v] { cursor = v; };
     defn set_done(v: Bool) [true][done == v] { done = v; };
     defn set_err(v: String) [true][err == v] { err = v; };
@@ -280,7 +285,8 @@ defn open_scripted_call(bodies: List<String>, index: Int)
     let body: String = bodies[index];
     let s: ScriptedStream = ScriptedStream {
         body: body,
-        events: sse_parse(body),
+        events: [],
+        body_offset: 0,
         cursor: 0,
         asm: asm_new(),
         done: false,
@@ -302,23 +308,12 @@ defn stream_call_open(src: StreamSource, index: Int, request: String)
     };
 };
 
-// scripted_next — one pull from a scripted cursor: feed the next framed event
-// through the assembler and return the delta it produced, or `Done` at the end.
-// No contract: the only observable is the step value (like `stream_next`).
-defn scripted_next(s: ScriptedStream) -> StreamStep {
-    when s.err::Length > 0 { term StreamStep.Error(s.err); };
-    when s.done { term StreamStep.Done; };
-    when s.cursor >= s.events.Count#() {
+defn scripted_payload(s: ScriptedStream, payload: String) -> StreamStep {
+    when payload == "[DONE]" {
         s.set_done(true);
         term StreamStep.Done;
     };
-    let e: SseEvent = s.events[s.cursor];
-    s.set_cursor(s.cursor + 1);
-    when e.kind == SSE_DONE {
-        s.set_done(true);
-        term StreamStep.Done;
-    };
-    let r: Result<String, String> = asm_feed_content(s.asm, e.data);
+    let r: Result<String, String> = asm_feed_content(s.asm, payload);
     when is_err(r) {
         s.set_err("malformed_chunk: " + unwrap_err(r));
         term StreamStep.Error(s.err);
@@ -328,6 +323,35 @@ defn scripted_next(s: ScriptedStream) -> StreamStep {
         term StreamStep.Delta(text);
     };
     term StreamStep.Pending;
+};
+
+// Each successful pull consumes exactly one framed event.
+defn scripted_next(s: ScriptedStream) -> StreamStep {
+    when s.err::Length > 0 { term StreamStep.Error(s.err); };
+    when s.done { term StreamStep.Done; };
+    let pos: Int = s.body_offset;
+    when pos >= 0 {
+        when pos >= s.body::Length {
+            s.set_done(true);
+            term StreamStep.Done;
+        };
+        let end: Int = model_frame_end(s.body, pos);
+        when end >= 0 {
+            let payload: String = s.body[(pos + 6):end];
+            s.set_offset(end + 2);
+            term scripted_payload(s, payload);
+        };
+        let suffix: String = s.body;
+        when pos > 0 { suffix = s.body[pos:s.body::Length]; };
+        s.use_events(sse_parse(suffix));
+    };
+    when s.cursor >= s.events.Count#() {
+        s.set_done(true);
+        term StreamStep.Done;
+    };
+    let event: SseEvent = s.events[s.cursor];
+    s.set_cursor(s.cursor + 1);
+    term scripted_payload(s, event.data);
 };
 
 // stream_call_next — one pull from an open call. No contract: the only

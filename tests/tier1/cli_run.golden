@@ -23,3 +23,5 @@ raw_matches_event_line=true bytes=361
 [assistant] second reply
 [turn_end] stop in=4 out=2
 chat ok=true turns=2 messages=5
+scripted_bodies=true
+scripted_errors=true

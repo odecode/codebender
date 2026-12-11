@@ -45,3 +45,21 @@ step delta:world!
 step done
 reply text=[Hello, world!]
 matches_assemble=true
+== mixed_batch ==
+step delta:é0
+step delta:é1
+step delta:é2
+step delta:é3
+step delta:é4
+step delta:é5
+step delta:é6
+step delta:é7
+step delta:é8
+step delta:é9
+step delta:é10
+step delta:é11
+step delta:😀
+step delta:last
+step done
+mixed_raw=true
+mixed_reply=true

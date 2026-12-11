@@ -602,6 +602,24 @@ defn emit_step(evs: List<Event>) -> Void {
     term;
 };
 
+// Write consecutive content fragments without allocating a protocol event
+// and a one-element TurnStep for each. All other reads use the turn loop.
+defn serve_output_step(st: TurnState)
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls] -> TurnStep
+{
+    when !can_stream_directly(st) { term turn_next(st); };
+    foreach i in 0..DIRECT_DELTA_BATCH {
+        let pull: StreamStep = stream_call_next(st.call);
+        match pull {
+            StreamStep.Delta(text) => {
+                emit_delta(text);
+            },
+            _ => { term apply_read(st, pull); },
+        };
+    };
+    term pending_step(st);
+};
+
 // serve_turn — pull `turn_next` until the turn settles, emitting each step's
 // events as they are produced and folding them into `acc`.
 defn serve_turn(st: TurnState, acc: List<Event>, collect_events: Bool)
@@ -609,7 +627,7 @@ defn serve_turn(st: TurnState, acc: List<Event>, collect_events: Bool)
     -> ServeTurn
 {
     when st.done { term ServeTurn { events: acc, state: st }; };
-    let step: TurnStep = turn_next(st);
+    let step: TurnStep = match collect_events { true => turn_next(st), false => serve_output_step(st) };
     emit_step(step.events);
     let events: List<Event> = acc;
     when collect_events { events = append_events(events, step.events); };
