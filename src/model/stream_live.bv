@@ -162,12 +162,19 @@ obj StreamHandle {
     defn set_err(v: String) [true][err == v] { err = v; };
 };
 
-// SplitHead — the result of draining the response head: `ok` with the whole
-// accumulated text, or a stable error `msg`.
-struct SplitHead {
-    ok: Bool;
-    text: String;
-    msg: String;
+// Scalars retained after parsing the borrowed header bytes.
+obj ResponseHead {
+    body_start: Int;
+    received: Int;
+    status: Int;
+    chunked: Bool;
+    length: Int;
+
+    defn set_body_start(v: Int) [true][body_start == v] { body_start = v; };
+    defn set_received(v: Int) [true][received == v] { received = v; };
+    defn set_status(v: Int) [true][status == v] { status = v; };
+    defn set_chunked(v: Bool) [true][chunked == v] { chunked = v; };
+    defn set_length(v: Int) [true][length == v] { length = v; };
 };
 
 // Dechunk — one pass of incremental chunked decoding: `payload` is the data this
@@ -247,11 +254,16 @@ defn absorb_done(h: StreamHandle) [true][h.done == true] -> Bool {
 defn absorb_payload(h: StreamHandle, payload: String)
     [true][term == 0 || term == -1] -> Int
 {
-    when payload == "[DONE]" {
+    term absorb_span(h, payload, 0, payload::Length);
+};
+
+defn absorb_span(h: StreamHandle, payload: String, start: Int, limit: Int)
+    [start >= 0 && limit >= start && limit <= payload::Length][term == 0 || term == -1] -> Int {
+    when limit - start == 6 && delta_literal_at(payload, start, "[DONE]") {
         let _d: Bool = absorb_done(h);
         term 0;
     };
-    let r: Result<String, String> = asm_feed_content(h.asm, payload);
+    let r: Result<String, String> = asm_feed_span(h.asm, payload, start, limit);
     when is_err(r) {
         h.set_err("malformed_chunk: " + unwrap_err(r));
         term -1;
@@ -316,7 +328,8 @@ defn feed_model_bytes(h: StreamHandle, piece: String)
             when start == 0 { term absorb(h, sse_feed(h.sse, piece)); };
             term absorb(h, sse_feed(h.sse, piece[start:piece::Length]));
         };
-        when absorb_payload(h, piece[(start + 6):end]) < 0 { term -1; };
+        when end < start + 6 || end > piece::Length { term -1; };
+        when absorb_span(h, piece, start + 6, end) < 0 { term -1; };
         start = end + 2;
     };
     term 0;
@@ -451,52 +464,49 @@ defn stream_request_suffix(sb: StringBuilder, tools_json: String)
 
 // ── Head reading ─────────────────────────────────────────────────────────
 
-// read_head — accumulate socket bytes into `acc` until the header terminator
-// `\r\n\r\n` arrives, the budget elapses, or the cap is crossed. One recv per
-// step, each guarded by a poll deadline recomputed from `start`; `ok` carries
-// the whole accumulated text (status line + headers + any body bytes that rode
-// the same read).
-defn read_head(s: Socket, acc: String, start: Int, budget_ms: Int)
-    [s.fd >= -4096 && budget_ms >= 0]
-    [term.ok == true || term.ok == false]
-    -> SplitHead
-{
-    when str_find(acc, "\r\n\r\n") >= 0 {
-        term SplitHead { ok: true, text: acc, msg: "" };
-    };
+// Extract framing metadata before releasing the temporary header strings.
+defn parse_stream_head(buf: ByteBuf, sep: Int, info: ResponseHead)
+    [sep >= 0 && sep + 4 <= buf.len][term::Length >= 0] -> String {
+    let head = buf_slice_string(buf, 0, sep + 4);
+    info.set_status(response_status(head));
+    when info.status < 0 { term "malformed_status_line"; };
+    info.set_body_start(sep + 4);
+    info.set_received(buf.len);
+    when info.status != 200 { term ""; };
+    let headers = response_header_block(head, sep);
+    info.set_chunked(response_is_chunked(headers));
+    when !info.chunked && response_has_transfer_encoding(headers) { term "unsupported_transfer_encoding"; };
+    info.set_length(response_content_length(head));
+    term "";
+};
+
+// Keep partial reads in one buffer. Only the last three bytes of an
+// incomplete read can begin a delimiter that finishes in the next read.
+defn read_head(s: Socket, buf: ByteBuf, fed: Int, start: Int, budget_ms: Int, info: ResponseHead)
+    [s.fd >= -4096 && fed >= 0 && budget_ms >= 0][term::Length >= 0] -> String {
+    when fed > STREAM_HEAD_CAP || fed + STREAM_HEAD_CAP > buf.cap { term "headers_too_large"; };
     let rem: Int = budget_ms - ms_between(start, now_ns());
-    when rem <= 0 {
-        term SplitHead { ok: false, text: acc, msg: "read_timeout" };
-    };
+    when rem <= 0 { term "read_timeout"; };
     let pr: Int = poll_readable(s.fd, rem);
-    when pr == -2 {
-        term SplitHead { ok: false, text: acc, msg: "read_timeout" };
+    when pr == -2 { term "read_timeout"; };
+    when pr < 0 { term "poll_failed"; };
+    let got = recv_into(s, buf, fed, STREAM_HEAD_CAP, 0);
+    when got < 0 { term "recv_failed"; };
+    when got == 0 { term "short_read_headers"; };
+    let total: Int = fed + got;
+    let off: Int = 0;
+    when fed > 3 { off = fed - 3; };
+    let n: Int = total - off;
+    let span = ByteBuf { ptr: buf.ptr + off, len: n, cap: buf.cap - off };
+    when n < 0 || n > span.cap { term "malformed_http_response"; };
+    let found = find_header_end(span, n);
+    when found >= 0 {
+        let sep = off + found;
+        let view = ByteBuf { ptr: buf.ptr, len: total, cap: buf.cap };
+        when sep < 0 || sep + 4 > view.len { term "malformed_http_response"; };
+        term parse_stream_head(view, sep, info);
     };
-    when pr < 0 {
-        term SplitHead { ok: false, text: acc, msg: "poll_failed" };
-    };
-    let buf: ByteBuf = buf_new(STREAM_HEAD_CAP);
-    let got: Int = recv_into(s, buf, 0, STREAM_HEAD_CAP, 0);
-    when got < 0 {
-        buf_free(buf);
-        term SplitHead { ok: false, text: acc, msg: "recv_failed" };
-    };
-    when got == 0 {
-        buf_free(buf);
-        term SplitHead { ok: false, text: acc, msg: "short_read_headers" };
-    };
-    let full: ByteBuf = buf.claim(got);
-    let piece: String = buf_slice_string(full, 0, got);
-    buf_free(full);
-    let next: String = piece;
-    when acc::Length > 0 { next = acc + piece; };
-    when str_find(next, "\r\n\r\n") >= 0 {
-        term SplitHead { ok: true, text: next, msg: "" };
-    };
-    when next::Length > STREAM_HEAD_CAP {
-        term SplitHead { ok: false, text: next, msg: "headers_too_large" };
-    };
-    term read_head(s, next, start, budget_ms);
+    term read_head(s, buf, total, start, budget_ms, info);
 };
 
 // ── Open ─────────────────────────────────────────────────────────────────
@@ -532,78 +542,75 @@ defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_m
     term stream_open_bytes_ms(ep, key, bytes, deadline_ms);
 };
 
-defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline_ms: Int)
-    [deadline_ms > 0 && body.len >= 0 && body.len <= body.cap]
-    [is_ok(term) || is_err(term)] -> Result<StreamHandle, String>
-{
+// Own the packet for the duration of a send. No handle or borrowed body
+// retains a reference to its header strings or framing buffer.
+defn send_stream_request(s: Socket, ep: ChatEndpoint, key: String, body: ByteBuf)
+    [s.fd >= 0 && body.len >= 0 && body.len <= body.cap][term || !term] -> Bool {
     let headers: String = "Content-Type: application/json\r\nAccept: text/event-stream";
     when key::Length > 0 {
         headers = headers + "\r\nAuthorization: Bearer " + key;
     };
     let request: GrowBuf = http_request_bytes("POST", ep.path, ep.host_header, headers, body);
+    let wire: ByteBuf = ByteBuf { ptr: request.ptr, len: request.len, cap: request.cap };
+    let total: Int = wire.len;
+    let sent: Int = sock_send(s, wire, total);
+    grow_free(request);
+    term sent == total;
+};
+
+defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline_ms: Int)
+    [deadline_ms > 0 && body.len >= 0 && body.len <= body.cap]
+    [is_ok(term) || is_err(term)] -> Result<StreamHandle, String>
+{
     let addr_r: Result<Int, String> = host_ipv4(ep.connect_host);
     when is_err(addr_r) {
-        grow_free(request);
         term Err(unwrap_err(addr_r));
     };
     let ip: Int = unwrap(addr_r);
     when ip < 0 || ip > 4294967295 {
-        grow_free(request);
         term Err("bad_host");
     };
     when ep.port < 1 || ep.port > 65535 {
-        grow_free(request);
         term Err("bad_port");
     };
     let s: Socket = sock_tcp();
     when s.fd < 0 {
-        grow_free(request);
         term Err("socket_failed");
     };
     let connected: Int = sock_connect(s, ip, ep.port);
     when connected < 0 {
         let _c: Int = sock_close(s);
-        grow_free(request);
         term Err("connect_failed");
     };
-    let wire: ByteBuf = ByteBuf { ptr: request.ptr, len: request.len, cap: request.cap };
-    let total: Int = wire.len;
-    let sent: Int = sock_send(s, wire, total);
-    grow_free(request);
-    when sent != total {
+    when !send_stream_request(s, ep, key, body) {
         let _c: Int = sock_close(s);
         term Err("send_failed");
     };
 
-    let hr: SplitHead = read_head(s, "", now_ns(), deadline_ms);
-    when hr.ok == false {
+    // The existing reader admits one final read of up to STREAM_HEAD_CAP
+    // after an incomplete head of at most that size.
+    let buf = buf_new(2 * STREAM_HEAD_CAP);
+    let info = ResponseHead { body_start: 0, received: 0, status: -1, chunked: false, length: -1 };
+    let err = read_head(s, buf, 0, now_ns(), deadline_ms, info);
+    when err::Length > 0 {
+        buf_free(buf);
         let _c: Int = sock_close(s);
-        term Err(hr.msg);
+        term Err(err);
     };
-    let text: String = hr.text;
-    let sep: Int = str_find(text, "\r\n\r\n");
-    when sep < 0 || sep + 4 > text::Length {
+    let view = ByteBuf { ptr: buf.ptr, len: info.received, cap: buf.cap };
+    let from: Int = info.body_start;
+    let left: Int = view.len - from;
+    let leftover: String = "";
+    when left > 0 && from >= 0 && from + left <= view.len {
+        leftover = buf_slice_string(view, from, left);
+    };
+    buf_free(buf);
+    when info.status != 200 {
         let _c: Int = sock_close(s);
-        term Err("malformed_http_response");
+        term Err("http_" + (info.status as String) + ": " + leftover);
     };
-    let head: String = text[0:sep + 4];
-    let status: Int = response_status(head);
-    when status < 0 {
-        let _c: Int = sock_close(s);
-        term Err("malformed_status_line");
-    };
-    let hdr: String = response_header_block(head, sep);
-    let leftover: String = text[sep + 4:text::Length];
-    when status != 200 {
-        let _c: Int = sock_close(s);
-        term Err("http_" + (status as String) + ": " + leftover);
-    };
-    when response_has_transfer_encoding(hdr) && !response_is_chunked(hdr) {
-        let _c: Int = sock_close(s);
-        term Err("unsupported_transfer_encoding");
-    };
-    let chunked: Bool = response_is_chunked(hdr);
-    let cl: Int = response_content_length(head);
+    let chunked = info.chunked;
+    let cl = info.length;
     // Body bytes that rode the head read are already consumed: subtract them
     // from the Content-Length budget so the framing ends on time.
     let remaining: Int = cl;
@@ -625,10 +632,9 @@ defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline
         err: "",
         deadline_ms: deadline_ms,
     };
-    // Own the leftover body bytes: they are a slice of `text` (`hr.text`), which
-    // is released when this function returns; `h.raw` outlives it.
+    // The body prefix already owns its bytes after the receive buffer is freed.
     when chunked {
-        h.set_raw(fresh_string(leftover));
+        h.set_raw(leftover);
     };
     when !chunked {
         // D3 (#49): body bytes that rode the head read are part of the response.

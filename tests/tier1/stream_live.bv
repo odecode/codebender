@@ -363,7 +363,14 @@ defn server_length(listener: Socket, events: List<String>, body_len: Int)
         let _c: Int = sock_close(conn);
         term 0;
     };
-    let sent: Int = serve_events(conn, length_head(body_len), events);
+    // Split the terminating CRLF pair across reads, and deliver the first
+    // Unicode-capable event in the same write as the last header byte.
+    let head = length_head(body_len);
+    let cut = head::Length - 1;
+    let prefix = send_text(conn, head[0:cut]);
+    let paused = sleep_ms(20);
+    let suffix = send_text(conn, head[cut:head::Length] + events[0]);
+    let sent = serve_events_from(conn, events, 1, suffix);
     let _c: Int = sock_close(conn);
     term (sent > 0) as Int;
 };

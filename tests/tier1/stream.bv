@@ -267,6 +267,45 @@ test malformed_chunk_is_err {
     expect is_err(asm_feed(a, "not json"));
 };
 
+// A mixed chunk can contain content, usage, multiple calls and a finish
+// reason. A later syntax error must leave every previously accepted field intact.
+test mixed_chunk_preserves_first_keys_and_rejects_partial_updates {
+    let a = asm_new();
+    let chunk = "{\"usage\":{\"prompt_tokens\":-2,\"completion_tokens\":7},\"choices\":[{\"delta\":{\"c\\u006fntent\":\"😀\",\"content\":\"ignored\",\"tool_calls\":[{\"index\":1,\"id\":\"b\"},{\"index\":0,\"id\":\"a\"}]},\"finish_reason\":\"stop\"}]}";
+    expect unwrap(asm_feed_content(a, chunk)) == "😀";
+    expect is_err(asm_feed_content(a, "{\"usage\":{\"prompt_tokens\":100}} trailing"));
+    let reply = asm_finish(a);
+    expect reply.text == "😀";
+    expect reply.tool_calls.Count#() == 2;
+    expect reply.tool_calls[0].id == "a";
+    expect reply.tool_calls[1].id == "b";
+    expect reply.usage_in == -2 && reply.usage_out == 7;
+    expect asm_finish_reason(a) == "stop";
+    let closed = asm_close(a);
+};
+
+// A coalesced read may contain several separate JSON documents. A bad
+// boundary must not allow the parser to borrow bytes from the next event.
+test framed_chunks_stop_at_their_own_boundaries {
+    let a = asm_new();
+    let first = mk_text("é");
+    let other = mk_usage(12, 4);
+    let packet = "data: " + first + "\n\ndata: " + other + "\n\n";
+    let end = 6 + first::Length;
+    let next = end + 8;
+    let limit = next + other::Length;
+    let inside = end - 1 >= 6 && end <= packet::Length && next >= 0 && limit >= next && limit <= packet::Length;
+    expect inside;
+    when end - 1 >= 6 && end <= packet::Length && next >= 0 && limit >= next && limit <= packet::Length {
+        expect is_err(asm_feed_span(a, packet, 6, end - 1));
+        expect asm_text(a) == "";
+        expect unwrap(asm_feed_span(a, packet, 6, end)) == "é";
+        expect unwrap(asm_feed_span(a, packet, next, limit)) == "";
+        expect a.usage_in == 12 && a.usage_out == 4;
+    };
+    let closed = asm_close(a);
+};
+
 // ── Pinned stdout (stream.golden) ────────────────────────────────────────
 
 node main [beginprogram][true] {

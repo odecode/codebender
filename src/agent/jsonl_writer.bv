@@ -1,0 +1,39 @@
+// JSONL writers share one append path for session, wire and audit records.
+// The encoder includes the final newline before handing over the buffer.
+import { StringBuilder, builder_free } from "std/string_builder.bv";
+import { fs_open, fs_write, fs_close } from "std/os/fs.bv";
+import { to_c_string } from "std/string_c.bv";
+
+// open(2) flags/mode for the append.
+const O_WRONLY:  Int = 1;
+const O_CREAT:   Int = 64;
+const O_APPEND:  Int = 1024;
+const MODE_0644: Int = 420;
+
+// record_write_all — short-write loop over the record's owned byte buffer.
+defn record_write_all(fd: Int, ptr: Int, count: Int, done: Int)
+    [done >= 0][term >= -1] -> Int {
+    when done >= count { term done; };
+    let n: Int = fs_write(fd, ptr + done, count - done);
+    when n <= 0 { term -1; };
+    term record_write_all(fd, ptr, count, done + n);
+};
+
+// Append a complete record while the caller owns the buffer.
+defn append_borrowed_record(path: String, record: StringBuilder)
+    [path != ""][term == true || term == false] -> Bool {
+    let cpath: Int = to_c_string(path);
+    let fd: Int = fs_open(cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
+    Free#(cpath as Ptr);
+    when fd < 0 { term false; };
+    let written: Int = record_write_all(fd, record.ptr, record.used, 0);
+    fs_close(fd);
+    term written >= 0;
+};
+
+defn append_owned_record(path: String, record: StringBuilder)
+    [path != ""][term == true || term == false] -> Bool {
+    let ok: Bool = append_borrowed_record(path, record);
+    builder_free(record);
+    term ok;
+};

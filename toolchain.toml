@@ -7,13 +7,13 @@
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
 # under active development and the harness intentionally tracks it.
 #
-# Memory-campaign toolchain. This fork branch adds JSON and request-buffer stdlib fixes on
+# Memory-campaign toolchain. This fork branch adds JSON field views, string decoding and request-buffer stdlib fixes on
 # top of 59469be0, the compiler measured in upstream PR #228.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "fix/codebender-request-buffers"
-commit  = "fa7ab8052662cc11ce45f15fa41ce7e385ed859b"
+branch  = "fix/codebender-json-view"
+commit  = "c7110c4f0cb868885929a34bc200a0ad7b59fe29"
 version = "1.0.0"
 
 # sha256 of the local brievc binary used to verify this pin.

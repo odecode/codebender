@@ -78,10 +78,12 @@
 // token accounting.
 
 import "std/json.bv";
+import "std/json_view.bv";
 import "std/result.bv";
 import { StringBuilder, append_str_in_place, builder_free } from "std/string_builder.bv";
 import "./protocol.bv";
 import "./session.bv";
+import { append_borrowed_record, append_owned_record } from "./jsonl_writer.bv";
 import "./prompt.bv";
 import "./request.bv";
 import "./model_source.bv";
@@ -234,65 +236,38 @@ defn to_session_calls(cs: List<Call>, i: Int, acc: List<ToolCall>)
 
 // ── argument extraction ──────────────────────────────────────────────────
 
-// arg_value — the parsed value of `key`, or Err when `v` is not an object or
-// the key is absent.
-defn arg_value(v: JsonValue, key: String)
-    [true][is_ok(term) || is_err(term)]
-    -> Result<JsonValue, String>
-{
-    term json_get_value(v, key);
+// The dispatcher validates args once. Keep the source alive and resolve
+// only the members used by the selected tool.
+defn arg_pos(args: String, key: String) [true][term >= -1] -> Int {
+    term json_view_member(args, skip_ws(args, 0), key);
 };
 
-// arg_str — a required string argument.
-defn arg_str(v: JsonValue, key: String)
-    [true][is_ok(term) || is_err(term)]
-    -> Result<String, String>
-{
-    let r: Result<JsonValue, String> = arg_value(v, key);
-    when is_err(r) { term Err("missing argument \"" + key + "\""); };
-    term match unwrap(r) {
-        StrVal(s) => Ok(s),
-        _ => Err("argument \"" + key + "\" must be a string"),
-    };
+defn arg_str(args: String, key: String)
+    [true][is_ok(term) || is_err(term)] -> Result<String, String> {
+    let pos = arg_pos(args, key);
+    when pos < 0 { term Err("missing argument \"" + key + "\""); };
+    when byte_at(args, pos) != 34 { term Err("argument \"" + key + "\" must be a string"); };
+    term Ok(json_view_string(args, pos));
 };
 
-// arg_str_or — a string argument, or `def` when absent or not a string.
-defn arg_str_or(v: JsonValue, key: String, def: String)
-    [true][term::Length >= 0]
-    -> String
-{
-    let r: Result<JsonValue, String> = arg_value(v, key);
-    when is_err(r) { term def; };
-    term match unwrap(r) {
-        StrVal(s) => s,
-        _ => def,
-    };
+defn arg_str_or(args: String, key: String, fallback: String)
+    [true][term::Length >= 0] -> String {
+    let pos = arg_pos(args, key);
+    when byte_at(args, pos) != 34 { term fallback; };
+    term json_view_string(args, pos);
 };
 
-// arg_int_or — an integer argument, or `def` when absent or not an integer.
-defn arg_int_or(v: JsonValue, key: String, def: Int)
-    [true][term >= 0 || term < 0]
-    -> Int
-{
-    let r: Result<JsonValue, String> = arg_value(v, key);
-    when is_err(r) { term def; };
-    term match unwrap(r) {
-        IntVal(n) => n,
-        _ => def,
-    };
+defn arg_int_or(args: String, key: String, fallback: Int)
+    [true][term >= 0 || term < 0] -> Int {
+    term json_view_int(args, arg_pos(args, key), fallback);
 };
 
-// arg_bool_or — a boolean argument, or `def` when absent or not a boolean.
-defn arg_bool_or(v: JsonValue, key: String, def: Bool)
-    [true][term == true || term == false]
-    -> Bool
-{
-    let r: Result<JsonValue, String> = arg_value(v, key);
-    when is_err(r) { term def; };
-    term match unwrap(r) {
-        BoolVal(b) => b,
-        _ => def,
-    };
+defn arg_bool_or(args: String, key: String, fallback: Bool)
+    [true][term || !term] -> Bool {
+    let tag = byte_at(args, arg_pos(args, key));
+    when tag == 116 { term true; };
+    when tag == 102 { term false; };
+    term fallback;
 };
 
 // ── dispatch ─────────────────────────────────────────────────────────────
@@ -311,21 +286,21 @@ defn tool_fail(body: String) [true][term.ok == false && term.text == body] -> To
 // run_read — the read tool. On success the byte window is fed back after the
 // renderer's one-line summary (the model needs the bytes); on failure the
 // renderer's error line is the whole result.
-defn run_read(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
-    let pr: Result<String, String> = arg_str(v, "path");
+defn run_read(args: String, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(args, "path");
     when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
-    let off: Int = arg_int_or(v, "offset", 0);
-    let cap: Int = arg_int_or(v, "max_bytes", 0);
+    let off: Int = arg_int_or(args, "offset", 0);
+    let cap: Int = arg_int_or(args, "max_bytes", 0);
     let o: ReadOutcome = read_bytes(make_read_request(unwrap(pr), off, cap), cwd);
     when o.ok == false { term tool_fail(render_read(o)); };
     term tool_ok(render_read(o) + "\n" + o.content);
 };
 
 // run_write — the write tool.
-defn run_write(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
-    let pr: Result<String, String> = arg_str(v, "path");
+defn run_write(args: String, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(args, "path");
     when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
-    let cr: Result<String, String> = arg_str(v, "content");
+    let cr: Result<String, String> = arg_str(args, "content");
     when is_err(cr) { term tool_fail("error: " + unwrap_err(cr)); };
     let o: WriteOutcome = write_bytes(make_write_request(unwrap(pr), unwrap(cr)), cwd);
     when o.ok == false { term tool_fail(render_write(o)); };
@@ -333,14 +308,14 @@ defn run_write(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> Tool
 };
 
 // run_edit — the str_replace edit tool.
-defn run_edit(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
-    let pr: Result<String, String> = arg_str(v, "path");
+defn run_edit(args: String, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(args, "path");
     when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
-    let oo: Result<String, String> = arg_str(v, "old_string");
+    let oo: Result<String, String> = arg_str(args, "old_string");
     when is_err(oo) { term tool_fail("error: " + unwrap_err(oo)); };
-    let nr: Result<String, String> = arg_str(v, "new_string");
+    let nr: Result<String, String> = arg_str(args, "new_string");
     when is_err(nr) { term tool_fail("error: " + unwrap_err(nr)); };
-    let all: Bool = arg_bool_or(v, "replace_all", false);
+    let all: Bool = arg_bool_or(args, "replace_all", false);
     let req: EditRequest = make_request(unwrap(pr), unwrap(oo), unwrap(nr), all);
     let o: EditOutcome = str_replace(req, cwd);
     when o.ok == false { term tool_fail(render_outcome(o)); };
@@ -350,22 +325,22 @@ defn run_edit(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolR
 // run_bash — the bounded shell tool. On success the captured output follows the
 // renderer's exit/timeout line; on a request error or timeout the renderer's
 // line is the whole result.
-defn run_bash(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
-    let cr: Result<String, String> = arg_str(v, "command");
+defn run_bash(args: String, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let cr: Result<String, String> = arg_str(args, "command");
     when is_err(cr) { term tool_fail("error: " + unwrap_err(cr)); };
-    let t: Int = arg_int_or(v, "timeout_ms", 0);
-    let cap: Int = arg_int_or(v, "max_output", 0);
+    let t: Int = arg_int_or(args, "timeout_ms", 0);
+    let cap: Int = arg_int_or(args, "max_output", 0);
     let o: BashOutcome = bash_run(make_bash_request(unwrap(cr), t, cap), cwd);
     when o.ok == false { term tool_fail(render_bash_outcome(o)); };
     term tool_ok(render_bash_outcome(o) + "\n" + o.captured);
 };
 
 // run_glob — the path-pattern tool.
-defn run_glob(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
-    let pr: Result<String, String> = arg_str(v, "pattern");
+defn run_glob(args: String, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(args, "pattern");
     when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
-    let root: String = arg_str_or(v, "root", ".");
-    let maxm: Int = arg_int_or(v, "max_matches", LOOP_DEFAULT_MAX_MATCHES);
+    let root: String = arg_str_or(args, "root", ".");
+    let maxm: Int = arg_int_or(args, "max_matches", LOOP_DEFAULT_MAX_MATCHES);
     let req: GlobRequest = GlobRequest {
         pattern: unwrap(pr),
         root: root,
@@ -377,11 +352,11 @@ defn run_glob(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolR
 };
 
 // run_grep — the content-search tool.
-defn run_grep(v: JsonValue, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
-    let pr: Result<String, String> = arg_str(v, "pattern");
+defn run_grep(args: String, cwd: String) [true][term.text::Length >= 0] -> ToolRun {
+    let pr: Result<String, String> = arg_str(args, "pattern");
     when is_err(pr) { term tool_fail("error: " + unwrap_err(pr)); };
-    let root: String = arg_str_or(v, "root", ".");
-    let maxm: Int = arg_int_or(v, "max_matches", LOOP_DEFAULT_MAX_MATCHES);
+    let root: String = arg_str_or(args, "root", ".");
+    let maxm: Int = arg_int_or(args, "max_matches", LOOP_DEFAULT_MAX_MATCHES);
     let req: GrepRequest = GrepRequest {
         pattern: unwrap(pr),
         root: root,
@@ -398,17 +373,16 @@ defn dispatch_tool(cwd: String, name: String, args: String)
     [true][term.text::Length >= 0]
     -> ToolRun
 {
-    let pr: Result<JsonValue, String> = json_parse(args);
-    when is_err(pr) {
+    when !json_view_valid(args) {
+        let pr = json_parse(args);
         term tool_fail("error: invalid args for " + name + ": " + unwrap_err(pr));
     };
-    let v: JsonValue = unwrap(pr);
-    when name == "read" { term run_read(v, cwd); };
-    when name == "write" { term run_write(v, cwd); };
-    when name == "edit" { term run_edit(v, cwd); };
-    when name == "bash" { term run_bash(v, cwd); };
-    when name == "glob" { term run_glob(v, cwd); };
-    when name == "grep" { term run_grep(v, cwd); };
+    when name == "read" { term run_read(args, cwd); };
+    when name == "write" { term run_write(args, cwd); };
+    when name == "edit" { term run_edit(args, cwd); };
+    when name == "bash" { term run_bash(args, cwd); };
+    when name == "glob" { term run_glob(args, cwd); };
+    when name == "grep" { term run_grep(args, cwd); };
     term tool_fail("error: unknown tool \"" + name + "\"");
 };
 
@@ -522,7 +496,7 @@ defn append_wire(path: String, request: String, response: String)
     [path != ""][term == true || term == false]
     -> Bool
 {
-    term audit_write_record(path, wire_exchange(string_view(request), string_view(response)));
+    term append_owned_record(path, wire_exchange(string_view(request), string_view(response)));
 };
 
 // safe_append_message — `append_message` with a total precondition. The loop's
@@ -852,7 +826,7 @@ defn settle_step(st: TurnState)
     let request = st.request_buffer;
     let body = ByteBuf { ptr: request.ptr, len: request.used, cap: request.cap };
     let wire = wire_exchange(body, stream_response_view(st.call));
-    when !audit_write_borrowed(st.cfg.wire_path, wire) {
+    when !append_borrowed_record(st.cfg.wire_path, wire) {
         builder_free(wire);
         term fail_turn(st, "cannot write wire log " + st.cfg.wire_path);
     };
@@ -862,7 +836,7 @@ defn settle_step(st: TurnState)
     };
     let record = model_exchange(st.cfg.api_model, wire);
     builder_free(wire);
-    when !audit_write_record(st.cfg.audit_path, record) {
+    when !append_owned_record(st.cfg.audit_path, record) {
         term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
     };
     let _c: Int = stream_call_close(st.call);

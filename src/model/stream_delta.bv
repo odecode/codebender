@@ -2,6 +2,7 @@
 // the entire envelope before publishing text. The normal JSON parser handles
 // other shapes, so this scanner can decline unfamiliar metadata or key escapes.
 import "std/json.bv";
+import { json_view_ends_at } from "std/json_view.bv";
 import "std/result.bv";
 
 defn delta_literal_at(s: String, pos: Int, literal: String)
@@ -104,7 +105,12 @@ defn delta_content(s: String)
     [true][term::Length >= 0]
     -> String
 {
-    let choices: Int = delta_field(s, skip_ws(s, 0), "\"choices\"", "\"usage\"");
+    term delta_content_span(s, 0, s::Length);
+};
+
+defn delta_content_span(s: String, start: Int, limit: Int)
+    [start >= 0 && limit >= start && limit <= s::Length][term::Length >= 0] -> String {
+    let choices: Int = delta_field(s, skip_ws(s, start), "\"choices\"", "\"usage\"");
     when byte_at(s, choices) != 91 { term ""; };
     let delta: Int = delta_field(s, skip_ws(s, choices + 1), "\"delta\"", "\"finish_reason\"");
     let content: Int = delta_field(s, delta, "\"content\"", "\"tool_calls\"");
@@ -122,7 +128,7 @@ defn delta_content(s: String)
     let array_end: Int = skip_ws(s, choice_end);
     when byte_at(s, array_end) != 93 { term ""; };
     let root_end: Int = delta_object_end(s, array_end + 1, "\"choices\"", "\"usage\"");
-    when root_end < 0 || skip_ws(s, root_end) != s::Length { term ""; };
+    when !json_view_ends_at(s, root_end, limit) { term ""; };
 
     when plain_end >= 0 {
         // The pinned runtime returns an owned byte slice.

@@ -34,24 +34,8 @@ import "./bounded.bv";
 import { ByteBuf } from "std/net/bytes.bv";
 import { write_json_string, write_json_bytes, qq_nonneg } from "./protocol.bv";
 import { StringBuilder, new_builder, append_str_in_place, append_bytes_in_place, builder_free } from "std/string_builder.bv";
-import { fs_open, fs_write, fs_close } from "std/os/fs.bv";
-import { to_c_string } from "std/string_c.bv";
+import { append_owned_record } from "./jsonl_writer.bv";
 import { now_ns } from "std/os/time.bv";
-
-// open(2) flags/mode for the append.
-const O_WRONLY:  Int = 1;
-const O_CREAT:   Int = 64;
-const O_APPEND:  Int = 1024;
-const MODE_0644: Int = 420;
-
-// audit_write_all — short-write loop over the record's owned byte buffer.
-defn audit_write_all(fd: Int, ptr: Int, count: Int, done: Int)
-    [done >= 0][term >= -1] -> Int {
-    when done >= count { term done; };
-    let n: Int = fs_write(fd, ptr + done, count - done);
-    when n <= 0 { term -1; };
-    term audit_write_all(fd, ptr, count, done + n);
-};
 
 // bool_str — lowercase JSON booleans.
 defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
@@ -61,29 +45,10 @@ defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
     term "false";
 };
 
-// Append a complete record while the caller owns the buffer.
-defn audit_write_borrowed(path: String, record: StringBuilder)
-    [path != ""][term == true || term == false] -> Bool {
-    let cpath: Int = to_c_string(path);
-    let fd: Int = fs_open(cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
-    Free#(cpath as Ptr);
-    when fd < 0 { term false; };
-    let written: Int = audit_write_all(fd, record.ptr, record.used, 0);
-    fs_close(fd);
-    term written >= 0;
-};
-
-defn audit_write_record(path: String, record: StringBuilder)
-    [path != ""][term == true || term == false] -> Bool {
-    let ok: Bool = audit_write_borrowed(path, record);
-    builder_free(record);
-    term ok;
-};
-
 // audit_append — append a record already encoded as JSON.
 export defn audit_append(path: String, line: String)
     [path != ""][term == true || term == false] -> Bool {
-    term audit_write_record(path, append_str_in_place(append_str_in_place(new_builder(), line), "\n"));
+    term append_owned_record(path, append_str_in_place(append_str_in_place(new_builder(), line), "\n"));
 };
 
 // tool_status — the audit status for an outcome: a timed-out command is
@@ -115,10 +80,11 @@ defn result_line(tool: String, status: String, exit_code: Int, duration_ms: Int,
     let sb: StringBuilder = append_str_in_place(new_builder(), "{\"kind\":\"tool_result\",\"name\":");
     sb = write_json_string(sb, tool);
     sb = write_json_string(append_str_in_place(sb, ",\"status\":"), status);
-    sb = append_str_in_place(sb, ",\"exit_code\":" + (exit_code as String)
-        + ",\"duration_ms\":" + (duration_ms as String)
-        + ",\"timed_out\":" + bool_str(timed_out)
-        + ",\"truncated\":" + bool_str(truncated) + ",\"captured\":");
+    sb = append_str_in_place(append_str_in_place(sb, ",\"exit_code\":"), exit_code as String);
+    sb = append_str_in_place(append_str_in_place(sb, ",\"duration_ms\":"), duration_ms as String);
+    sb = append_str_in_place(append_str_in_place(sb, ",\"timed_out\":"), bool_str(timed_out));
+    sb = append_str_in_place(append_str_in_place(sb, ",\"truncated\":"), bool_str(truncated));
+    sb = append_str_in_place(sb, ",\"captured\":");
     sb = write_json_string(sb, captured);
     term append_str_in_place(sb, "}\n");
 };
@@ -126,14 +92,14 @@ defn result_line(tool: String, status: String, exit_code: Int, duration_ms: Int,
 // record_tool_call — append the call (tool name + verbatim args) before it runs.
 export defn record_tool_call(path: String, tool: String, args: String)
     [path != "" && tool != ""][term == true || term == false] -> Bool {
-    term audit_write_record(path, call_line(tool, args, now_ns()));
+    term append_owned_record(path, call_line(tool, args, now_ns()));
 };
 
 // record_tool_result — append the result of a bounded execution: status,
 // exit code, timing, truncation flag, and the (possibly capped) captured text.
 export defn record_tool_result(path: String, tool: String, outcome: ExecOutcome)
     [path != "" && tool != ""][term == true || term == false] -> Bool {
-    term audit_write_record(path, result_line(tool, tool_status(outcome),
+    term append_owned_record(path, result_line(tool, tool_status(outcome),
         outcome.exit_code, outcome.duration_ms, outcome.timed_out,
         outcome.truncated, outcome.captured));
 };
@@ -144,7 +110,7 @@ export defn record_tool_text(path: String, tool: String, text: String, max_bytes
     [path != "" && tool != "" && max_bytes >= 0][term == true || term == false] -> Bool {
     let shown: String = truncate_output(text, max_bytes);
     let capped: Bool = shown::Length != text::Length;
-    term audit_write_record(path, result_line(tool, "ok", 0, 0, false, capped, shown));
+    term append_owned_record(path, result_line(tool, "ok", 0, 0, false, capped, shown));
 };
 
 // ok_status — the record status for a non-exec tool outcome.
@@ -162,7 +128,7 @@ export defn record_tool_run(path: String, tool: String, ok: Bool, text: String, 
     [path != "" && tool != "" && max_bytes >= 0][term == true || term == false] -> Bool {
     let shown: String = truncate_output(text, max_bytes);
     let capped: Bool = shown::Length != text::Length;
-    term audit_write_record(path, result_line(tool, ok_status(ok), 0, 0, false, capped, shown));
+    term append_owned_record(path, result_line(tool, ok_status(ok), 0, 0, false, capped, shown));
 };
 
 // model_line — a complete model exchange, with its bodies escaped verbatim.
@@ -201,7 +167,7 @@ defn wire_exchange(request: ByteBuf, response: ByteBuf)
 // call is recorded" true of the audit artifact itself.
 export defn record_model_call(path: String, model: String, request: String, response: String)
     [path != "" && model != ""][term == true || term == false] -> Bool {
-    term audit_write_record(path, model_line(model, request, response));
+    term append_owned_record(path, model_line(model, request, response));
 };
 
 // record_bounded_call — the integration the tool layer uses: log the call, run
