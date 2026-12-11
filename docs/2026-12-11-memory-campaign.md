@@ -193,3 +193,43 @@ scripts/pin-check.sh
 scripts/build.sh "$out"
 scripts/test.sh -j3 tests/tier1/{stream,stream_live,sse,serve}.bv
 ```
+
+## Request memory over 500 tool calls
+
+Codebender main `650bfc40` used the Briev pin `dc692811f`. The patch uses `fa7ab8052`, which adds two standard-library operations to that pin. Both builds used the same optimized brievc 1.0.0 executable.
+
+On each call, main serialized all earlier messages again and materialized the resulting request as an owned String. The patched turn owns one reusable buffer and remembers the byte and character offsets after the last encoded message. Appending a message preserves the prefix. Replacing the history, including compaction, invalidates it. Completion and failure both release the buffer.
+
+The HTTP client copies the borrowed request bytes into its outgoing packet. Codebender borrows the raw response until it finishes logging, escapes the exchange once, and shares the encoded fields between wire and audit records. Builders with a single writer update their byte and character counts in place. These changes avoid whole-request String copies and the allocation of replacement builder descriptors for individual writes. The HTTP byte-body API and in-place append operations live in the Briev standard library. The request cache, log handling, and decisions about which buffers have a single writer live in Codebender. [Briev PR #230](https://github.com/Randozart/briev-lang/pull/230)
+
+### Measurements
+
+Each run used a fresh home and working directory. The existing loopback HTTP benchmark performed real read, edit and grep operations, then returned a final assistant reply. The 500-call runs made 501 model requests. The server ran in a separate process.
+
+| Build | Tool calls | Definitely lost bytes | Indirectly lost bytes | Combined MiB |
+|---|---:|---:|---:|---:|
+| Main | 300 | 39,814,663 | 6,228,555 | 43.91 |
+| Patch | 300 | 2,563,374 | 3,451,802 | 5.74 |
+| Main | 500 | 106,224,199 | 12,457,846 | 113.18 |
+| Patch | 500 | 4,251,724 | 5,748,204 | 9.54 |
+
+At 500 calls, the patch reduced lost heap by 91.6%. Memcheck reported 128 bytes possibly lost, 65,536 bytes reachable and zero memory-access errors. A positive residual remains at both workload sizes.
+
+| Native measurement, median of three alternating runs | Main | Patch |
+|---|---:|---:|
+| Peak resident memory (MiB) | 155.15 | 16.97 |
+| Elapsed time (seconds) | 1.63 | 0.98 |
+
+Peak readings in KiB were 158820, 159104, 158872 on main and 17376, 17088, 17420 on the patch. Peak RSS includes live data and allocator overhead. The heap rows measure allocations Valgrind classified as lost at exit.
+
+| Original allocation site | Directly lost bytes on main | Directly lost bytes on patch |
+|---|---:|---:|
+| `append_str` | 48,760,960 | 15,968 |
+| `briev_bits_to_str` | 29,417,778 | 861,384 |
+| `json_quote_into` | 24,093,952 | 0 |
+
+The table groups direct losses by the first named frame after the allocator. The remaining profile includes JSON tree construction and lookup and owned string slices produced during HTTP and SSE processing. The measured patch addresses the earlier repeated-request allocations. It does not establish that these other allocations have a shared ownership fix.
+
+The final executable matched main on stdout, session transcripts, every wire record and final file contents. All audit fields matched after excluding the timestamp and elapsed duration. The benchmark checked every tool name in order and every successful result. Native tests cover replacement by different messages of equal count, request-buffer release on settlement, and JSON escaping across a buffer growth with Unicode and embedded NUL. The full suite was skipped locally at the user's request.
+
+The benchmark runner on the development machine is `scripts/bench/mockbench.sh` from `8f60497`. Pass the CLI executable, one repetition and the call count. For heap measurements, wrap the executable with Valgrind Memcheck using `--leak-check=full --leak-resolution=low --show-leak-kinds=definite --errors-for-leak-kinds=none --error-exitcode=97 --num-callers=12`. Use a separate empty `HOME` and `TMPDIR` for each repetition.

@@ -42,7 +42,7 @@
 
 import "std/json.bv";
 import "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str_in_place, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./protocol.bv";
 import "./session.bv";
 import "./prompt.bv";
@@ -132,9 +132,9 @@ defn req_call_obj_into(sb: StringBuilder, c: ToolCall)
     [true][term.used >= sb.used]
     -> StringBuilder
 {
-    let s1: StringBuilder = json_quote_into(append_str(sb, "{\"id\":"), c.id);
-    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"type\":\"function\",\"function\":{\"name\":"), c.name);
-    term append_str(json_quote_into(append_str(s2, ",\"arguments\":"), c.args), "}}");
+    let s1: StringBuilder = write_json_string(append_str_in_place(sb, "{\"id\":"), c.id);
+    let s2: StringBuilder = write_json_string(append_str_in_place(s1, ",\"type\":\"function\",\"function\":{\"name\":"), c.name);
+    term append_str_in_place(write_json_string(append_str_in_place(s2, ",\"arguments\":"), c.args), "}}");
 };
 
 // req_calls_json_into — append `calls[i..n)` into `sb`, comma-separated.
@@ -144,7 +144,7 @@ defn req_calls_json_into_at(sb: StringBuilder, calls: List<ToolCall>, i: Int)
 {
     when i >= calls.Count#() { term sb; };
     let acc: StringBuilder = sb;
-    when i > 0 { acc = append_str(acc, ","); };
+    when i > 0 { acc = append_str_in_place(acc, ","); };
     term req_calls_json_into_at(req_call_obj_into(acc, calls[i]), calls, i + 1);
 };
 
@@ -155,10 +155,10 @@ defn req_assistant_obj_into(sb: StringBuilder, m: Message)
     [true][term.used >= sb.used]
     -> StringBuilder
 {
-    let s1: StringBuilder = json_quote_into(append_str(sb, "{\"role\":\"assistant\",\"content\":"), m.text);
-    when m.tool_calls.Count#() == 0 { term append_str(s1, "}"); };
-    let s2: StringBuilder = req_calls_json_into_at(append_str(s1, ",\"tool_calls\":["), m.tool_calls, 0);
-    term append_str(s2, "]}");
+    let s1: StringBuilder = write_json_string(append_str_in_place(sb, "{\"role\":\"assistant\",\"content\":"), m.text);
+    when m.tool_calls.Count#() == 0 { term append_str_in_place(s1, "}"); };
+    let s2: StringBuilder = req_calls_json_into_at(append_str_in_place(s1, ",\"tool_calls\":["), m.tool_calls, 0);
+    term append_str_in_place(s2, "]}");
 };
 
 // req_msg_obj_into — append one transcript message as one request object.
@@ -167,11 +167,11 @@ defn req_msg_obj_into(sb: StringBuilder, m: Message)
     -> StringBuilder
 {
     term match m.role {
-        Role.System => append_str(json_quote_into(append_str(sb, "{\"role\":\"system\",\"content\":"), m.text), "}"),
-        Role.User => append_str(json_quote_into(append_str(sb, "{\"role\":\"user\",\"content\":"), m.text), "}"),
+        Role.System => append_str_in_place(write_json_string(append_str_in_place(sb, "{\"role\":\"system\",\"content\":"), m.text), "}"),
+        Role.User => append_str_in_place(write_json_string(append_str_in_place(sb, "{\"role\":\"user\",\"content\":"), m.text), "}"),
         Role.Assistant => req_assistant_obj_into(sb, m),
-        Role.Tool => append_str(json_quote_into(append_str(json_quote_into(
-            append_str(sb, "{\"role\":\"tool\",\"tool_call_id\":"), m.tool_call_id), ",\"content\":"), m.text), "}"),
+        Role.Tool => append_str_in_place(write_json_string(append_str_in_place(write_json_string(
+            append_str_in_place(sb, "{\"role\":\"tool\",\"tool_call_id\":"), m.tool_call_id), ",\"content\":"), m.text), "}"),
     };
 };
 
@@ -179,12 +179,18 @@ defn req_msg_obj_into(sb: StringBuilder, m: Message)
 defn req_messages_into(sb: StringBuilder, ms: List<Message>)
     [true][term.used >= sb.used] -> StringBuilder
 {
-    let acc: StringBuilder = append_str(sb, "[");
-    foreach i in 0..ms.Count#() {
-        when i > 0 { acc = append_str(acc, ","); };
+    term append_str_in_place(req_messages_tail(append_str_in_place(sb, "["), ms, 0), "]");
+};
+
+defn req_messages_tail(sb: StringBuilder, ms: List<Message>, start: Int)
+    [start >= 0][term.used >= sb.used] -> StringBuilder
+{
+    let acc: StringBuilder = sb;
+    foreach i in start..ms.Count#() {
+        when i > 0 { acc = append_str_in_place(acc, ","); };
         acc = req_msg_obj_into(acc, ms[i]);
     };
-    term append_str(acc, "]");
+    term acc;
 };
 
 defn messages_to_openai_json(ms: List<Message>) [true][term::Length >= 2] -> String {
@@ -242,9 +248,9 @@ defn tool_obj_into(sb: StringBuilder, t: ToolDoc)
     [true][term.used >= sb.used]
     -> StringBuilder
 {
-    let s1: StringBuilder = json_quote_into(append_str(sb, "{\"type\":\"function\",\"function\":{\"name\":"), t.name);
-    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"description\":"), t.summary);
-    term append_str(append_str(append_str(s2, ",\"parameters\":"), tool_parameters(t.name)), "}}");
+    let s1: StringBuilder = write_json_string(append_str_in_place(sb, "{\"type\":\"function\",\"function\":{\"name\":"), t.name);
+    let s2: StringBuilder = write_json_string(append_str_in_place(s1, ",\"description\":"), t.summary);
+    term append_str_in_place(append_str_in_place(append_str_in_place(s2, ",\"parameters\":"), tool_parameters(t.name)), "}}");
 };
 
 // tools_to_openai_json_at — fold `tools[i..n)` into `sb`, comma-separated. The
@@ -253,9 +259,9 @@ defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
     [i >= 0][term::Length >= 0]
     -> String
 {
-    when i >= tools.Count#() { term req_finish(append_str(sb, "]")); };
+    when i >= tools.Count#() { term req_finish(append_str_in_place(sb, "]")); };
     let acc: StringBuilder = sb;
-    when i > 0 { acc = append_str(acc, ","); };
+    when i > 0 { acc = append_str_in_place(acc, ","); };
     term tools_to_openai_json_at(tools, i + 1, tool_obj_into(acc, tools[i]));
 };
 
@@ -265,5 +271,5 @@ defn tools_to_openai_json_at(tools: List<ToolDoc>, i: Int, sb: StringBuilder)
 // #65, `TurnConfig.tools_json`).
 defn tools_to_openai_json(tools: List<ToolDoc>) [true][term::Length >= 2] -> String {
     let sb: StringBuilder = new_builder();
-    term tools_to_openai_json_at(tools, 0, append_str(sb, "["));
+    term tools_to_openai_json_at(tools, 0, append_str_in_place(sb, "["));
 };

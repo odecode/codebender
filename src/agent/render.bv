@@ -32,7 +32,7 @@
 // owns no policy and reaches no model, tool, or filesystem.
 
 import "./protocol.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str_in_place, builder_string: builder_to_string } from "std/string_builder.bv";
 
 // rnd_result_word — the readable word for a tool result's `ok`.
 defn rnd_result_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
@@ -70,7 +70,7 @@ defn render_events_at(evs: List<Event>, i: Int, sb: StringBuilder)
     -> StringBuilder
 {
     when i >= evs.Count#() { term sb; };
-    term render_events_at(evs, i + 1, append_str(append_str(sb, render_event(evs[i])), "\n"));
+    term render_events_at(evs, i + 1, append_str_in_place(append_str_in_place(sb, render_event(evs[i])), "\n"));
 };
 
 // render_events — the whole event stream as readable text (each event on its
@@ -87,7 +87,7 @@ defn render_raw_at(evs: List<Event>, i: Int, sb: StringBuilder)
     -> StringBuilder
 {
     when i >= evs.Count#() { term sb; };
-    term render_raw_at(evs, i + 1, append_str(sb, event_line(evs[i])));
+    term render_raw_at(evs, i + 1, append_str_in_place(sb, event_line(evs[i])));
 };
 
 // render_raw — the JSONL event stream unchanged, for scripts. Byte-for-byte

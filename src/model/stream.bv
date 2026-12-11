@@ -50,7 +50,7 @@ import "../agent/protocol.bv";
 import "std/net/sse.bv";
 import "std/result.bv";
 import "std/json.bv";
-import { StringBuilder, new_builder, append_str, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, append_str_in_place, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import { delta_content } from "./stream_delta.bv";
 
@@ -130,7 +130,7 @@ defn args_from(piece: String)
     [term.used == piece::Length && term.chars == CharCount#(piece)]
     -> StringBuilder
 {
-    term append_str(new_builder(), piece);
+    term append_str_in_place(new_builder(), piece);
 };
 
 // asm_text — the accumulated reply text as an owned `String`, materialized
@@ -318,7 +318,7 @@ defn asm_feed_content(a: ChatAssembler, payload: String)
     };
     let fast_text: String = delta_content(payload);
     when fast_text::Length > 0 {
-        a.set_text(text_push(a.text, fast_text));
+        a.set_text(append_str_in_place(a.text, fast_text));
         term Ok(fast_text);
     };
     let parsed: Result<JsonValue, String> = json_parse(payload);
@@ -351,7 +351,7 @@ defn asm_feed_content(a: ChatAssembler, payload: String)
 
     let content: String = field_str(delta, "content");
     when content::Length > 0 {
-        a.set_text(text_push(a.text, content));
+        a.set_text(append_str_in_place(a.text, content));
     };
 
     let calls: JsonValue = field_value(delta, "tool_calls");

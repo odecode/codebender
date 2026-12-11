@@ -25,7 +25,7 @@
 // conditioning, D4 / design-priorities.md §2.6).
 
 import { is_ok, unwrap } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str_in_place, builder_string: builder_to_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 import "./model_table.bv";
 
@@ -159,19 +159,19 @@ defn prompt_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
 // commits to.
 defn rules_text() [true][term::Length > 0] -> String {
     let sb = new_builder();
-    sb = append_str(sb, "# codebender\n");
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, "You are codebender, a coding agent. You act on the working directory by calling tools. Text you write is shown to the user; only a tool call changes anything.\n");
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, "## Rules\n");
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, "1. Act through tools. Explain when useful, but make changes with tool calls, never by describing them.\n");
-    sb = append_str(sb, "2. Retrieve before you write. Use read, glob, and grep to see the real bytes; never guess a file's contents.\n");
-    sb = append_str(sb, "3. Edit exactly. `edit` replaces one exact, unique old_string; reproduce it byte-for-byte with enough surrounding context. If it does not match, the tool fails instead of guessing: read the error, adjust, retry. Never use line numbers.\n");
-    sb = append_str(sb, "4. Stay in scope. Paths are relative to the working directory unless absolute. Change only what the task requires.\n");
-    sb = append_str(sb, "5. Keep going until the task is done, then stop. Do not ask for confirmation when the path forward is clear.\n");
-    sb = append_str(sb, "6. Respect the bounds. Tool output and command time are capped; page large reads with offset and narrow glob/grep patterns when output is truncated.\n");
-    sb = append_str(sb, "7. Report concretely. When finished, state what changed and how you verified it.\n");
+    sb = append_str_in_place(sb, "# codebender\n");
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, "You are codebender, a coding agent. You act on the working directory by calling tools. Text you write is shown to the user; only a tool call changes anything.\n");
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, "## Rules\n");
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, "1. Act through tools. Explain when useful, but make changes with tool calls, never by describing them.\n");
+    sb = append_str_in_place(sb, "2. Retrieve before you write. Use read, glob, and grep to see the real bytes; never guess a file's contents.\n");
+    sb = append_str_in_place(sb, "3. Edit exactly. `edit` replaces one exact, unique old_string; reproduce it byte-for-byte with enough surrounding context. If it does not match, the tool fails instead of guessing: read the error, adjust, retry. Never use line numbers.\n");
+    sb = append_str_in_place(sb, "4. Stay in scope. Paths are relative to the working directory unless absolute. Change only what the task requires.\n");
+    sb = append_str_in_place(sb, "5. Keep going until the task is done, then stop. Do not ask for confirmation when the path forward is clear.\n");
+    sb = append_str_in_place(sb, "6. Respect the bounds. Tool output and command time are capped; page large reads with offset and narrow glob/grep patterns when output is truncated.\n");
+    sb = append_str_in_place(sb, "7. Report concretely. When finished, state what changed and how you verified it.\n");
     term prompt_finish(sb);
 };
 
@@ -181,10 +181,10 @@ defn rules_text() [true][term::Length > 0] -> String {
 // purpose, and JSON argument shape. Data-driven over `tools`.
 defn tool_catalogue(tools: List<ToolDoc>) [true][term::Length > 0] -> String {
     let sb = new_builder();
-    sb = append_str(sb, "## Tools\n");
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, "Call one tool by name with JSON arguments matching its shape.\n");
-    sb = append_str(sb, "\n");
+    sb = append_str_in_place(sb, "## Tools\n");
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, "Call one tool by name with JSON arguments matching its shape.\n");
+    sb = append_str_in_place(sb, "\n");
     term append_tool_docs(sb, tools, 0);
 };
 
@@ -196,8 +196,8 @@ defn append_tool_docs(sb: StringBuilder, tools: List<ToolDoc>, i: Int)
     -> String
 {
     when i >= tools.Count#() { term prompt_finish(sb); };
-    sb = append_str(sb, "- `" + tools[i].name + "` — " + tools[i].summary + "\n");
-    sb = append_str(sb, "  args: " + tools[i].args + "\n");
+    sb = append_str_in_place(sb, "- `" + tools[i].name + "` — " + tools[i].summary + "\n");
+    sb = append_str_in_place(sb, "  args: " + tools[i].args + "\n");
     term append_tool_docs(sb, tools, i + 1);
 };
 
@@ -212,14 +212,14 @@ defn append_repo_section(sb: StringBuilder, agents_md: String)
     -> StringBuilder
 {
     when agents_md::Length == 0 { term sb; };
-    sb = append_str(sb, "## Repository context\n");
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, "The nearest AGENTS.md at or above the working directory:\n");
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, agents_md);
-    sb = append_str(sb, "\n");
+    sb = append_str_in_place(sb, "## Repository context\n");
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, "The nearest AGENTS.md at or above the working directory:\n");
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, agents_md);
+    sb = append_str_in_place(sb, "\n");
     when prompt_ends_with_nl(agents_md) == false {
-        sb = append_str(sb, "\n");
+        sb = append_str_in_place(sb, "\n");
     };
     term sb;
 };
@@ -232,17 +232,17 @@ defn assemble_system_prompt(tools: List<ToolDoc>, model_id: String, agents_md: S
     -> String
 {
     let sb = new_builder();
-    sb = append_str(sb, rules_text());
-    sb = append_str(sb, "\n");
-    sb = append_str(sb, tool_catalogue(tools));
-    sb = append_str(sb, "\n");
+    sb = append_str_in_place(sb, rules_text());
+    sb = append_str_in_place(sb, "\n");
+    sb = append_str_in_place(sb, tool_catalogue(tools));
+    sb = append_str_in_place(sb, "\n");
     sb = append_repo_section(sb, agents_md);
-    sb = append_str(sb, "## Model conditioning\n");
-    sb = append_str(sb, "\n");
+    sb = append_str_in_place(sb, "## Model conditioning\n");
+    sb = append_str_in_place(sb, "\n");
     let meta: ModelMeta = model_meta(model_id);
-    sb = append_str(sb, "model: " + model_id + "\n");
-    sb = append_str(sb, "edit dialect: " + meta.dialect + "\n");
-    sb = append_str(sb, "edit cascade: " + meta.edit_cascade + "\n");
+    sb = append_str_in_place(sb, "model: " + model_id + "\n");
+    sb = append_str_in_place(sb, "edit dialect: " + meta.dialect + "\n");
+    sb = append_str_in_place(sb, "edit cascade: " + meta.edit_cascade + "\n");
     term prompt_finish(sb);
 };
 

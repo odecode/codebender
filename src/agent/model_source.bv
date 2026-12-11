@@ -308,6 +308,26 @@ defn stream_call_open(src: StreamSource, index: Int, request: String)
     };
 };
 
+defn open_live_buffer(ep: ChatEndpoint, key: String, body: StringBuilder)
+    [body.used >= 0][is_ok(term) || is_err(term)] -> Result<StreamCall, String> {
+    let bytes: ByteBuf = ByteBuf { ptr: body.ptr, len: body.used, cap: body.used };
+    let r: Result<StreamHandle, String> = stream_open_bytes_ms(ep, key, bytes, DEFAULT_READ_DEADLINE_MS);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    let h: StreamHandle = unwrap(r);
+    term Ok(StreamCall.Live(h));
+};
+
+// The request buffer belongs to the turn. HTTP copies its live bytes once
+// into the outgoing packet; a scripted source reads only the model cursor.
+defn stream_call_open_buffer(src: StreamSource, index: Int, body: StringBuilder)
+    [body.used >= 0][is_ok(term) || is_err(term)] -> Result<StreamCall, String> {
+    when index < 0 { term Err("negative call index"); };
+    term match src {
+        StreamSource.Live(ep, key) => open_live_buffer(ep, key, body),
+        StreamSource.Scripted(bodies) => open_scripted_call(bodies, index),
+    };
+};
+
 defn scripted_payload(s: ScriptedStream, payload: String) -> StreamStep {
     when payload == "[DONE]" {
         s.set_done(true);
@@ -405,6 +425,21 @@ defn stream_call_response(c: StreamCall)
         StreamCall.Live(h) => stream_raw(h),
         StreamCall.Scripted(s) => s.body,
         StreamCall.Idle => "",
+    };
+};
+
+defn live_response_view(h: StreamHandle) -> ByteBuf {
+    when h.closed { term ByteBuf { ptr: 0, len: 0, cap: 0 }; };
+    term ByteBuf { ptr: h.raw_body.ptr, len: h.raw_body.used, cap: h.raw_body.cap };
+};
+
+// A view is valid only until the next pull or close. Scripted and live
+// calls retain the response for the duration of synchronous log writes.
+defn stream_response_view(c: StreamCall) -> ByteBuf {
+    term match c {
+        StreamCall.Live(h) => live_response_view(h),
+        StreamCall.Scripted(s) => ByteBuf { ptr: ((s.body as Data) as Int) + 8, len: s.body::Length, cap: s.body::Length },
+        StreamCall.Idle => ByteBuf { ptr: 0, len: 0, cap: 0 },
     };
 };
 
