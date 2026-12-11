@@ -19,7 +19,7 @@
 // std/os/fs.bv (read_file), std/string_builder.bv, and std/result.bv.
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, into_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 import { resolve_path, join_path, walk_files, errno_name } from "./tree.bv";
 
@@ -232,7 +232,7 @@ defn render_grep_loop(r: GrepResult, sb: StringBuilder, i: Int)
             when i > 0 { sb = append_str(sb, "\n"); };
             sb = append_str(sb, GREP_TRUNCATION_MARKER);
         };
-        term builder_string(sb);
+        term into_string(sb);
     };
     when i > 0 { sb = append_str(sb, "\n"); };
     sb = append_str(sb, r.hits[i].path + ":" + (r.hits[i].line as String) + ": " + r.hits[i].text);

@@ -12,7 +12,7 @@
 // model, session files, or network — the point is the render/state interaction,
 // not the loop. The frames printed by `tui_draw` (plain renderer, no ANSI) are
 // pinned in tui_long_run.golden alongside the transcript fingerprint.
-import "../../src/agent/tui.bv";
+import "../../src/agent/tui_display.bv";
 import "std/io.bv";
 
 const TA_COLS: Int = 40;
@@ -64,7 +64,7 @@ node main [done == false][done == true] {
     // Three blocks per turn (user, assistant, turn_end), in order.
     println!("blocks=" + (st.blocks.Count#() as String));
     println!("expected=" + ((3 * TA_TURNS) as String));
-    println!("pending_empty=" + ta_bool(st.pending::Length == 0));
+    println!("pending_empty=" + ta_bool(st.pending.used == 0));
     println!("transcript_len=" + (ta_join(st.blocks)::Length as String));
     println!("transcript=" + ta_join(st.blocks));
     println!("status=" + st.status);
@@ -77,6 +77,22 @@ node main [done == false][done == true] {
     tui_draw(st2, TA_COLS, TA_ROWS, false);
     println!("st2_blocks=" + (st2.blocks.Count#() as String));
     println!("st2_transcript=" + ta_join(st2.blocks));
+
+    // A reply spanning multiple deltas and lines must render the same
+    // before and after ownership moves from the builder to the transcript.
+    let st3: TuiState = tui_new("test/model", "test-session-3");
+    tui_user(st3, "new");
+    tui_on_delta(st3, "é and ");
+    tui_on_delta(st3, "😀\nnext");
+    tui_scroll_up(st3);
+    let scrolled: String = render_frame_plain(st3, 16, 3);
+    tui_scroll_down(st3);
+    let tail: String = render_frame_plain(st3, 16, 3);
+    tui_flush(st3);
+    println!("pending_tail_preserved=" + ta_bool(tail == render_frame_plain(st3, 16, 3)));
+    tui_scroll_up(st3);
+    println!("pending_scroll_preserved=" + ta_bool(scrolled == render_frame_plain(st3, 16, 3)));
+    println!("pending_block_preserved=" + ta_bool(st3.blocks[1] == "[assistant] é and 😀\nnext"));
 
     done = true;
     term;

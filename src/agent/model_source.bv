@@ -261,11 +261,11 @@ defn delta_text(e: Event)
 };
 
 // open_live_call — open a live socket stream and wrap it.
-defn open_live_call(ep: ChatEndpoint, key: String, model: String, messages_json: String, tools_json: String)
+defn open_live_call(ep: ChatEndpoint, key: String, request: String)
     [true][is_ok(term) || is_err(term)]
     -> Result<StreamCall, String>
 {
-    let r: Result<StreamHandle, String> = stream_open(ep, key, model, messages_json, tools_json);
+    let r: Result<StreamHandle, String> = stream_open_body_ms(ep, key, request, DEFAULT_READ_DEADLINE_MS);
     when is_err(r) { term Err(unwrap_err(r)); };
     term Ok(StreamCall.Live(unwrap(r)));
 };
@@ -289,15 +289,15 @@ defn open_scripted_call(bodies: List<String>, index: Int)
     term Ok(StreamCall.Scripted(s));
 };
 
-// stream_call_open — open one streaming model call from `src`. `index` is the
-// number of calls already made this turn (the Scripted cursor).
-defn stream_call_open(src: StreamSource, index: Int, model: String, messages_json: String, tools_json: String)
+// stream_call_open — open one streaming model call from `src`. Live sends the
+// encoded request; Scripted indexes the canned replies by call number.
+defn stream_call_open(src: StreamSource, index: Int, request: String)
     [true][is_ok(term) || is_err(term)]
     -> Result<StreamCall, String>
 {
     when index < 0 { term Err("negative call index"); };
     term match src {
-        StreamSource.Live(ep, key) => open_live_call(ep, key, model, messages_json, tools_json),
+        StreamSource.Live(ep, key) => open_live_call(ep, key, request),
         StreamSource.Scripted(bodies) => open_scripted_call(bodies, index),
     };
 };

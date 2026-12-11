@@ -1,0 +1,453 @@
+// TUI display state, wrapping, and rendering. Independent of the model and
+// tool loop so frame behavior can be exercised on its own.
+
+import "./protocol.bv";
+import "./term.bv";
+import { StringBuilder, new_builder, append_str, builder_free, into_string }
+    from "std/string_builder.bv";
+import { ByteBuf } from "std/net/bytes.bv";
+import { buf_slice_string } from "std/net/http.bv";
+
+// ── layout constants ─────────────────────────────────────────────────────
+
+// The transcript pane must leave the status line one row; a frame needs at
+// least two rows.
+const TUI_MIN_ROWS: Int = 2;
+
+// ── the display state ────────────────────────────────────────────────────
+
+// TuiState — the pure display model. The frame builders read it; the event
+// handlers and the key loop mutate it. Every field is either a display block,
+// the pending delta text, or a status counter.
+obj TuiState {
+    blocks: List<String>;
+    pending: StringBuilder;
+    input: String;
+    model: String;
+    session: String;
+    status: String;
+    steps: Int;
+    tokens_in: Int;
+    tokens_out: Int;
+    scroll: Int;
+    quit: Bool;
+
+    defn set_blocks(v: List<String>) [true][blocks.Count#() == v.Count#()] { blocks = v; };
+    defn set_pending(v: StringBuilder) [true][pending.used == v.used] { pending = v; };
+    defn set_input(v: String) [true][input == v] { input = v; };
+    defn set_status(v: String) [true][status == v] { status = v; };
+    defn set_steps(v: Int) [true][steps == v] { steps = v; };
+    defn set_tokens(uin: Int, uout: Int) [true][tokens_in == uin && tokens_out == uout] {
+        tokens_in = uin;
+        tokens_out = uout;
+    };
+    defn set_scroll(v: Int) [true][scroll == v] { scroll = v; };
+    defn set_quit(v: Bool) [true][quit == v] { quit = v; };
+};
+
+// A zero pointer owns no allocation. Start a builder only on the first delta.
+defn tui_no_pending() [true][term.ptr == 0 && term.used == 0] -> StringBuilder {
+    term StringBuilder { ptr: 0, used: 0, cap: 0, chars: 0 };
+};
+
+const TUI_ASSISTANT_PREFIX: String = "[assistant] ";
+
+// tui_new — a fresh state for `model` and `session`. The transcript is empty,
+// the status is "idle", and the view follows the tail (`scroll` 0).
+defn tui_new(model: String, session: String)
+    [true]
+    [term.model == model && term.session == session && term.blocks.Count#() == 0
+        && term.pending.used == 0 && term.scroll == 0 && term.quit == false]
+    -> TuiState
+{
+    term TuiState {
+        blocks: [],
+        pending: tui_no_pending(),
+        input: "",
+        model: model,
+        session: session,
+        status: "idle",
+        steps: 0,
+        tokens_in: 0,
+        tokens_out: 0,
+        scroll: 0,
+        quit: false,
+    };
+};
+
+// ── list / string plumbing (pure) ────────────────────────────────────────
+// The `tui_` prefix avoids a root-namespace collision: the loop's import
+// closure pulls std/string.bv (via the model client), which exports `join`,
+// `lines`, `truncate` and friends.
+
+// tui_push_str — `xs` followed by `s`.
+defn tui_push_str(xs: List<String>, s: String)
+    [true][term.Count#() == xs.Count#() + 1]
+    -> List<String>
+{
+    let acc: List<String> = xs;
+    acc <- s;
+    term acc;
+};
+
+// tui_pad_to — `xs` padded with empty lines until it has `n` elements.
+defn tui_pad_to(xs: List<String>, n: Int)
+    [n >= 0][term.Count#() >= xs.Count#()]
+    -> List<String>
+{
+    when xs.Count#() >= n { term xs; };
+    let acc: List<String> = xs;
+    acc <- "";
+    term tui_pad_to(acc, n);
+};
+
+// tui_imax — the larger of a and b.
+defn tui_imax(a: Int, b: Int) [true][term >= a && term >= b] -> Int {
+    when a >= b { term a; };
+    term b;
+};
+
+// tui_pane_rows — the transcript pane height for a `rows`-tall terminal,
+// floored so the frame builders always have at least one transcript row.
+defn tui_pane_rows(rows: Int) [rows > 0][term >= rows] -> Int {
+    term tui_imax(rows, TUI_MIN_ROWS);
+};
+
+// tui_clamp_scroll — `v` clamped to [0, max]. The post bounds the scroll
+// offset, which is what makes the window's slice arithmetic provable.
+defn tui_clamp_scroll(v: Int, max: Int) [max >= 0][term >= 0 && term <= max] -> Int {
+    when v < 0 { term 0; };
+    when v > max { term max; };
+    term v;
+};
+
+// tui_truncate — `s` capped to `cols` bytes. The only place a line is clipped;
+// wrapping keeps display lines within `cols`, the status line is capped here.
+defn tui_truncate(s: String, cols: Int) [cols >= 0][term::Length <= cols] -> String {
+    when s::Length <= cols { term s; };
+    term s[0:cols];
+};
+
+// tui_ok_word — the display word for a tool result's `ok`.
+defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
+    when ok { term "ok"; };
+    term "error";
+};
+
+// ── the display model (pure) ─────────────────────────────────────────────
+
+// Count wrapped lines without creating Strings. A pending reply is already
+// laid out in its owned builder, including the assistant prefix.
+defn tui_byte_lines(ptr: Int, len: Int, cols: Int) [cols > 0][term >= 1] -> Int {
+    let count: Int = 1;
+    let st: Int = 0;
+    foreach i in 0..len {
+        let b: Int = Load#(ptr + i, 1);
+        when b == 10 {
+            count = count + 1;
+            st = i + 1;
+        };
+        when b != 10 && i - st >= cols {
+            count = count + 1;
+            st = i;
+        };
+    };
+    term count;
+};
+
+defn tui_block_lines(s: String, cols: Int) [cols > 0][term >= 1] -> Int {
+    term tui_byte_lines(((s as Data) as Int) + 8, s::Length, cols);
+};
+
+defn tui_line_slice(buf: ByteBuf, start: Int, end: Int)
+    [true][term::Length >= 0] -> String
+{
+    when start < 0 || end < start || end > buf.len { term ""; };
+    term buf_slice_string(buf, start, end - start);
+};
+
+// Materialize only the requested lines. The buffer is borrowed for this call;
+// the returned lines own their bytes and can outlive it.
+defn tui_wrap_slice(buf: ByteBuf, cols: Int, skip: Int, take: Int, acc: List<String>)
+    [cols > 0 && skip >= 0 && take >= 0]
+    [term.Count#() >= acc.Count#() && term.Count#() <= acc.Count#() + take]
+    -> List<String>
+{
+    let kept: List<String> = acc;
+    let idx: Int = 0;
+    let st: Int = 0;
+    foreach i in 0..buf.len {
+        let b: Int = Load#(buf.ptr + i, 1);
+        when b == 10 || i - st >= cols {
+            when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, i); };
+            idx = idx + 1;
+            st = i;
+            when b == 10 { st = i + 1; };
+        };
+    };
+    when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, buf.len); };
+    term kept;
+};
+
+// tui_total_lines_at — total display lines of `blocks[i..n)`.
+defn tui_total_lines_at(blocks: List<String>, i: Int, cols: Int, acc: Int)
+    [i >= 0 && acc >= 0 && cols > 0][term >= acc]
+    -> Int
+{
+    when i >= blocks.Count#() { term acc; };
+    term tui_total_lines_at(blocks, i + 1, cols, acc + tui_block_lines(blocks[i], cols));
+};
+
+// tui_window_from — append the display lines of `blocks[i..n)` whose global
+// index is in [start, start+pane). `idx` is the global index of block `i`'s
+// first line. Blocks entirely below the window are counted but not wrapped.
+defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
+                     start: Int, pane: Int, acc: List<String>)
+    [i >= 0 && cols > 0 && idx >= 0 && start >= 0 && pane >= 0]
+    [term.Count#() >= acc.Count#() && term.Count#() <= pane]
+    -> List<String>
+{
+    when i >= blocks.Count#() { term acc; };
+    when acc.Count#() >= pane { term acc; };
+    let bc: Int = tui_block_lines(blocks[i], cols);
+    let next: Int = idx + bc;
+    let kept: List<String> = acc;
+    when next > start {
+        let skip: Int = tui_imax(start - idx, 0);
+        let block: String = blocks[i];
+        let n: Int = block::Length;
+        let view: ByteBuf = ByteBuf { ptr: ((block as Data) as Int) + 8, len: n, cap: n };
+        kept = tui_wrap_slice(view, cols, skip, pane - acc.Count#(), kept);
+    };
+    term tui_window_from(blocks, i + 1, cols, next, start, pane, kept);
+};
+
+// tui_window — the `rows - 1` display lines a frame shows. A short transcript
+// is top-aligned and padded; a long one is a window `scroll` lines up from the
+// newest line, clamped so it never runs past either end. The long path wraps
+// only the visible window (issue #66) so a frame's transient allocation is
+// O(pane), not O(transcript): the whole transcript is counted, but only the
+// blocks that intersect the window are materialized.
+defn tui_window(st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0]
+    [term.Count#() == rows - 1]
+    -> List<String>
+{
+    let pane: Int = rows - 1;
+    let base: Int = tui_total_lines_at(st.blocks, 0, cols, 0);
+    let total: Int = base;
+    let pending: StringBuilder = st.pending;
+    when pending.used > 0 {
+        total = base + tui_byte_lines(pending.ptr, pending.used, cols);
+    };
+    let max_scroll: Int = tui_imax(total - pane, 0);
+    let end: Int = total - tui_clamp_scroll(st.scroll, max_scroll);
+    let start: Int = tui_imax(end - pane, 0);
+    let win: List<String> = tui_window_from(st.blocks, 0, cols, 0, start, pane, []);
+    when pending.used > 0 && win.Count#() < pane {
+        let view: ByteBuf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
+        win = tui_wrap_slice(view, cols, tui_imax(start - base, 0), pane - win.Count#(), win);
+    };
+    term tui_pad_to(win, pane);
+};
+
+// tui_status_line — the bottom line: status, model, step and token counters,
+// session id, then the live input buffer when one is being typed. Capped to
+// `cols`.
+defn tui_status_line(st: TuiState, cols: Int)
+    [cols > 0][term::Length <= cols]
+    -> String
+{
+    let base: String = "[" + st.status + "] model=" + st.model
+        + " steps=" + (st.steps as String)
+        + " in=" + (st.tokens_in as String) + " out=" + (st.tokens_out as String)
+        + " session=" + st.session;
+    let full: String = base;
+    when st.input::Length > 0 {
+        full = base + " | > " + st.input;
+    };
+    term tui_truncate(full, cols);
+};
+
+// ── on transient allocation (issue #66) ──────────────────────────────────
+//
+// The frame builders allocate a `List<String>` plus a String per display line
+// every frame. The fix for #66 is allocation-side: `tui_wrap_slice`
+// takes one substring per display line (not per byte) and `tui_window`
+// materializes only the visible pane, so a frame's transient footprint is
+// O(rows); the request/session JSON quotes write one sized buffer instead of a
+// substring per codepoint; and every `std/string_builder.bv` builder on the
+// model-call path frees its `Malloc#` buffer. The collection arena
+// (`std/coll_arena.bv`) was measured and does not help here — it only
+// intercepts `coll_alloc`, while the leaks are String/runtime allocations that
+// the escape barrier leaves untracked — so the harness does not use it.
+//
+// ── the frame builders (pure) ────────────────────────────────────────────
+
+// Assemble the pane in one builder. Raw tty mode requires CR LF to move
+// down and return to column zero; plain output keeps its existing LF.
+defn tui_frame_lines(xs: List<String>, sb: StringBuilder, ending: String)
+    [true][term.used >= sb.used]
+    -> StringBuilder
+{
+    let frame: StringBuilder = sb;
+    foreach i in 0..xs.Count#() {
+        frame = append_str(append_str(frame, xs[i]), ending);
+    };
+    term frame;
+};
+
+// render_frame — the full-screen ANSI frame: clear, then the transcript window
+// (each line erased to the right margin), then the status line in bold. A pure
+// function of `(st, cols, rows)`; the exact bytes a terminal receives.
+defn render_frame(st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0]
+    [term::Length >= 0]
+    -> String
+{
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    let sb: StringBuilder = tui_frame_lines(win, append_str(new_builder(), clear_screen()), erase_to_end() + "\r\n");
+    let status: StringBuilder = append_str(append_str(sb, bold()), tui_status_line(st, cols));
+    term into_string(append_str(append_str(status, reset()), "\r\n"));
+};
+
+// render_frame_plain — the degraded, non-tty frame: the same transcript window
+// and status line as plain text, with no escape sequences. This is what a
+// pipe, a test, or CI sees.
+defn render_frame_plain(st: TuiState, cols: Int, rows: Int)
+    [cols > 0 && rows > 0]
+    [term::Length >= 0]
+    -> String
+{
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    let sb: StringBuilder = tui_frame_lines(win, new_builder(), "\n");
+    term into_string(append_str(sb, tui_status_line(st, cols)));
+};
+
+// ── event -> state (the pure half of the live path) ──────────────────────
+
+// tui_flush — settle the in-progress assistant text into a completed block.
+// Idempotent: a second call with nothing pending does nothing. No contract: the
+// only effect is a state write the prover cannot observe (protocol.bv's
+// `emit_event` is the same shape). A free function cannot name `TuiState`'s
+// fields bare in a postcondition — that is an `obj`-method affordance.
+defn tui_flush(st: TuiState) -> Void {
+    when st.pending.used > 0 {
+        let block: String = into_string(st.pending);
+        st.set_pending(tui_no_pending());
+        st.set_blocks(tui_push_str(st.blocks, block));
+        keep block;
+    };
+    term;
+};
+
+// tui_user — record the user's message as a transcript block.
+defn tui_user(st: TuiState, text: String) -> Void {
+    st.set_blocks(tui_push_str(st.blocks, "[user] " + text));
+    when st.pending.used > 0 {
+        builder_free(st.pending);
+        st.set_pending(tui_no_pending());
+    };
+    term;
+};
+
+// tui_on_delta — accumulate a streamed assistant fragment and mark the turn
+// streaming. This is the live path: each `AssistantDelta` grows `pending`.
+defn tui_on_delta(st: TuiState, text: String) -> Void {
+    when text::Length > 0 {
+        let sb: StringBuilder = st.pending;
+        when sb.used == 0 {
+            sb = append_str(new_builder(), TUI_ASSISTANT_PREFIX);
+        };
+        st.set_pending(append_str(sb, text));
+    };
+    st.set_status("streaming");
+    term;
+};
+
+// tui_on_tool_call — settle the assistant prose, then record the call.
+defn tui_on_tool_call(st: TuiState, name: String, args: String) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[tool] " + name + " " + args));
+    term;
+};
+
+// tui_on_tool_result — record a tool result (ok or error) inline.
+defn tui_on_tool_result(st: TuiState, ok: Bool, body: String) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[result " + tui_ok_word(ok) + "] " + body));
+    term;
+};
+
+// tui_on_turn_end — settle the turn: the transcript gains a turn_end block and
+// the status returns to idle with the settled token totals.
+defn tui_on_turn_end(st: TuiState, reason: String, tin: Int, tout: Int) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[turn_end] " + reason
+        + " in=" + (tin as String) + " out=" + (tout as String)));
+    st.set_status("idle");
+    st.set_tokens(tin, tout);
+    term;
+};
+
+// tui_on_error — record a protocol error and mark the status error.
+defn tui_on_error(st: TuiState, msg: String) -> Void {
+    tui_flush(st);
+    st.set_blocks(tui_push_str(st.blocks, "[error] " + msg));
+    st.set_status("error");
+    term;
+};
+
+// tui_apply_event — project one protocol event onto the display state. The
+// single mapping from the wire events to the transcript.
+defn tui_apply_event(st: TuiState, e: Event) -> Void {
+    match e {
+        AssistantDelta(t) => tui_on_delta(st, t),
+        ToolCall(id, name, args) => tui_on_tool_call(st, name, args),
+        ToolResult(id, ok, body) => tui_on_tool_result(st, ok, body),
+        TurnEnd(reason, tin, tout) => tui_on_turn_end(st, reason, tin, tout),
+        ErrorEvent(msg) => tui_on_error(st, msg),
+    };
+    term;
+};
+
+// tui_apply_events — apply a step's events in order.
+defn tui_apply_events(st: TuiState, evs: List<Event>) -> Void {
+    foreach i in 0..evs.Count#() {
+        tui_apply_event(st, evs[i]);
+    };
+    term;
+};
+
+// ── scroll (pure) ────────────────────────────────────────────────────────
+
+// tui_scroll_up — scroll the transcript one line up (toward older lines).
+defn tui_scroll_up(st: TuiState) -> Void {
+    st.set_scroll(st.scroll + 1);
+    term;
+};
+
+// tui_scroll_down — scroll one line down (toward the newest line), never past
+// the bottom.
+defn tui_scroll_down(st: TuiState) -> Void {
+    st.set_scroll(tui_imax(st.scroll - 1, 0));
+    term;
+};
+
+// tui_draw — print one frame: the full-screen ANSI frame on a tty, the plain
+// frame otherwise. The only effect is a stdout write, so the post is vacuous;
+// the pre is `render_frame`'s, restated so the caller proves it.
+defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
+    [cols > 0 && rows > 0]
+    [true]
+    -> Void
+{
+    when ansi {
+        print!(render_frame(st, cols, rows));
+        let _f: Int = flush();
+        term;
+    };
+    print!(render_frame_plain(st, cols, rows));
+    let _f: Int = flush();
+    term;
+};

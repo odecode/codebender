@@ -764,6 +764,7 @@ defn fail_turn(st: TurnState, msg: String)
 {
     let _c: Int = stream_call_close(st.call);
     st.set_call(StreamCall.Idle);
+    st.set_request("");
     let e1: List<Event> = emit(st, one_event(Event.ErrorEvent(msg)));
     let e2: List<Event> = emit(st, one_event(Event.TurnEnd("error", st.tokens_in, st.tokens_out)));
     st.set_done(true);
@@ -815,6 +816,7 @@ defn settle_step(st: TurnState)
     };
     let _c: Int = stream_call_close(st.call);
     st.set_call(StreamCall.Idle);
+    st.set_request("");
     st.set_tokens(st.tokens_in + reply.usage_in, st.tokens_out + reply.usage_out);
     let calls: List<ToolCall> = to_session_calls(reply.calls, 0, []);
     let am: Message = assistant_calls(reply.text, calls);
@@ -895,7 +897,7 @@ defn stream_step(st: TurnState)
         let tjson: String = st.cfg.tools_json;
         let request: String = build_stream_request(st.cfg.api_model, mjson, tjson);
         let opened: Result<StreamCall, String> =
-            stream_call_open(st.src, st.model_calls, st.cfg.api_model, mjson, tjson);
+            stream_call_open(st.src, st.model_calls, request);
         when is_err(opened) {
             term fail_turn(st, unwrap_err(opened));
         };

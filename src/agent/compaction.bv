@@ -54,7 +54,7 @@
 //
 // Verified on the pinned toolchain: tests/tier1/compaction.bv (+ .golden).
 
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str, into_string } from "std/string_builder.bv";
 import "./session.bv";
 import "./model_table.bv";
 
@@ -302,18 +302,18 @@ defn comp_render_message(m: Message, level: Int) [level >= 0][term::Length >= 0]
 };
 
 // comp_render_at — render `ms[i..n)` at `level`, accumulating into `acc`.
-defn comp_render_at(ms: List<Message>, i: Int, level: Int, acc: String)
+defn comp_render_at(ms: List<Message>, i: Int, level: Int, acc: StringBuilder)
     [i >= 0 && level >= 0]
-    [term::Length >= acc::Length]
-    -> String
+    [term.used >= acc.used]
+    -> StringBuilder
 {
     when i >= ms.Count#() { term acc; };
-    term comp_render_at(ms, i + 1, level, acc + comp_render_message(ms[i], level));
+    term comp_render_at(ms, i + 1, level, append_str(acc, comp_render_message(ms[i], level)));
 };
 
 // render_transcript — a text rendering of `ms` at `level`, for the summarizer.
 defn render_transcript(ms: List<Message>, level: Int) [level >= 0][term::Length >= 0] -> String {
-    term comp_render_at(ms, 0, level, "");
+    term into_string(comp_render_at(ms, 0, level, new_builder()));
 };
 
 // ── the summarizer request ───────────────────────────────────────────────
@@ -340,9 +340,9 @@ defn summary_prompt(summarize: List<Message>, prev_summary: String, level: Int)
         sb = append_str(sb, "\n[/previous summary]\n");
     };
     sb = append_str(sb, "\n[transcript to summarize]\n");
-    sb = append_str(sb, render_transcript(summarize, level));
+    sb = comp_render_at(summarize, 0, level, sb);
     sb = append_str(sb, "[/transcript]\n");
-    term builder_string(sb);
+    term into_string(sb);
 };
 
 // ── the plan (pure data) ─────────────────────────────────────────────────

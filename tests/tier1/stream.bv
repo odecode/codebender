@@ -28,6 +28,7 @@ import "std/net/sse.bv";
 import "std/json.bv";
 import "std/result.bv";
 import "../../src/model/stream.bv";
+import { delta_content } from "../../src/model/stream_delta.bv";
 
 // ── Canned-stream builders ───────────────────────────────────────────────
 //
@@ -118,6 +119,40 @@ test text_reconstructs_byte_for_byte {
     let rep: ChatReply = unwrap(assemble(body));
     expect rep.text == "Hello, world!";
     expect rep.tool_calls.Count#() == 0;
+};
+
+defn provider_text_payload() [true][term::Length > 0] -> String {
+    term "{ \"created\" : 123, \"choices\" : [{\"finish_reason\":null, "
+        + "\"delta\":{\"role\":\"assistant\",\"content\":\"é\\n\\uD83D\\uDE00\"},\"index\":0}],"
+        + "\"usage\":null,\"object\":\"chat.completion.chunk\"}";
+};
+
+test content_delta_fast_path_preserves_provider_shape_and_escapes {
+    let payload: String = provider_text_payload();
+    let expected: String = "é\n😀";
+    expect delta_content(payload) == expected;
+    let a: ChatAssembler = asm_new();
+    let events: List<Event> = unwrap(asm_feed(a, payload));
+    expect events.Count#() == 1;
+    expect evt_text(events[0]) == expected;
+    expect asm_text(a) == expected;
+    let _c: Int = asm_close(a);
+};
+
+test content_delta_fast_path_defers_semantic_siblings_and_invalid_input {
+    let a: ChatAssembler = asm_new();
+    let root: String = mk_text("ok");
+    let with_usage: String = root[0:(root::Length - 1)]
+        + ",\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}";
+    expect delta_content(with_usage) == "";
+    expect is_ok(asm_feed(a, with_usage));
+    expect a.usage_in == 7;
+    expect a.usage_out == 3;
+    expect is_err(asm_feed(a, root + " garbage"));
+    expect is_err(asm_feed(a, root[0:(root::Length - 1)] + ",\"created\":01}"));
+    expect is_err(asm_feed(a, root[0:(root::Length - 1)] + ",\"id\":\"\\q\"}"));
+    expect asm_text(a) == "ok";
+    let _c: Int = asm_close(a);
 };
 
 // 2: arguments split across deltas reassemble to the same bytes, and parse.
@@ -254,6 +289,9 @@ node main [beginprogram][true] {
     println!("text=[" + rep.text + "] calls=" + (rep.tool_calls.Count#() as String)
         + " in=" + (rep.usage_in as String) + " out=" + (rep.usage_out as String)
         + " done=" + (asm_is_done(a) as String));
+
+    let provider_reply: ChatReply = unwrap(assemble(mk_sse(provider_text_payload())));
+    println!("escaped_provider_text_ok=" + ((provider_reply.text == "é\n😀") as String));
 
     // 2 + 3: interleaved, index-keyed tool calls reassemble.
     println!("== tools ==");
