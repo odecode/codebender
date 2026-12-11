@@ -31,8 +31,9 @@
 // Verified on the pinned toolchain: see tests/tier1/audit.bv.
 
 import "./bounded.bv";
-import { json_quote_into } from "./protocol.bv";
-import { StringBuilder, new_builder, append_str, builder_free } from "std/string_builder.bv";
+import { ByteBuf } from "std/net/bytes.bv";
+import { write_json_string, write_json_bytes, qq_nonneg } from "./protocol.bv";
+import { StringBuilder, new_builder, append_str_in_place, append_bytes_in_place, builder_free } from "std/string_builder.bv";
 import { fs_open, fs_write, fs_close } from "std/os/fs.bv";
 import { to_c_string } from "std/string_c.bv";
 import { now_ns } from "std/os/time.bv";
@@ -60,26 +61,29 @@ defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
     term "false";
 };
 
-// audit_write_record — consume a complete record, including its newline.
-defn audit_write_record(path: String, record: StringBuilder)
+// Append a complete record while the caller owns the buffer.
+defn audit_write_borrowed(path: String, record: StringBuilder)
     [path != ""][term == true || term == false] -> Bool {
     let cpath: Int = to_c_string(path);
     let fd: Int = fs_open(cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
     Free#(cpath as Ptr);
-    when fd < 0 {
-        builder_free(record);
-        term false;
-    };
+    when fd < 0 { term false; };
     let written: Int = audit_write_all(fd, record.ptr, record.used, 0);
     fs_close(fd);
-    builder_free(record);
     term written >= 0;
+};
+
+defn audit_write_record(path: String, record: StringBuilder)
+    [path != ""][term == true || term == false] -> Bool {
+    let ok: Bool = audit_write_borrowed(path, record);
+    builder_free(record);
+    term ok;
 };
 
 // audit_append — append a record already encoded as JSON.
 export defn audit_append(path: String, line: String)
     [path != ""][term == true || term == false] -> Bool {
-    term audit_write_record(path, append_str(append_str(new_builder(), line), "\n"));
+    term audit_write_record(path, append_str_in_place(append_str_in_place(new_builder(), line), "\n"));
 };
 
 // tool_status — the audit status for an outcome: a timed-out command is
@@ -98,25 +102,25 @@ export defn tool_status(o: ExecOutcome) [true][term::Length >= 0] -> String {
 // intermediate strings. Keep the newline in the same append as the record.
 defn call_line(tool: String, args: String, t_ns: Int)
     [true][term.used > 0] -> StringBuilder {
-    let sb: StringBuilder = append_str(new_builder(), "{\"kind\":\"tool_call\",\"name\":");
-    sb = json_quote_into(sb, tool);
-    sb = json_quote_into(append_str(sb, ",\"args\":"), args);
-    sb = append_str(append_str(sb, ",\"t_ns\":"), t_ns as String);
-    term append_str(sb, "}\n");
+    let sb: StringBuilder = append_str_in_place(new_builder(), "{\"kind\":\"tool_call\",\"name\":");
+    sb = write_json_string(sb, tool);
+    sb = write_json_string(append_str_in_place(sb, ",\"args\":"), args);
+    sb = append_str_in_place(append_str_in_place(sb, ",\"t_ns\":"), t_ns as String);
+    term append_str_in_place(sb, "}\n");
 };
 
 defn result_line(tool: String, status: String, exit_code: Int, duration_ms: Int,
                  timed_out: Bool, truncated: Bool, captured: String)
     [true][term.used > 0] -> StringBuilder {
-    let sb: StringBuilder = append_str(new_builder(), "{\"kind\":\"tool_result\",\"name\":");
-    sb = json_quote_into(sb, tool);
-    sb = json_quote_into(append_str(sb, ",\"status\":"), status);
-    sb = append_str(sb, ",\"exit_code\":" + (exit_code as String)
+    let sb: StringBuilder = append_str_in_place(new_builder(), "{\"kind\":\"tool_result\",\"name\":");
+    sb = write_json_string(sb, tool);
+    sb = write_json_string(append_str_in_place(sb, ",\"status\":"), status);
+    sb = append_str_in_place(sb, ",\"exit_code\":" + (exit_code as String)
         + ",\"duration_ms\":" + (duration_ms as String)
         + ",\"timed_out\":" + bool_str(timed_out)
         + ",\"truncated\":" + bool_str(truncated) + ",\"captured\":");
-    sb = json_quote_into(sb, captured);
-    term append_str(sb, "}\n");
+    sb = write_json_string(sb, captured);
+    term append_str_in_place(sb, "}\n");
 };
 
 // record_tool_call — append the call (tool name + verbatim args) before it runs.
@@ -164,11 +168,31 @@ export defn record_tool_run(path: String, tool: String, ok: Bool, text: String, 
 // model_line — a complete model exchange, with its bodies escaped verbatim.
 defn model_line(model: String, request: String, response: String)
     [true][term.used > 0] -> StringBuilder {
-    let sb: StringBuilder = append_str(new_builder(), "{\"kind\":\"model_call\",\"model\":");
-    sb = json_quote_into(sb, model);
-    sb = json_quote_into(append_str(sb, ",\"request\":"), request);
-    sb = json_quote_into(append_str(sb, ",\"response\":"), response);
-    term append_str(sb, "}\n");
+    let wire = wire_exchange(string_view(request), string_view(response));
+    let record = model_exchange(model, wire);
+    builder_free(wire);
+    term record;
+};
+
+defn string_view(s: String) [true][term.len == s::Length] -> ByteBuf {
+    term ByteBuf { ptr: ((s as Data) as Int) + 8, len: s::Length, cap: s::Length };
+};
+
+// Both logs carry identical escaped fields. Copy the completed wire object
+// after its opening brace into the audit object, which has two extra fields.
+defn model_exchange(model: String, wire: StringBuilder)
+    [wire.used > 0][term.used > 0] -> StringBuilder {
+    let prefix = append_str_in_place(new_builder(), "{\"kind\":\"model_call\",\"model\":");
+    let dst = append_str_in_place(write_json_string(prefix, model), ",");
+    term append_bytes_in_place(dst, wire.ptr + 1, qq_nonneg(wire.used - 1), qq_nonneg(wire.chars - 1));
+};
+
+defn wire_exchange(request: ByteBuf, response: ByteBuf)
+    [true][term.used > 0] -> StringBuilder {
+    let prefix = append_str_in_place(new_builder(), "{\"request\":");
+    let sb = write_json_bytes(prefix, request.ptr, qq_nonneg(request.len));
+    sb = write_json_bytes(append_str_in_place(sb, ",\"response\":"), response.ptr, qq_nonneg(response.len));
+    term append_str_in_place(sb, "}\n");
 };
 
 // record_model_call — append one verbatim model exchange (the request body and

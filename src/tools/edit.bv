@@ -23,7 +23,7 @@
 // std/result.bv (error values) and std/string_builder.bv (linear assembly).
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
-import { StringBuilder, new_builder, append_str, into_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str_in_place, into_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 
 // ── cascade depth ────────────────────────────────────────────────────────
@@ -333,12 +333,12 @@ defn not_found_message(content: String, req: EditRequest) [true][term::Length >=
     let lines: List<String> = split_lines_plain(content);
     let top: List<Int> = top_lines(lines, needle, MAX_CANDIDATES);
     let sb = new_builder();
-    sb = append_str(sb, "not found: old_string does not appear in " + req.path);
+    sb = append_str_in_place(sb, "not found: old_string does not appear in " + req.path);
     when top.Count#() == 0 {
-        sb = append_str(sb, "\nnearest regions: none found");
+        sb = append_str_in_place(sb, "\nnearest regions: none found");
         term into_string(sb);
     };
-    sb = append_str(sb, "\nnearest regions:");
+    sb = append_str_in_place(sb, "\nnearest regions:");
     term nearest_lines_loop(lines, top, sb, 0);
 };
 
@@ -348,7 +348,7 @@ defn nearest_lines_loop(lines: List<String>, top: List<Int>, sb: StringBuilder, 
     when i >= top.Count#() { term into_string(sb); };
     let li: Int = top[i];
     let snippet: String = truncate_visible(normalize_line(lines[li]), SNIPPET_MAX);
-    sb = append_str(sb, "\n  line " + ((li + 1) as String) + ": " + snippet);
+    sb = append_str_in_place(sb, "\n  line " + ((li + 1) as String) + ": " + snippet);
     term nearest_lines_loop(lines, top, sb, i + 1);
 };
 
@@ -358,9 +358,9 @@ defn non_unique_message(content: String, req: EditRequest, offs: List<Int>)
 {
     let n: Int = offs.Count#();
     let sb = new_builder();
-    sb = append_str(sb, "conflict: old_string matches " + (n as String) + " times in " + req.path
+    sb = append_str_in_place(sb, "conflict: old_string matches " + (n as String) + " times in " + req.path
         + "; pass replace_all=true or add more surrounding context");
-    sb = append_str(sb, "\ncandidates:");
+    sb = append_str_in_place(sb, "\ncandidates:");
     term non_unique_loop(content, offs, n, sb, 0);
 };
 
@@ -369,12 +369,12 @@ defn non_unique_loop(content: String, offs: List<Int>, n: Int, sb: StringBuilder
 {
     when i >= n { term into_string(sb); };
     when i >= MAX_CANDIDATES {
-        sb = append_str(sb, "\n  ... (" + ((n - MAX_CANDIDATES) as String) + " more)");
+        sb = append_str_in_place(sb, "\n  ... (" + ((n - MAX_CANDIDATES) as String) + " more)");
         term into_string(sb);
     };
     let off: Int = offs[i];
     let snippet: String = truncate_visible(normalize_line(line_at(content, off)), SNIPPET_MAX);
-    sb = append_str(sb, "\n  line " + (line_number_of(content, off) as String) + ": " + snippet);
+    sb = append_str_in_place(sb, "\n  line " + (line_number_of(content, off) as String) + ": " + snippet);
     term non_unique_loop(content, offs, n, sb, i + 1);
 };
 
@@ -407,11 +407,11 @@ defn apply_mapped_loop(content: String, starts: List<Int>, ends: List<Int>, new:
     -> String
 {
     when i >= starts.Count#() {
-        sb = append_str(sb, content[prev:content::Length]);
+        sb = append_str_in_place(sb, content[prev:content::Length]);
         term into_string(sb);
     };
-    sb = append_str(sb, content[prev:starts[i]]);
-    sb = append_str(sb, new);
+    sb = append_str_in_place(sb, content[prev:starts[i]]);
+    sb = append_str_in_place(sb, new);
     term apply_mapped_loop(content, starts, ends, new, sb, ends[i], i + 1);
 };
 
@@ -442,13 +442,13 @@ defn to_lf_loop(s: String, sb: StringBuilder, i: Int) [true][term::Length >= 0] 
     let b: Int = byte_at(s, i);
     when b == 13 {
         when i + 1 < s::Length && byte_at(s, i + 1) == 10 {
-            sb = append_str(sb, "\n");
+            sb = append_str_in_place(sb, "\n");
             term to_lf_loop(s, sb, i + 2);
         };
-        sb = append_str(sb, "\n");
+        sb = append_str_in_place(sb, "\n");
         term to_lf_loop(s, sb, i + 1);
     };
-    sb = append_str(sb, s[i:i + 1]);
+    sb = append_str_in_place(sb, s[i:i + 1]);
     term to_lf_loop(s, sb, i + 1);
 };
 
@@ -460,10 +460,10 @@ defn crlf_from_lf(s: String) [true][term::Length >= 0] -> String {
 defn crlf_from_lf_loop(s: String, sb: StringBuilder, i: Int) [true][term::Length >= 0] -> String {
     when i >= s::Length { term into_string(sb); };
     when byte_at(s, i) == 10 {
-        sb = append_str(sb, "\r\n");
+        sb = append_str_in_place(sb, "\r\n");
         term crlf_from_lf_loop(s, sb, i + 1);
     };
-    sb = append_str(sb, s[i:i + 1]);
+    sb = append_str_in_place(sb, s[i:i + 1]);
     term crlf_from_lf_loop(s, sb, i + 1);
 };
 
@@ -487,14 +487,14 @@ defn canonicalize(content: String) [true][term.text::Length >= 0] -> CanonText {
     foreach cursor in 0..content::Length {
         when byte_at(content, cursor) == 10 {
             lines <- CanonLine { orig_start: line_start, canon_start: sb.used };
-            sb = append_str(sb, strip_trailing_ws(content[line_start:cursor]));
-            sb = append_str(sb, "\n");
+            sb = append_str_in_place(sb, strip_trailing_ws(content[line_start:cursor]));
+            sb = append_str_in_place(sb, "\n");
             line_start = cursor + 1;
         };
     };
     when line_start < content::Length {
         lines <- CanonLine { orig_start: line_start, canon_start: sb.used };
-        sb = append_str(sb, strip_trailing_ws(content[line_start:content::Length]));
+        sb = append_str_in_place(sb, strip_trailing_ws(content[line_start:content::Length]));
     };
     term CanonText { text: into_string(sb), lines: lines };
 };

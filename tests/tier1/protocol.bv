@@ -8,6 +8,15 @@ import "../../src/agent/protocol.bv";
 let done: Bool = false;
 
 node main [done == false][done == true] {
+    let input = "雪\0\n\t\"\\😀";
+    let prefix = append_str_in_place(new_builder(), "prefix:");
+    let quoted = json_quote_into(prefix, input);
+    let expected = "prefix:" + json_quote(input);
+    when prefix.used != 7 || quoted.used != expected::Length || quoted.chars != CharCount#(expected) {
+        endprogram 1;
+    };
+    when ev_finish(quoted) != expected { endprogram 1; };
+
     emit_event(AssistantDelta("He said \"hi\"\n\ttab\\slash café ☃ 🚀"));
     emit_event(ToolCall("call_1", "read", "{\"path\":\"src/codebender.bv\"}"));
     emit_event(ToolResult("call_1", true, "line1\nline2 \"quoted\""));

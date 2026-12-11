@@ -61,7 +61,7 @@ import "std/os/poll.bv";
 import { now_ns } from "std/os/time.bv";
 import "std/result.bv";
 import "std/json.bv";
-import { StringBuilder, new_builder, append_str, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str_in_place, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import "./stream.bv";
 import { delta_literal_at } from "./stream_delta.bv";
@@ -403,7 +403,7 @@ defn pump_chunked(h: StreamHandle, piece: String)
     h.set_raw(dc.tail);
     // D3 (#49): the decoded SSE bytes are the verbatim response body.
     when dc.payload::Length > 0 {
-        h.set_raw_body(append_str(h.raw_body, dc.payload));
+        h.set_raw_body(append_str_in_place(h.raw_body, dc.payload));
         let _a: Int = feed_model_bytes(h, dc.payload);
     };
     when h.err::Length > 0 { term -1; };
@@ -426,21 +426,27 @@ defn build_stream_request(model: String, messages_json: String, tools_json: Stri
     [true][term::Length >= model::Length]
     -> String
 {
-    term finish_stream_request(append_str(stream_request_prefix(model), messages_json), tools_json);
+    term finish_stream_request(append_str_in_place(stream_request_prefix(model), messages_json), tools_json);
 };
 
 // Share the envelope with the turn loop, which writes messages directly
 // into the builder as it traverses the transcript.
 defn stream_request_prefix(model: String) [true][term.used > 0] -> StringBuilder {
-    let sb: StringBuilder = append_str(new_builder(), "{\"model\":");
-    term append_str(append_str(sb, json_quote(model)), ",\"messages\":");
+    let sb: StringBuilder = append_str_in_place(new_builder(), "{\"model\":");
+    term append_str_in_place(append_str_in_place(sb, json_quote(model)), ",\"messages\":");
 };
 
 defn finish_stream_request(sb: StringBuilder, tools_json: String)
     [true][term::Length >= 1] -> String
 {
-    let tools: StringBuilder = append_str(append_str(sb, ",\"tools\":"), tools_json);
-    term stream_finish(append_str(tools, ",\"tool_choice\":\"auto\",\"stream\":true}"));
+    term stream_finish(stream_request_suffix(sb, tools_json));
+};
+
+defn stream_request_suffix(sb: StringBuilder, tools_json: String)
+    [true][term.used >= sb.used] -> StringBuilder
+{
+    let tools: StringBuilder = append_str_in_place(append_str_in_place(sb, ",\"tools\":"), tools_json);
+    term append_str_in_place(tools, ",\"tool_choice\":\"auto\",\"stream\":true}");
 };
 
 // ── Head reading ─────────────────────────────────────────────────────────
@@ -482,7 +488,8 @@ defn read_head(s: Socket, acc: String, start: Int, budget_ms: Int)
     let full: ByteBuf = buf.claim(got);
     let piece: String = buf_slice_string(full, 0, got);
     buf_free(full);
-    let next: String = acc + piece;
+    let next: String = piece;
+    when acc::Length > 0 { next = acc + piece; };
     when str_find(next, "\r\n\r\n") >= 0 {
         term SplitHead { ok: true, text: next, msg: "" };
     };
@@ -520,11 +527,20 @@ defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_m
     [deadline_ms > 0][is_ok(term) || is_err(term)]
     -> Result<StreamHandle, String>
 {
+    let n: Int = body::Length;
+    let bytes: ByteBuf = ByteBuf { ptr: ((body as Data) as Int) + 8, len: n, cap: n };
+    term stream_open_bytes_ms(ep, key, bytes, deadline_ms);
+};
+
+defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline_ms: Int)
+    [deadline_ms > 0 && body.len >= 0 && body.len <= body.cap]
+    [is_ok(term) || is_err(term)] -> Result<StreamHandle, String>
+{
     let headers: String = "Content-Type: application/json\r\nAccept: text/event-stream";
     when key::Length > 0 {
         headers = headers + "\r\nAuthorization: Bearer " + key;
     };
-    let request: GrowBuf = http_request("POST", ep.path, ep.host_header, headers, body);
+    let request: GrowBuf = http_request_bytes("POST", ep.path, ep.host_header, headers, body);
     let addr_r: Result<Int, String> = host_ipv4(ep.connect_host);
     when is_err(addr_r) {
         grow_free(request);
@@ -616,7 +632,7 @@ defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_m
     };
     when !chunked {
         // D3 (#49): body bytes that rode the head read are part of the response.
-        h.set_raw_body(append_str(h.raw_body, leftover));
+        h.set_raw_body(append_str_in_place(h.raw_body, leftover));
         let _a: Int = feed_model_bytes(h, leftover);
     };
     when h.err::Length > 0 {
@@ -695,7 +711,7 @@ defn stream_next(h: StreamHandle) -> StreamStep {
 
     when !h.chunked {
         // D3 (#49): every decoded body byte is retained verbatim.
-        h.set_raw_body(append_str(h.raw_body, piece));
+        h.set_raw_body(append_str_in_place(h.raw_body, piece));
         let _a: Int = feed_model_bytes(h, piece);
         when h.err::Length > 0 { term StreamStep.Error(h.err); };
         when h.remaining >= 0 {

@@ -50,7 +50,7 @@ import "std/json.bv";
 import "std/result.bv";
 import "std/os/fs.bv";
 import "std/string_c.bv";
-import { StringBuilder, new_builder, append_str, builder_string: builder_to_string } from "std/string_builder.bv";
+import { StringBuilder, new_builder, append_str_in_place, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./protocol.bv";
 
 // ── Data model (DESIGN.md §5) ────────────────────────────────────────────
@@ -155,17 +155,17 @@ defn sess_tool_calls_json_at(calls: List<ToolCall>, i: Int, sb: StringBuilder)
     -> StringBuilder
 {
     when i >= calls.Count#() {
-        term append_str(sb, "]");
+        term append_str_in_place(sb, "]");
     };
     let acc: StringBuilder = sb;
     when i > 0 {
-        acc = append_str(acc, ",");
+        acc = append_str_in_place(acc, ",");
     };
     let c: ToolCall = calls[i];
-    let s1: StringBuilder = json_quote_into(append_str(acc, "{\"id\":"), c.id);
-    let s2: StringBuilder = json_quote_into(append_str(s1, ",\"name\":"), c.name);
-    let s3: StringBuilder = append_str(append_str(s2, ",\"args\":"), c.args);
-    term sess_tool_calls_json_at(calls, i + 1, append_str(s3, "}"));
+    let s1: StringBuilder = write_json_string(append_str_in_place(acc, "{\"id\":"), c.id);
+    let s2: StringBuilder = write_json_string(append_str_in_place(s1, ",\"name\":"), c.name);
+    let s3: StringBuilder = append_str_in_place(append_str_in_place(s2, ",\"args\":"), c.args);
+    term sess_tool_calls_json_at(calls, i + 1, append_str_in_place(s3, "}"));
 };
 
 // sess_finish — copy a session builder into an owned String and release the
@@ -178,23 +178,23 @@ defn sess_finish(sb: StringBuilder) [true][term::Length >= 0] -> String {
 
 // sess_tool_calls_json — the `tool_calls` array for a message (`[]` when empty).
 defn sess_tool_calls_json(calls: List<ToolCall>) [true][term::Length >= 2] -> String {
-    term sess_finish(sess_tool_calls_json_at(calls, 0, append_str(new_builder(), "[")));
+    term sess_finish(sess_tool_calls_json_at(calls, 0, append_str_in_place(new_builder(), "[")));
 };
 
 // message_line — one message as a single JSON object, no trailing newline.
 // The role-specific field is included so the shape is stable per role. Built
 // in ONE builder (issue #70); every string field is escaped straight into it.
 defn message_line(m: Message) [true][term::Length >= 2] -> String {
-    let sb: StringBuilder = append_str(new_builder(), "{\"role\":");
-    sb = json_quote_into(sb, sess_role_wire(m.role));
-    sb = json_quote_into(append_str(sb, ",\"text\":"), m.text);
+    let sb: StringBuilder = append_str_in_place(new_builder(), "{\"role\":");
+    sb = write_json_string(sb, sess_role_wire(m.role));
+    sb = write_json_string(append_str_in_place(sb, ",\"text\":"), m.text);
     term match m.role {
-        Role.System => sess_finish(append_str(sb, "}")),
-        Role.User => sess_finish(append_str(sb, "}")),
-        Role.Assistant => sess_finish(append_str(
-            sess_tool_calls_json_at(m.tool_calls, 0, append_str(sb, ",\"tool_calls\":[")), "}")),
-        Role.Tool => sess_finish(append_str(
-            json_quote_into(append_str(sb, ",\"tool_call_id\":"), m.tool_call_id), "}")),
+        Role.System => sess_finish(append_str_in_place(sb, "}")),
+        Role.User => sess_finish(append_str_in_place(sb, "}")),
+        Role.Assistant => sess_finish(append_str_in_place(
+            sess_tool_calls_json_at(m.tool_calls, 0, append_str_in_place(sb, ",\"tool_calls\":[")), "}")),
+        Role.Tool => sess_finish(append_str_in_place(
+            write_json_string(append_str_in_place(sb, ",\"tool_call_id\":"), m.tool_call_id), "}")),
     };
 };
 

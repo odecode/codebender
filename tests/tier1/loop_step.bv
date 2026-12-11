@@ -217,9 +217,21 @@ node main [done == false][done == true] {
     let cfg: TurnConfig = make_turn_config(LS_CWD, LS_MODEL, tools,
         ModelSource.Scripted([text_body]), LS_SESSION, LS_WIRE, default_max_steps());
     let st: TurnState = turn_begin_with_event_history(cfg, [], "Say hello.", false);
+    // Equal-length history replacement must invalidate the encoded prefix.
+    let original = st.messages;
+    let initial = prepare_request(st);
+    when initial.used == 0 { endprogram 1; };
+    let changed: List<Message> = [system_msg("new system"), user_msg("α😀 replacement")];
+    st.set_messages(changed);
+    let rebuilt = builder_to_string(prepare_request(st));
+    when rebuilt != build_stream_request(cfg.api_model, messages_to_openai_json(changed), cfg.tools_json) {
+        endprogram 1;
+    };
+    st.set_messages(original);
     println!("== text steps ==");
     let tr: Trace = ls_drive(st, 0, false, false);
     println!("retained_events=" + (tr.state.events.Count#() as String));
+    when st.request_buffer.ptr != 0 { endprogram 1; };
     println!("incremental=" + ls_bool(tr.incremental));
     println!("text_result: ok=" + ls_bool(tr.state.ok) + " reason=" + tr.state.reason
         + " steps=" + (tr.state.steps as String)

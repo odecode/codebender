@@ -79,7 +79,7 @@
 
 import "std/json.bv";
 import "std/result.bv";
-import { StringBuilder, new_builder, append_str } from "std/string_builder.bv";
+import { StringBuilder, append_str_in_place, builder_free } from "std/string_builder.bv";
 import "./protocol.bv";
 import "./session.bv";
 import "./prompt.bv";
@@ -513,7 +513,7 @@ defn turn_result(msgs: List<Message>, events: List<Event>, steps: Int, calls: In
 // append_wire — append one verbatim {"request":...,"response":...} record to
 // the D3 sidecar. False when the file cannot be appended. The request body
 // grows with the transcript and is re-escaped every turn, so it uses the
-// builder-direct `json_quote_into` (issue #70): the former path built a fresh
+// builder-direct `write_json_string` (issue #70): the former path built a fresh
 // escaped String for each of `request` and `response` (two `Alloc#` + two
 // `briev_bits_to_str` copies of bodies up to several KB), then copied each
 // into the record builder. Escaping straight into the builder removes both
@@ -522,12 +522,7 @@ defn append_wire(path: String, request: String, response: String)
     [path != ""][term == true || term == false]
     -> Bool
 {
-    let sb: StringBuilder = new_builder();
-    sb = append_str(sb, "{\"request\":");
-    sb = json_quote_into(sb, request);
-    sb = append_str(sb, ",\"response\":");
-    sb = json_quote_into(sb, response);
-    term audit_write_record(path, append_str(sb, "}\n"));
+    term audit_write_record(path, wire_exchange(string_view(request), string_view(response)));
 };
 
 // safe_append_message — `append_message` with a total precondition. The loop's
@@ -627,7 +622,12 @@ obj TurnState {
     tokens_out: Int;
     persisted: Bool;
     call: StreamCall;
-    request: String;
+    // The buffer owns the envelope and serialized messages for this turn.
+    // These offsets exclude the closing bracket and tool catalogue.
+    request_buffer: StringBuilder;
+    message_bytes: Int;
+    message_chars: Int;
+    encoded_count: Int;
     phase: Int;
     calls: List<ToolCall>;
     call_index: Int;
@@ -637,12 +637,21 @@ obj TurnState {
     done: Bool;
 
     defn set_call(v: StreamCall) [true][call == v] { call = v; };
-    defn set_request(v: String) [true][request == v] { request = v; };
+    defn cache_request(v: StringBuilder, bytes: Int, chars: Int, count: Int)
+        [true][request_buffer.used == v.used && encoded_count == count] {
+        request_buffer = v;
+        message_bytes = bytes;
+        message_chars = chars;
+        encoded_count = count;
+    };
+    defn set_appended_messages(v: List<Message>) [true][messages.Count#() == v.Count#()] {
+        messages = v;
+    };
     defn set_phase(v: Int) [true][phase == v] { phase = v; };
     defn set_calls(v: List<ToolCall>) [true][calls.Count#() == v.Count#()] { calls = v; };
     defn set_call_index(v: Int) [true][call_index == v] { call_index = v; };
     defn set_events(v: List<Event>) [true][events.Count#() == v.Count#()] { events = v; };
-    defn set_messages(v: List<Message>) [true][messages.Count#() == v.Count#()] { messages = v; };
+    defn set_messages(v: List<Message>) [true][messages.Count#() == v.Count#()] { messages = v; encoded_count = -1; };
     defn set_steps(v: Int) [true][steps == v] { steps = v; };
     defn set_model_calls(v: Int) [true][model_calls == v] { model_calls = v; };
     defn set_summary(v: String) [true][summary == v] { summary = v; };
@@ -742,12 +751,46 @@ defn call_is_idle(c: StreamCall)
     };
 };
 
+defn empty_request_buffer() [true][term.ptr == 0 && term.used == 0] -> StringBuilder {
+    term StringBuilder { ptr: 0, cap: 0, used: 0, chars: 0 };
+};
+
+defn release_request_buffer(st: TurnState) [true] -> Void {
+    when st.request_buffer.ptr != 0 { builder_free(st.request_buffer); };
+    st.cache_request(empty_request_buffer(), 0, 0, -1);
+    term;
+};
+
+// Appending messages preserves the encoded prefix. Replacing the transcript
+// (including compaction) invalidates it. Only the current descriptor owns the
+// backing allocation, including when appending the suffix grows the buffer.
+defn prepare_request(st: TurnState) [true][term.used > 0] -> StringBuilder {
+    let count: Int = st.encoded_count;
+    let body: StringBuilder = st.request_buffer;
+    when count < 0 {
+        when body.ptr != 0 { builder_free(body); };
+        body = append_str_in_place(stream_request_prefix(st.cfg.api_model), "[");
+        count = 0;
+    };
+    when st.encoded_count >= 0 {
+        body.used = st.message_bytes;
+        body.chars = st.message_chars;
+    };
+    let messages: StringBuilder = req_messages_tail(body, st.messages, comp_imax(count, 0));
+    let bytes: Int = messages.used;
+    let chars: Int = messages.chars;
+    let full: StringBuilder = stream_request_suffix(append_str_in_place(messages, "]"), st.cfg.tools_json);
+    st.cache_request(full, bytes, chars, st.messages.Count#());
+    term full;
+};
+
 // finish_turn — settle the turn with `reason` (no error).
 defn finish_turn(st: TurnState, reason: String)
     [true][term.done == true && term.reason == reason
         && term.state.model_calls >= st.model_calls]
     -> TurnStep
 {
+    release_request_buffer(st);
     let evs: List<Event> = emit(st, one_event(Event.TurnEnd(reason, st.tokens_in, st.tokens_out)));
     st.set_done(true);
     st.set_reason(reason);
@@ -764,7 +807,7 @@ defn fail_turn(st: TurnState, msg: String)
 {
     let _c: Int = stream_call_close(st.call);
     st.set_call(StreamCall.Idle);
-    st.set_request("");
+    release_request_buffer(st);
     let e1: List<Event> = emit(st, one_event(Event.ErrorEvent(msg)));
     let e2: List<Event> = emit(st, one_event(Event.TurnEnd("error", st.tokens_in, st.tokens_out)));
     st.set_done(true);
@@ -803,26 +846,33 @@ defn settle_step(st: TurnState)
         term fail_turn(st, unwrap_err(rr));
     };
     let reply: Reply = unwrap(rr);
-    // Read the raw response ONCE: the live path accumulates it, so quoting it
-    // twice would be wasteful. Both the D3 wire log and the D5 audit log get
-    // the same bytes.
-    let response: String = stream_call_response(st.call);
-    when safe_append_wire(st.cfg.wire_path, st.request, response) == false {
+    // Borrow live response bytes until the call closes. Encode them once for
+    // both logs, keeping their write order and failure diagnostics.
+    when st.cfg.wire_path == "" { term fail_turn(st, "cannot write wire log " + st.cfg.wire_path); };
+    let request = st.request_buffer;
+    let body = ByteBuf { ptr: request.ptr, len: request.used, cap: request.cap };
+    let wire = wire_exchange(body, stream_response_view(st.call));
+    when !audit_write_borrowed(st.cfg.wire_path, wire) {
+        builder_free(wire);
         term fail_turn(st, "cannot write wire log " + st.cfg.wire_path);
     };
-    // D5: every model call is recorded verbatim in the audit log too.
-    when safe_record_model_call(st.cfg.audit_path, st.cfg.api_model, st.request, response) == false {
+    when st.cfg.audit_path == "" || st.cfg.api_model == "" {
+        builder_free(wire);
+        term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
+    };
+    let record = model_exchange(st.cfg.api_model, wire);
+    builder_free(wire);
+    when !audit_write_record(st.cfg.audit_path, record) {
         term fail_turn(st, "cannot write audit log " + st.cfg.audit_path);
     };
     let _c: Int = stream_call_close(st.call);
     st.set_call(StreamCall.Idle);
-    st.set_request("");
     st.set_tokens(st.tokens_in + reply.usage_in, st.tokens_out + reply.usage_out);
     let calls: List<ToolCall> = to_session_calls(reply.calls, 0, []);
     let am: Message = assistant_calls(reply.text, calls);
     let landed: Bool = safe_append_message(st.cfg.session_path, am);
     st.set_persisted(st.persisted && landed);
-    st.set_messages(push_message(st.messages, am));
+    st.set_appended_messages(push_message(st.messages, am));
     st.set_steps(st.steps + 1);
     let evs: List<Event> = emit(st, push_call_events([], calls));
     when calls.Count#() == 0 {
@@ -858,9 +908,9 @@ defn apply_read(st: TurnState, step: StreamStep)
 };
 
 // stream_step — open the next model call when none is open (bounded by
-// `max_steps`), then pull one read. The request `messages`/`tools` fragments are
-// rebuilt per call (the transcript changed) but the `tools` array is the
-// session-cached `cfg.tools_json` (issue #65).
+// `max_steps`), then pull one read. The turn encodes appended messages and
+// reuses the serialized prefix; replacing the history invalidates it. The
+// tool catalogue comes from the session-cached `cfg.tools_json` (issue #65).
 //
 // Before opening the main call, the loop compacts (D8): when the estimated
 // transcript crosses the model's threshold, one summarizer model call is made
@@ -901,15 +951,13 @@ defn stream_step(st: TurnState)
             };
             let _applied: TurnState = apply_plan(st, plan, ex.reply.text);
         };
-        let prefix: StringBuilder = stream_request_prefix(st.cfg.api_model);
-        let request: String = finish_stream_request(req_messages_into(prefix, st.messages), st.cfg.tools_json);
+        let request: StringBuilder = prepare_request(st);
         let opened: Result<StreamCall, String> =
-            stream_call_open(st.src, st.model_calls, request);
+            stream_call_open_buffer(st.src, st.model_calls, request);
         when is_err(opened) {
             term fail_turn(st, unwrap_err(opened));
         };
         st.set_call(unwrap(opened));
-        st.set_request(request);
         st.set_model_calls(st.model_calls + 1);
     };
     term apply_read(st, stream_call_next(st.call));
@@ -945,7 +993,7 @@ defn dispatch_step(st: TurnState)
     let tm: Message = tool_msg(run.text, call.id);
     let landed: Bool = safe_append_message(st.cfg.session_path, tm);
     st.set_persisted(st.persisted && landed);
-    st.set_messages(push_message(st.messages, tm));
+    st.set_appended_messages(push_message(st.messages, tm));
     let evs: List<Event> = emit(st, one_event(Event.ToolResult(call.id, run.ok, run.text)));
     st.set_call_index(st.call_index + 1);
     term TurnStep { events: evs, state: st, done: false, reason: "" };
@@ -993,7 +1041,10 @@ defn turn_begin_with_event_history(cfg: TurnConfig, history: List<Message>, user
         tokens_out: 0,
         persisted: persisted1,
         call: StreamCall.Idle,
-        request: "",
+        request_buffer: empty_request_buffer(),
+        message_bytes: 0,
+        message_chars: 0,
+        encoded_count: -1,
         phase: PHASE_STREAM,
         calls: [],
         call_index: 0,
