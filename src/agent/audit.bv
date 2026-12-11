@@ -31,6 +31,8 @@
 // Verified on the pinned toolchain: see tests/tier1/audit.bv.
 
 import "./bounded.bv";
+import { json_quote_into } from "./protocol.bv";
+import { StringBuilder, new_builder, append_str, builder_free } from "std/string_builder.bv";
 import { syscall } from "std/posix/syscall.bv";
 import { to_c_string } from "std/string_c.bv";
 import { now_ns } from "std/os/time.bv";
@@ -41,17 +43,13 @@ const O_CREAT:   Int = 64;
 const O_APPEND:  Int = 1024;
 const MODE_0644: Int = 420;
 
-// audit_write_all — short-write loop over the String's data area (base + 8).
-// Returns the byte count, or -1 on the first write error.
-defn audit_write_all(fd: Int, s: String, done: Int) [done >= 0][term >= -1] -> Int {
-    when done >= s::Length {
-        term done;
-    };
-    let n: Int = syscall(1, fd, (s as Data) as Int + 8 + done, s::Length - done);
-    when n <= 0 {
-        term 0 - 1;
-    };
-    term audit_write_all(fd, s, done + n);
+// audit_write_all — short-write loop over the record's owned byte buffer.
+defn audit_write_all(fd: Int, ptr: Int, count: Int, done: Int)
+    [done >= 0][term >= -1] -> Int {
+    when done >= count { term done; };
+    let n: Int = syscall(1, fd, ptr + done, count - done);
+    when n <= 0 { term -1; };
+    term audit_write_all(fd, ptr, count, done + n);
 };
 
 // bool_str — lowercase JSON booleans.
@@ -62,78 +60,26 @@ defn bool_str(b: Bool) [true][term::Length >= 0] -> String {
     term "false";
 };
 
-// JSON_HEX — lowercase hex digits for the `\u00XX` escape.
-const JSON_HEX: String = "0123456789abcdef";
-
-// json_escape — JSON string-body escaping, WITHOUT the surrounding quotes.
-// Byte-for-byte the body `protocol.json_quote` / `request.req_quote` emit:
-// `"` -> `\"`, `\` -> `\\`, EVERY control byte (< 32) -> `\u00XX` in lowercase
-// hex, everything else copied through (UTF-8 preserved). Keeping one escaping
-// convention across the harness is what lets the audit log be checked against
-// `json_quote` directly.
-//
-// Built in one sized buffer (two passes, O(1) allocations), so escaping a large
-// model request or a capped tool result stays linear — the former
-// `acc + s[i:i+1]` loop copied the whole prefix on every byte and dominated the
-// audit write for a growing transcript (cf. the same fix in
-// src/agent/request.bv, issue #66).
-defn json_escape(s: String) [true][term::Length >= 0] -> String {
-    // Pass 1: the escaped body length.
-    let body: Int = 0;
-    foreach i in 0..s::Length {
-        let b0: Int = byte_at(s, i);
-        when b0 == 34 || b0 == 92 { body = body + 2; };
-        when b0 < 32 { body = body + 6; };
-        when b0 != 34 && b0 != 92 && b0 >= 32 { body = body + 1; };
-    };
-    let buf: Int = Alloc#(8 + body + 1) as Int;
-    Store#(buf, body, 8);
-    // Pass 2: the escaped bytes, directly through Store#.
-    let pos: Int = 0;
-    foreach i in 0..s::Length {
-        let b0: Int = byte_at(s, i);
-        when b0 == 34 {
-            Store#(buf + 8 + pos, 92, 1);
-            Store#(buf + 8 + pos + 1, 34, 1);
-            pos = pos + 2;
-        };
-        when b0 == 92 {
-            Store#(buf + 8 + pos, 92, 1);
-            Store#(buf + 8 + pos + 1, 92, 1);
-            pos = pos + 2;
-        };
-        when b0 < 32 {
-            Store#(buf + 8 + pos, 92, 1);
-            Store#(buf + 8 + pos + 1, 117, 1);           // 'u'
-            Store#(buf + 8 + pos + 2, 48, 1);            // '0'
-            Store#(buf + 8 + pos + 3, 48, 1);            // '0'
-            Store#(buf + 8 + pos + 4, byte_at(JSON_HEX, b0 / 16), 1);
-            Store#(buf + 8 + pos + 5, byte_at(JSON_HEX, b0 % 16), 1);
-            pos = pos + 6;
-        };
-        when b0 != 34 && b0 != 92 && b0 >= 32 {
-            Store#(buf + 8 + pos, b0, 1);
-            pos = pos + 1;
-        };
-    };
-    Store#(buf + 8 + body, 0, 1);
-    term (buf as Data) as String;
-};
-
-// audit_append — append one record as a line to the session artifact, creating
-// it if absent. Ok on a full write; false when the file cannot be opened or
-// written.
-export defn audit_append(path: String, line: String)
+// audit_write_record — consume a complete record, including its newline.
+defn audit_write_record(path: String, record: StringBuilder)
     [path != ""][term == true || term == false] -> Bool {
     let cpath: Int = to_c_string(path);
     let fd: Int = syscall(2, cpath, O_WRONLY + O_CREAT + O_APPEND, MODE_0644);
     Free#(cpath as Ptr);
     when fd < 0 {
+        builder_free(record);
         term false;
     };
-    let w: Int = audit_write_all(fd, line + "\n", 0);
+    let written: Int = audit_write_all(fd, record.ptr, record.used, 0);
     syscall(3, fd);
-    term w >= 0;
+    builder_free(record);
+    term written >= 0;
+};
+
+// audit_append — append a record already encoded as JSON.
+export defn audit_append(path: String, line: String)
+    [path != ""][term == true || term == false] -> Bool {
+    term audit_write_record(path, append_str(append_str(new_builder(), line), "\n"));
 };
 
 // tool_status — the audit status for an outcome: a timed-out command is
@@ -148,37 +94,42 @@ export defn tool_status(o: ExecOutcome) [true][term::Length >= 0] -> String {
     term "ok";
 };
 
-// call_line — one tool_call record.
-defn call_line(tool: String, args: String, t_ns: Int) [true][term::Length >= 0] -> String {
-    term "{\"kind\":\"tool_call\",\"name\":\"" + json_escape(tool)
-        + "\",\"args\":\"" + json_escape(args)
-        + "\",\"t_ns\":" + (t_ns as String) + "}";
+// Build records in their final buffer so escaping large fields needs no
+// intermediate strings. Keep the newline in the same append as the record.
+defn call_line(tool: String, args: String, t_ns: Int)
+    [true][term.used > 0] -> StringBuilder {
+    let sb: StringBuilder = append_str(new_builder(), "{\"kind\":\"tool_call\",\"name\":");
+    sb = json_quote_into(sb, tool);
+    sb = json_quote_into(append_str(sb, ",\"args\":"), args);
+    sb = append_str(append_str(sb, ",\"t_ns\":"), t_ns as String);
+    term append_str(sb, "}\n");
 };
 
-// result_line — one tool_result record.
 defn result_line(tool: String, status: String, exit_code: Int, duration_ms: Int,
                  timed_out: Bool, truncated: Bool, captured: String)
-    [true][term::Length >= 0] -> String {
-    term "{\"kind\":\"tool_result\",\"name\":\"" + json_escape(tool) + "\""
-        + ",\"status\":\"" + status + "\""
-        + ",\"exit_code\":" + (exit_code as String)
+    [true][term.used > 0] -> StringBuilder {
+    let sb: StringBuilder = append_str(new_builder(), "{\"kind\":\"tool_result\",\"name\":");
+    sb = json_quote_into(sb, tool);
+    sb = json_quote_into(append_str(sb, ",\"status\":"), status);
+    sb = append_str(sb, ",\"exit_code\":" + (exit_code as String)
         + ",\"duration_ms\":" + (duration_ms as String)
         + ",\"timed_out\":" + bool_str(timed_out)
-        + ",\"truncated\":" + bool_str(truncated)
-        + ",\"captured\":\"" + json_escape(captured) + "\"}";
+        + ",\"truncated\":" + bool_str(truncated) + ",\"captured\":");
+    sb = json_quote_into(sb, captured);
+    term append_str(sb, "}\n");
 };
 
 // record_tool_call — append the call (tool name + verbatim args) before it runs.
 export defn record_tool_call(path: String, tool: String, args: String)
     [path != "" && tool != ""][term == true || term == false] -> Bool {
-    term audit_append(path, call_line(tool, args, now_ns()));
+    term audit_write_record(path, call_line(tool, args, now_ns()));
 };
 
 // record_tool_result — append the result of a bounded execution: status,
 // exit code, timing, truncation flag, and the (possibly capped) captured text.
 export defn record_tool_result(path: String, tool: String, outcome: ExecOutcome)
     [path != "" && tool != ""][term == true || term == false] -> Bool {
-    term audit_append(path, result_line(tool, tool_status(outcome),
+    term audit_write_record(path, result_line(tool, tool_status(outcome),
         outcome.exit_code, outcome.duration_ms, outcome.timed_out,
         outcome.truncated, outcome.captured));
 };
@@ -189,7 +140,7 @@ export defn record_tool_text(path: String, tool: String, text: String, max_bytes
     [path != "" && tool != "" && max_bytes >= 0][term == true || term == false] -> Bool {
     let shown: String = truncate_output(text, max_bytes);
     let capped: Bool = shown::Length != text::Length;
-    term audit_append(path, result_line(tool, "ok", 0, 0, false, capped, shown));
+    term audit_write_record(path, result_line(tool, "ok", 0, 0, false, capped, shown));
 };
 
 // ok_status — the record status for a non-exec tool outcome.
@@ -207,16 +158,17 @@ export defn record_tool_run(path: String, tool: String, ok: Bool, text: String, 
     [path != "" && tool != "" && max_bytes >= 0][term == true || term == false] -> Bool {
     let shown: String = truncate_output(text, max_bytes);
     let capped: Bool = shown::Length != text::Length;
-    term audit_append(path, result_line(tool, ok_status(ok), 0, 0, false, capped, shown));
+    term audit_write_record(path, result_line(tool, ok_status(ok), 0, 0, false, capped, shown));
 };
 
-// model_line — one model_call record: the model id, the request body sent, and
-// the raw response received, all verbatim.
+// model_line — a complete model exchange, with its bodies escaped verbatim.
 defn model_line(model: String, request: String, response: String)
-    [true][term::Length >= 0] -> String {
-    term "{\"kind\":\"model_call\",\"model\":\"" + json_escape(model)
-        + "\",\"request\":\"" + json_escape(request)
-        + "\",\"response\":\"" + json_escape(response) + "\"}";
+    [true][term.used > 0] -> StringBuilder {
+    let sb: StringBuilder = append_str(new_builder(), "{\"kind\":\"model_call\",\"model\":");
+    sb = json_quote_into(sb, model);
+    sb = json_quote_into(append_str(sb, ",\"request\":"), request);
+    sb = json_quote_into(append_str(sb, ",\"response\":"), response);
+    term append_str(sb, "}\n");
 };
 
 // record_model_call — append one verbatim model exchange (the request body and
@@ -225,7 +177,7 @@ defn model_line(model: String, request: String, response: String)
 // call is recorded" true of the audit artifact itself.
 export defn record_model_call(path: String, model: String, request: String, response: String)
     [path != "" && model != ""][term == true || term == false] -> Bool {
-    term audit_append(path, model_line(model, request, response));
+    term audit_write_record(path, model_line(model, request, response));
 };
 
 // record_bounded_call — the integration the tool layer uses: log the call, run
