@@ -7,23 +7,20 @@
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
 # under active development and the harness intentionally tracks it.
 #
-# The pin tracks a *downstream integration branch* in our fork, not upstream
-# `main`: upstream merges slowly, so `codebender` is upstream `main` plus the
-# PRs the harness needs (compiler fixes, stdlib gaps) that have not landed
-# upstream yet. Stdlib gaps are still added upstream first (docs/stdlib-gaps.md)
-# and reach the harness through this branch. See docs/toolchain-branch.md and
-# `scripts/toolchain-sync.sh`.
+# Temporary memory-campaign pin to the compiler measured in upstream PR #228.
+# This revision is on perf/reclamation-storage in the fork. The usual downstream
+# integration branch (codebender) is maintained by scripts/toolchain-sync.sh.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "codebender"
-commit  = "49d7050a039d09d97504875f4e883746890984ba"
+branch  = "perf/reclamation-storage"
+commit  = "59469be0b1c7074bd52a128364e55ab2f466de4b"
 version = "1.0.0"
 
 # sha256 of target/release/brievc built from `commit` on this host.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "5f43518518dc7df0"
+binary_sha256_prefix = "b42deaef39b81b1e"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
