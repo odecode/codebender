@@ -187,7 +187,7 @@ defn tv_print_frames(ts: TurnState, st: TuiState, cols: Int, rows: Int, i: Int,
     let step: TurnStep = turn_next(ts);
     st.set_steps(step.state.steps);
     tui_apply_events(st, step.events);
-    let now: Bool = seen || ((step.done == false) && st.pending::Length > 0);
+    let now: Bool = seen || ((step.done == false) && st.pending.used > 0);
     term tv_print_frames(step.state, st, cols, rows, i + 1, now);
 };
 

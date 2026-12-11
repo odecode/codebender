@@ -211,3 +211,6 @@ status=idle
 
 [idle] model=test/model steps=0 in=0 outst2_blocks=1
 st2_transcript=[user] only
+pending_tail_preserved=true
+pending_scroll_preserved=true
+pending_block_preserved=true
