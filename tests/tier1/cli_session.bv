@@ -21,7 +21,9 @@
 //
 // Hermetic: fixed synthetic paths, no timings, no network, no run ids.
 
-import "../../src/client.bv";
+import { ClientDefaults, ClientRequest, parse_args, session_arg_is_path, session_dir,
+         resolve_session_path, ensure_session_dir, wire_path_for, resolve_wire_path }
+    from "../../src/client.bv";
 import "../../src/agent/render.bv";
 import "../../src/agent/protocol.bv";
 import "std/result.bv";

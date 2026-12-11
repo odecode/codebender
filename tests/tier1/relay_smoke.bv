@@ -43,7 +43,6 @@ import "std/net/http_client.bv";
 import "std/result.bv";
 import "std/json.bv";
 import "std/env.bv";
-import { syscall, SYS_BIND, SYS_GETSOCKNAME } from "std/posix/syscall.bv";
 
 // RELAY_PORT — the loopback accept port for the openrouter stanza
 // (scripts/relay.conf.example). Only the gated up case uses it.
@@ -74,7 +73,7 @@ defn read_bound_port(s: Socket) -> Result<Int, Int>
         term Err(0 - 12);
     };
     Store#(len, 16, 4);
-    let rc: Int = syscall(SYS_GETSOCKNAME, s.fd, sa, len);
+    let rc: Int = SysCall#("GetSockName", s.fd, sa, len);
     when rc < 0 {
         Free#(sa as Ptr);
         Free#(len as Ptr);
@@ -96,7 +95,7 @@ defn reserve_closed_port(holder: Socket) -> Result<Int, Int>
     [is_ok(term) || is_err(term)]
 {
     let sa: ByteBuf = make_sockaddr_in(LOOPBACK, 0);
-    let rc: Int = syscall(SYS_BIND, holder.fd, sa.ptr, 16);
+    let rc: Int = SysCall#("Bind", holder.fd, sa.ptr, 16);
     sockaddr_free(sa);
     when rc < 0 {
         term Err(rc);
