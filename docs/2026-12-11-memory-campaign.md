@@ -49,3 +49,9 @@ All campaign fixes above live in **Codebender source and tests**. [Codebender’
 Focused checks included native assembler and live-stream tests, edit and UTF-8 byte mapping, grep/glob, output caps, compaction, bounded shell execution, audit output, and a TUI render golden. The application was type-checked without a full native build. No full-suite result is claimed.
 
 An experimental cursor for the live stream's delta queue was dropped after it crashed in the native loopback probe. A separate larger coalescing probe also crashed on its baseline. Neither result is evidence of a validated queue fix. The TUI still retains session display history, and the turn state still collects emitted events. Those are places to measure in longer interactive sessions. The file read tool also still loads the whole file before applying its output cap.
+
+## Follow-up on streamed event retention (#65)
+
+The TUI consumes each step's events as it draws them. It now disables the turn-wide event list. The serve driver emits the same JSONL and appends returned events directly to its session list. The default `turn_begin` API still retains all events for buffered callers.
+
+On `34c69cc` plus this change, `scripts/pin-check.sh` confirmed Briev `49d7050`. `brievc check src/codebender.bv` and individual checks of `tests/tier1/{loop_step,tui,serve}.bv` each returned `OK`. An isolated native probe using the production event-list functions delivered 20,000 assistant deltas in each mode. Its turn state contained 20,000 entries with history enabled and zero with history disabled. This count measures event retention within one turn. Whole-session RSS also includes the transcript, display blocks, and compiler-managed allocations.

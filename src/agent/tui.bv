@@ -90,7 +90,7 @@ defn tui_drive(cfg: TurnConfig, history: List<Message>, user_text: String,
     st.set_input("");
     tui_user(st, user_text);
     tui_draw(st, cols, rows, ansi);
-    let ts: TurnState = turn_begin(cfg, history, user_text);
+    let ts: TurnState = turn_begin_with_event_history(cfg, history, user_text, false);
     term tui_pump(ts, st, cols, rows, ansi);
 };
 

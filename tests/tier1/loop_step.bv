@@ -214,9 +214,10 @@ node main [done == false][done == true] {
         + ls_sse(ls_usage(11, 7)) + ls_sse("[DONE]");
     let cfg: TurnConfig = make_turn_config(LS_CWD, LS_MODEL, tools,
         ModelSource.Scripted([text_body]), LS_SESSION, LS_WIRE, default_max_steps());
-    let st: TurnState = turn_begin(cfg, [], "Say hello.");
+    let st: TurnState = turn_begin_with_event_history(cfg, [], "Say hello.", false);
     println!("== text steps ==");
     let tr: Trace = ls_drive(st, 0, false, false);
+    println!("retained_events=" + (tr.state.events.Count#() as String));
     println!("incremental=" + ls_bool(tr.incremental));
     println!("text_result: ok=" + ls_bool(tr.state.ok) + " reason=" + tr.state.reason
         + " steps=" + (tr.state.steps as String)
@@ -232,6 +233,7 @@ node main [done == false][done == true] {
     let st2: TurnState = turn_begin(cfg2, [], "Read the fixture.");
     println!("== tool steps ==");
     let tr2: Trace = ls_drive(st2, 0, false, false);
+    println!("retained_events=" + (tr2.state.events.Count#() as String));
     println!("tool_result_before_end=" + ls_bool(tr2.tool_before_end));
     println!("tool_result: ok=" + ls_bool(tr2.state.ok) + " reason=" + tr2.state.reason
         + " steps=" + (tr2.state.steps as String)

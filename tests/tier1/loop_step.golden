@@ -9,6 +9,7 @@ step3 done=false events=0
 step4 done=false events=0
 step5 done=true events=1
   {"type":"turn_end","reason":"stop","tokens":{"in":11,"out":7}}
+retained_events=0
 incremental=true
 text_result: ok=true reason=stop steps=1 in=11 out=7
 == tool steps ==
@@ -26,5 +27,6 @@ step7 done=false events=0
 step8 done=false events=0
 step9 done=true events=1
   {"type":"turn_end","reason":"stop","tokens":{"in":20,"out":5}}
+retained_events=4
 tool_result_before_end=true
 tool_result: ok=true reason=stop steps=2 in=20 out=5

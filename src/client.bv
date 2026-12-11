@@ -643,15 +643,14 @@ defn serve_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
         turn_src = ModelSource.Scripted(slice_from(bodies, consumed));
     };
     let cfg: TurnConfig = with_source(base, turn_src);
-    let st: TurnState = turn_begin(cfg, history, line);
-    let sr: ServeTurn = serve_turn(st, []);
-    let evs2: List<Event> = append_events(events, sr.events);
+    let st: TurnState = turn_begin_with_event_history(cfg, history, line, false);
+    let sr: ServeTurn = serve_turn(st, events);
     when sr.state.ok == false {
-        term ChatResult { ok: false, messages: sr.state.messages, events: evs2,
+        term ChatResult { ok: false, messages: sr.state.messages, events: sr.events,
             turns: turns + 1 };
     };
     term serve_lines_at(base, req, source, bodies, lines, i + 1,
-        consumed + sr.state.model_calls, turns + 1, sr.state.messages, evs2);
+        consumed + sr.state.model_calls, turns + 1, sr.state.messages, sr.events);
 };
 
 // serve_lines — the whole serve session: one turn per non-empty stdin line, in

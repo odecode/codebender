@@ -620,6 +620,7 @@ obj TurnState {
     src: StreamSource;
     messages: List<Message>;
     events: List<Event>;
+    retain_events: Bool;
     steps: Int;
     model_calls: Int;
     summary: String;
@@ -694,13 +695,13 @@ defn one_event(e: Event)
     term push_event(es, e);
 };
 
-// emit — append `new_evs` to the state's accumulated events and return them
-// (the step's delta).
+// Each step delivers its events immediately. Buffered consumers also keep
+// the turn-wide event list for turn_result.
 defn emit(st: TurnState, new_evs: List<Event>)
     [true][term.Count#() == new_evs.Count#()]
     -> List<Event>
 {
-    st.set_events(append_events(st.events, new_evs));
+    when st.retain_events { st.set_events(append_events(st.events, new_evs)); };
     term new_evs;
 };
 
@@ -953,6 +954,16 @@ defn turn_begin(cfg: TurnConfig, history: List<Message>, user_text: String)
         && term.done == false && term.ok == true]
     -> TurnState
 {
+    term turn_begin_with_event_history(cfg, history, user_text, true);
+};
+
+defn turn_begin_with_event_history(cfg: TurnConfig, history: List<Message>, user_text: String, retain_events: Bool)
+    [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
+    [term.steps == 0 && term.steps >= 0 && term.model_calls == 0 && term.model_calls >= 0
+        && term.messages.Count#() >= history.Count#()
+        && term.retain_events == retain_events && term.done == false && term.ok == true]
+    -> TurnState
+{
     let msgs0: List<Message> = history;
     let persisted0: Bool = true;
     when history.Count#() == 0 {
@@ -968,6 +979,7 @@ defn turn_begin(cfg: TurnConfig, history: List<Message>, user_text: String)
         src: to_stream_source(cfg.source),
         messages: msgs1,
         events: [],
+        retain_events: retain_events,
         steps: 0,
         model_calls: 0,
         summary: "",
