@@ -155,3 +155,41 @@ scripts/test.sh -j3 tests/tier1/{stream,stream_live,loop,loop_step,loop_compacti
 ```
 
 The live-stream fixture checks a growing queue, multiline CRLF events, Unicode, a trailing unterminated event, and reading the delivered text after close. Additional before/after checks matched split UTF-8 input, malformed JSON, malformed HTTP chunks, and scripted loader diagnostics. The ANSI renderer also matched its reference bytes.
+
+## Recorded response decoding
+
+The previous Codebender changes landed in `ef7da1d`. This follow-up pins the same optimized Briev compiler with the JSON standard library from `dc692811f`. The two Codebender source trees used in the comparison are identical. The implementation and regression fixtures are in [Briev PR #229](https://github.com/Randozart/briev-lang/pull/229).
+
+A recording stores each model response as a JSON string containing SSE frames. The old parser entered another stack frame on each alternation between ordinary text and escapes. It also kept temporary builder storage. The new parser scans iteratively. Plain text needs one slice. Escaped text uses one scratch buffer bounded by the size of that token, released on both success and failure. The writer also releases the buffers it uses to encode strings, arrays and objects.
+
+### Memory and output checks
+
+Each eight-turn session used 16 model responses and eight verified file reads or edits. The table gives the sum of definitely and indirectly lost bytes at exit from one Memcheck run per cell. The HTTP server ran locally and streamed 160 short fragments per response. Socket batching can change the HTTP result between runs. The recorded workload used the same saved responses.
+
+| Mode | Source | Previous lost bytes | Revised lost bytes | Reduction |
+|---|---|---:|---:|---:|
+| serve | HTTP | 1,991,538 | 1,924,002 | 3.4% |
+| serve | recorded | 5,119,219 | 1,690,089 | 67.0% |
+| tui | HTTP | 2,701,296 | 2,664,948 | 1.3% |
+| tui | recorded | 5,889,677 | 2,460,547 | 58.2% |
+
+In an isolated run of Codebender's recording loader, both versions returned 222,456 bytes of decoded response bodies. Lost heap fell from 4,137,776 to 746,968 bytes (81.9%). The revised profile still includes a 259,249-byte loss record rooted in `read_whole`. Most remaining lost bytes in this probe are indirect.
+
+For the 64-turn HTTP workload, each run made 128 model calls and verified 64 file operations. Values below are median peak resident memory in MiB across three native runs per mode and revision.
+
+| Mode | Previous peak MiB | Revised peak MiB |
+|---|---:|---:|
+| serve | 36.13 | 35.69 |
+| tui | 41.95 | 41.31 |
+
+The two builds produced identical stdout, session transcripts, wire logs and final files in these runs. Audit records matched after excluding timestamps and elapsed times. Memcheck reported zero memory-access errors. Its HTTP profiles still attribute lost allocations to chunked reads, string slices and stream assembly.
+
+The previously failing 427,495-byte recording delivered all 6,000 fragments in order. The assembled transcript matched their concatenation and the raw wire response matched the recorded SSE. Six shorter loader cases retained their previous output and diagnostics, including Unicode after a blank line, malformed input, trailing data and an empty response.
+
+Seven native Briev JSON fixtures passed, including a 6,000-record exact-decoding test with Unicode and embedded NULs, malformed escape checks and the existing 200,000-byte round trip. The new fixture reported zero lost bytes under Memcheck. The interpreter passed its Unicode round-trip test. Codebender passed the focused fixtures below with the verified pin. The full suite was skipped locally.
+
+```bash
+scripts/pin-check.sh
+scripts/build.sh "$out"
+scripts/test.sh -j3 tests/tier1/{stream,stream_live,sse,serve}.bv
+```
