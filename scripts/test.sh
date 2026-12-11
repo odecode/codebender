@@ -75,7 +75,10 @@ fi
 files=()
 for p in "${paths[@]}"; do
     if [[ -d "$p" ]]; then
-        while IFS= read -r f; do files+=("$f"); done < <(find "$p" -maxdepth 1 -name '*.bv' | sort)
+        # Queue larger fixtures first so their builds can overlap smaller ones.
+        while IFS= read -r -d '' entry; do
+            files+=("${entry#*$'\t'}")
+        done < <(find "$p" -maxdepth 1 -name '*.bv' -printf '%s\t%p\0' | sort -z -nr)
     else
         files+=("$p")
     fi

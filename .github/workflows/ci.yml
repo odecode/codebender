@@ -115,4 +115,6 @@ jobs:
         run: ./build/codebender version
 
       - name: Run the test suite
-        run: scripts/test.sh
+        run: |
+          cores=$(nproc)
+          scripts/test.sh -j "$((cores < 4 ? cores : 4))"

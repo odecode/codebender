@@ -12,8 +12,7 @@ an external local relay terminates ([docs/tls-relay.md](docs/tls-relay.md)).
 
 ## Status
 
-**Phases 0–5 are complete** on the pinned toolchain (`toolchain.toml`:
-`brievc 1.0.0` @ `3a9d7d9ff`):
+**Phases 0–5 are complete** on Briev. The current compiler revision is recorded in `toolchain.toml`.
 
 - **0 — scaffold.** Toolchain pin, the `version`/`help`/`argv` CLI, and the test harness.
 - **1 — network core.** The HTTP/1.1 client and SSE framing, added upstream and consumed through the pin.
@@ -39,8 +38,11 @@ architecture.
 ```bash
 # 1. Fetch the pinned Briev checkout (the repo/branch/commit from toolchain.toml)
 #    and build the compiler. Do this once per pin.
-git clone --branch codebender https://github.com/odecode/brief-lang.git ../briev-synced-main
-git -C ../briev-synced-main checkout 3a9d7d9ff6feeda2e43a969ff7f6335b370b2aca
+repo=$(sed -n 's/^repo[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' toolchain.toml)
+commit=$(sed -n 's/^commit[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' toolchain.toml)
+git init ../briev-synced-main
+git -C ../briev-synced-main fetch --depth 1 "$repo" "$commit"
+git -C ../briev-synced-main checkout --detach FETCH_HEAD
 (cd ../briev-synced-main && cargo build --release --bin brievc)
 
 # 2. Confirm the checkout matches the pin, then build the harness.
