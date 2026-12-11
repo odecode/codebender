@@ -238,6 +238,16 @@ node main [done == false][done == true] {
     println!("chat ok=" + ct_bool(cr.ok) + " turns=" + (cr.turns as String)
         + " messages=" + (cr.messages.Count#() as String));
 
+    // Reading the second line must leave the first decoded body's bytes intact.
+    let first: String = "é😀\n\"\\";
+    let decoded: List<String> = unwrap(load_scripted_at(["", json_quote(first), "\"two\""], 0, []));
+    println!("scripted_bodies=" + ct_bool(decoded.Count#() == 2 && decoded[0] == first && decoded[1] == "two"));
+    let invalid: String = "\"unterminated";
+    let malformed: String = unwrap_err(load_scripted_at(["", invalid], 0, []));
+    let wrong_type: String = unwrap_err(load_scripted_at(["null"], 0, []));
+    println!("scripted_errors=" + ct_bool(malformed == "scripted line 2 is not JSON: " + unwrap_err(json_parse(invalid))
+        && wrong_type == "scripted line 1 must be a JSON string"));
+
     // Cleanup: the fixed /tmp artifacts do not accumulate.
     remove_file(CT_SESSION);
     remove_file(CT_WIRE);

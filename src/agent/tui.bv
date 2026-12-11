@@ -61,6 +61,27 @@ struct TuiTurn {
     tui: TuiState;
 };
 
+// Draw each content fragment immediately. The general turn machinery still
+// handles tool events, pending reads, completion and failures.
+defn tui_output_step(ts: TurnState, st: TuiState, cols: Int, rows: Int, ansi: Bool)
+    [cols > 0 && rows > 0][term.state.steps >= ts.steps && term.state.model_calls >= ts.model_calls]
+    -> TurnStep
+{
+    when !can_stream_directly(ts) { term turn_next(ts); };
+    foreach i in 0..DIRECT_DELTA_BATCH {
+        let pull: StreamStep = stream_call_next(ts.call);
+        match pull {
+            StreamStep.Delta(text) => {
+                st.set_steps(ts.steps);
+                tui_on_delta(st, text);
+                tui_draw(st, cols, rows, ansi);
+            },
+            _ => { term apply_read(ts, pull); },
+        };
+    };
+    term pending_step(ts);
+};
+
 // tui_pump — pull `turn_next` until the turn settles, projecting each step's
 // events and redrawing when the visible state changes. Pending transport
 // steps with no events or step-count change need no new frame.
@@ -69,7 +90,7 @@ defn tui_pump(ts: TurnState, st: TuiState, cols: Int, rows: Int, ansi: Bool)
     -> TuiTurn
 {
     when ts.done { term TuiTurn { loop: ts, tui: st }; };
-    let step: TurnStep = turn_next(ts);
+    let step: TurnStep = tui_output_step(ts, st, cols, rows, ansi);
     when step.events.Count#() > 0 || step.state.steps != st.steps || step.done {
         st.set_steps(step.state.steps);
         tui_apply_events(st, step.events);
@@ -90,7 +111,7 @@ defn tui_drive(cfg: TurnConfig, history: List<Message>, user_text: String,
     st.set_input("");
     tui_user(st, user_text);
     tui_draw(st, cols, rows, ansi);
-    let ts: TurnState = turn_begin(cfg, history, user_text);
+    let ts: TurnState = turn_begin_with_event_history(cfg, history, user_text, false);
     term tui_pump(ts, st, cols, rows, ansi);
 };
 

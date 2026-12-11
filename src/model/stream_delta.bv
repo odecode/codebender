@@ -125,7 +125,8 @@ defn delta_content(s: String)
     when root_end < 0 || skip_ws(s, root_end) != s::Length { term ""; };
 
     when plain_end >= 0 {
-        term fresh_string(s[(content + 1):(end - 1)]);
+        // The pinned runtime returns an owned byte slice.
+        term s[(content + 1):(end - 1)];
     };
     let parsed: Result<ParseFrame, String> = parse_string(s, content);
     when is_err(parsed) { term ""; };

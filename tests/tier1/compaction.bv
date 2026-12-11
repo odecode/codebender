@@ -55,6 +55,19 @@ node main [done == false][done == true] {
         user_msg("u2: now edit it"),
         assistant_msg("a3: done")
     ];
+    let calls: List<ToolCall> = [
+        ToolCall { id: "c\"1", name: "réad", args: "{ \"x\": 1 }" },
+        ToolCall { id: "c2", name: "edit", args: "true" }
+    ];
+    let sizes: List<Message> = [system_msg(""), user_msg("é\t\\\n"),
+        assistant_msg("x"), assistant_calls("🚀", calls), tool_msg("\u{01}", "c\"1")];
+    let size_matches: Bool = true;
+    foreach i in 0..sizes.Count#() {
+        let line: String = message_line(sizes[i]);
+        size_matches = size_matches && message_line_bytes(sizes[i]) == line::Length
+            && message_tokens(sizes[i]) == estimate_tokens(line);
+    };
+    println!("exact_serialized_sizes=" + bstr(size_matches));
     let used: Int = transcript_tokens(ms);
     println!("used_positive=" + bstr(used > 0));
 

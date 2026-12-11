@@ -602,16 +602,36 @@ defn emit_step(evs: List<Event>) -> Void {
     term;
 };
 
+// Write consecutive content fragments without allocating a protocol event
+// and a one-element TurnStep for each. All other reads use the turn loop.
+defn serve_output_step(st: TurnState)
+    [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls] -> TurnStep
+{
+    when !can_stream_directly(st) { term turn_next(st); };
+    foreach i in 0..DIRECT_DELTA_BATCH {
+        let pull: StreamStep = stream_call_next(st.call);
+        match pull {
+            StreamStep.Delta(text) => {
+                emit_delta(text);
+            },
+            _ => { term apply_read(st, pull); },
+        };
+    };
+    term pending_step(st);
+};
+
 // serve_turn — pull `turn_next` until the turn settles, emitting each step's
 // events as they are produced and folding them into `acc`.
-defn serve_turn(st: TurnState, acc: List<Event>)
+defn serve_turn(st: TurnState, acc: List<Event>, collect_events: Bool)
     [true][term.state.steps >= st.steps && term.state.model_calls >= st.model_calls]
     -> ServeTurn
 {
     when st.done { term ServeTurn { events: acc, state: st }; };
-    let step: TurnStep = turn_next(st);
+    let step: TurnStep = match collect_events { true => turn_next(st), false => serve_output_step(st) };
     emit_step(step.events);
-    term serve_turn(step.state, append_events(acc, step.events));
+    let events: List<Event> = acc;
+    when collect_events { events = append_events(events, step.events); };
+    term serve_turn(step.state, events, collect_events);
 };
 
 // serve_lines_at — run one turn per non-empty stdin line from `lines[i..n)`,
@@ -623,7 +643,7 @@ defn serve_turn(st: TurnState, acc: List<Event>)
 // each turn only swaps in the advanced scripted source (issue #65).
 defn serve_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
                     bodies: List<String>, lines: List<String>, i: Int, consumed: Int,
-                    turns: Int, history: List<Message>, events: List<Event>)
+                    turns: Int, history: List<Message>, events: List<Event>, collect_events: Bool)
     [i >= 0 && consumed >= 0 && turns >= 0
         && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
     [term.turns >= 0]
@@ -635,7 +655,7 @@ defn serve_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
     let line: String = lines[i];
     when line::Length == 0 {
         term serve_lines_at(base, req, source, bodies, lines, i + 1, consumed, turns,
-            history, events);
+            history, events, collect_events);
     };
     // The scripted cursor is per-source; a live source ignores it.
     let turn_src: ModelSource = source;
@@ -643,15 +663,14 @@ defn serve_lines_at(base: TurnConfig, req: ClientRequest, source: ModelSource,
         turn_src = ModelSource.Scripted(slice_from(bodies, consumed));
     };
     let cfg: TurnConfig = with_source(base, turn_src);
-    let st: TurnState = turn_begin(cfg, history, line);
-    let sr: ServeTurn = serve_turn(st, []);
-    let evs2: List<Event> = append_events(events, sr.events);
+    let st: TurnState = turn_begin_with_event_history(cfg, history, line, false);
+    let sr: ServeTurn = serve_turn(st, events, collect_events);
     when sr.state.ok == false {
-        term ChatResult { ok: false, messages: sr.state.messages, events: evs2,
+        term ChatResult { ok: false, messages: sr.state.messages, events: sr.events,
             turns: turns + 1 };
     };
     term serve_lines_at(base, req, source, bodies, lines, i + 1,
-        consumed + sr.state.model_calls, turns + 1, sr.state.messages, evs2);
+        consumed + sr.state.model_calls, turns + 1, sr.state.messages, sr.events, collect_events);
 };
 
 // serve_lines — the whole serve session: one turn per non-empty stdin line, in
@@ -664,7 +683,17 @@ defn serve_lines(req: ClientRequest, source: ModelSource, bodies: List<String>,
     [term.turns >= 0]
     -> ChatResult
 {
+    term serve_session(req, source, bodies, lines, true);
+};
+
+// The CLI streams its output and only buffered callers need a returned history.
+defn serve_session(req: ClientRequest, source: ModelSource, bodies: List<String>,
+                   lines: List<String>, collect_events: Bool)
+    [req.max_steps > 0 && req.session_path != "" && req.wire_path != ""]
+    [term.turns >= 0]
+    -> ChatResult
+{
     let base: TurnConfig = make_turn_config(req.cwd, req.model_id, registered_tools,
         source, req.session_path, req.wire_path, req.max_steps);
-    term serve_lines_at(base, req, source, bodies, lines, 0, 0, 0, [], []);
+    term serve_lines_at(base, req, source, bodies, lines, 0, 0, 0, [], [], collect_events);
 };

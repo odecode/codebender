@@ -310,7 +310,7 @@ defn serve_command() -> Void {
     };
     let lines: List<String> = unwrap(linesr);
 
-    let _cr: ChatResult = serve_lines(req, source, bodies, lines);
+    let _cr: ChatResult = serve_session(req, source, bodies, lines, false);
     term;
 };
 

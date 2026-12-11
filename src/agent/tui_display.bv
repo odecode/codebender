@@ -442,12 +442,19 @@ defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
     [true]
     -> Void
 {
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    let ending: String = "\n";
     when ansi {
-        print!(render_frame(st, cols, rows));
-        let _f: Int = flush();
-        term;
+        print!(clear_screen());
+        ending = erase_to_end() + "\r\n";
     };
-    print!(render_frame_plain(st, cols, rows));
+    foreach i in 0..win.Count#() {
+        print!(win[i]);
+        print!(ending);
+    };
+    when ansi { print!(bold()); };
+    print!(tui_status_line(st, cols));
+    when ansi { print!(reset()); print!("\r\n"); };
     let _f: Int = flush();
     term;
 };

@@ -64,6 +64,7 @@ import "std/json.bv";
 import { StringBuilder, new_builder, append_str, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import "./stream.bv";
+import { delta_literal_at } from "./stream_delta.bv";
 
 // stream_finish — copy a builder's bytes into an owned String and release its
 // `Malloc#` buffer (std/string_builder.bv keeps no destructor). `to_string`
@@ -111,6 +112,23 @@ enum StreamStep {
 
 // ── The handle ───────────────────────────────────────────────────────────
 
+// Keep only the byte boundary for each unread content fragment. The assembler
+// already owns their concatenated text. Boundaries are offsets, so growing its
+// text buffer never invalidates them. Reuse the slot storage across socket reads.
+obj DeltaQueue {
+    slots: GrowBuf;
+    read_at: Int;
+    count: Int;
+    text_at: Int;
+
+    defn set_slots(v: GrowBuf) [true][slots.cap == v.cap] { slots = v; };
+    defn set_count(n: Int) [true][count == n] { count = n; };
+    defn advance(i: Int, pos: Int) [true][read_at == i && text_at == pos] {
+        read_at = i;
+        text_at = pos;
+    };
+};
+
 // StreamHandle — the live call's state. `sse`/`asm` accumulate across pulls (the
 // assembler is #9's, so the settled reply matches `assemble`). `queue` holds
 // content pieces a single read produced beyond the one already returned;
@@ -126,7 +144,7 @@ obj StreamHandle {
     sock: Socket;
     sse: SseParser;
     asm: ChatAssembler;
-    queue: List<String>;
+    queue: DeltaQueue;
     chunked: Bool;
     remaining: Int;
     raw: String;
@@ -136,19 +154,12 @@ obj StreamHandle {
     err: String;
     deadline_ms: Int;
 
-    defn set_queue(v: List<String>) [true][queue.Count#() == v.Count#()] { queue = v; };
     defn set_remaining(v: Int) [true][remaining == v] { remaining = v; };
     defn set_raw(v: String) [true][raw == v] { raw = v; };
     defn set_raw_body(v: StringBuilder) [true][raw_body.used == v.used] { raw_body = v; };
     defn mark_closed() [true][closed] { closed = true; };
     defn set_done(v: Bool) [true][done == v] { done = v; };
     defn set_err(v: String) [true][err == v] { err = v; };
-};
-
-// QHead — a popped content piece and the queue that remains.
-struct QHead {
-    head: String;
-    rest: List<String>;
 };
 
 // SplitHead — the result of draining the response head: `ok` with the whole
@@ -209,17 +220,21 @@ defn read_room(remaining: Int)
     term STREAM_READ_CAP;
 };
 
-// q_take — pop the first queued content piece. Requires a non-empty queue.
-defn q_take(q: List<String>)
-    [q.Count#() > 0]
-    [term.rest.Count#() == q.Count#() - 1]
-    -> QHead
+// Slice an owned delta before advancing. Callers may retain the returned text
+// after another pull, a buffer growth, or closing the stream.
+defn next_delta(q: DeltaQueue, text: StringBuilder)
+    [q.read_at < q.count] -> StreamStep
 {
-    let rest: List<String> = [];
-    foreach i in 1..q.Count#() {
-        rest <- q[i];
+    when q.read_at < 0 || q.count > q.slots.cap / 8 { term StreamStep.Error("invalid_delta_boundary"); };
+    let end: Int = Load#(q.slots.ptr + q.read_at * 8, 8);
+    let start: Int = q.text_at;
+    when start < 0 || end <= start || end > text.used {
+        term StreamStep.Error("invalid_delta_boundary");
     };
-    term QHead { head: q[0], rest: rest };
+    let view: ByteBuf = ByteBuf { ptr: text.ptr, len: text.used, cap: text.cap };
+    let delta: String = buf_slice_string(view, start, end - start);
+    q.advance(q.read_at + 1, end);
+    term StreamStep.Delta(delta);
 };
 
 // absorb_done — mark the stream terminal (a `[DONE]` event or the framing end).
@@ -228,46 +243,90 @@ defn absorb_done(h: StreamHandle) [true][h.done == true] -> Bool {
     term true;
 };
 
-// absorb — fold one framed SSE event into the handle: `[DONE]` sets `done`; any
-// other event is fed to the assembler, whose assistant deltas are appended to the
-// queue. A malformed chunk is an explicit error (sets `err`, returns -1). Tail
-// recursion over `i`; 0 on success.
-defn absorb(h: StreamHandle, evs: List<SseEvent>, i: Int)
-    [i >= 0]
-    [term == 0 || term == -1]
-    -> Int
+// Feed a decoded payload and record the boundary of any new assistant text.
+defn absorb_payload(h: StreamHandle, payload: String)
+    [true][term == 0 || term == -1] -> Int
 {
-    when i >= evs.Count#() { term 0; };
-    let e: SseEvent = evs[i];
-    when e.kind == SSE_DONE {
+    when payload == "[DONE]" {
         let _d: Bool = absorb_done(h);
-        term absorb(h, evs, i + 1);
+        term 0;
     };
-    let r: Result<List<Event>, String> = asm_feed(h.asm, e.data);
+    let r: Result<String, String> = asm_feed_content(h.asm, payload);
     when is_err(r) {
         h.set_err("malformed_chunk: " + unwrap_err(r));
         term -1;
     };
-    let es: List<Event> = unwrap(r);
-    let q: List<String> = h.queue;
-    foreach j in 0..es.Count#() {
-        let t: String = match es[j] {
-            AssistantDelta(x) => x,
-            _ => "",
-        };
-        q <- t;
+    let text: String = unwrap(r);
+    when text::Length == 0 { term 0; };
+    let q: DeltaQueue = h.queue;
+    when q.read_at == q.count {
+        q.set_count(0);
+        q.advance(0, q.text_at);
     };
-    h.set_queue(q);
-    term absorb(h, evs, i + 1);
+    let used: Int = q.count * 8;
+    when used + 8 > q.slots.cap {
+        let live: GrowBuf = GrowBuf { ptr: q.slots.ptr, len: used, cap: q.slots.cap };
+        q.set_slots(grow_to_fit(live, 8));
+    };
+    Store#(q.slots.ptr + used, h.asm.text.used, 8);
+    q.set_count(q.count + 1);
+    term 0;
+};
+
+// General SSE framing supplies complete, decoded data fields.
+defn absorb(h: StreamHandle, evs: List<SseEvent>)
+    [true][term == 0 || term == -1] -> Int
+{
+    foreach i in 0..evs.Count#() {
+        when absorb_payload(h, evs[i].data) < 0 { term -1; };
+    };
+    term 0;
+};
+
+// Recognize just a complete, single data line with LF framing. Any CR,
+// second field, or split line stays with the standard incremental SSE parser.
+defn model_frame_end(piece: String, start: Int) [start >= 0][term >= -1] -> Int {
+    when !delta_literal_at(piece, start, "data: ") { term -1; };
+    foreach i in (start + 6)..piece::Length {
+        let b: Int = byte_at(piece, i);
+        when b == 13 { term -1; };
+        when b == 10 {
+            when i + 1 < piece::Length && byte_at(piece, i + 1) == 10 { term i; };
+            term -1;
+        };
+    };
+    term -1;
+};
+
+// A complete model frame at an event boundary needs only its data payload.
+// Preserve the standard parser's pending fields and partial line across reads.
+defn feed_model_bytes(h: StreamHandle, piece: String)
+    [true][term == 0 || term == -1] -> Int
+{
+    when h.sse.line::Length > 0 || h.sse.data::Length > 0 || h.sse.event::Length > 0 {
+        term absorb(h, sse_feed(h.sse, piece));
+    };
+    let start: Int = 0;
+    // Each recognized frame consumes at least eight bytes. Stop as soon as
+    // the piece is exhausted, including for a single large coalesced read.
+    foreach frame in 0..(piece::Length / 8 + 1) {
+        when start >= piece::Length { term 0; };
+        let end: Int = model_frame_end(piece, start);
+        when end < 0 {
+            when start == 0 { term absorb(h, sse_feed(h.sse, piece)); };
+            term absorb(h, sse_feed(h.sse, piece[start:piece::Length]));
+        };
+        when absorb_payload(h, piece[(start + 6):end]) < 0 { term -1; };
+        start = end + 2;
+    };
+    term 0;
 };
 
 // take_or_done — the pull that follows a feed: the next queued delta if any,
 // otherwise `Done` (a feed that emptied the queue is terminal state).
 defn take_or_done(h: StreamHandle) -> StreamStep {
-    when h.queue.Count#() > 0 {
-        let qh: QHead = q_take(h.queue);
-        h.set_queue(qh.rest);
-        term StreamStep.Delta(qh.head);
+    when h.queue.read_at < h.queue.count {
+        term next_delta(h.queue, h.asm.text);
     };
     term StreamStep.Done;
 };
@@ -275,7 +334,7 @@ defn take_or_done(h: StreamHandle) -> StreamStep {
 // finish — end-of-framing flush: dispatch any trailing buffered line through
 // `sse_finish`, feed it, and mark the stream done.
 defn finish(h: StreamHandle) -> StreamStep {
-    let _f: Int = absorb(h, sse_finish(h.sse), 0);
+    let _f: Int = absorb(h, sse_finish(h.sse));
     let _d: Bool = absorb_done(h);
     when h.err::Length > 0 {
         term StreamStep.Error(h.err);
@@ -312,7 +371,8 @@ defn dechunk(raw: String)
     };
     // Own the tail: it is a slice of `raw`, and the caller releases the previous
     // `raw` when it stores this back (the sse.bv ownership note).
-    let tail: String = fresh_string(raw[pos:n]);
+    let tail: String = "";
+    when pos < n { tail = buf_slice_string(view, pos, n - pos); };
     when scan.status == CHUNK_DONE {
         term Dechunk { payload: payload, tail: tail, status: 1, msg: "" };
     };
@@ -330,16 +390,22 @@ defn pump_chunked(h: StreamHandle, piece: String)
     [true][term == 0 || term == 1 || term == -1]
     -> Int
 {
-    h.set_raw(h.raw + piece);
-    let dc: Dechunk = dechunk(h.raw);
+    let input: String = piece;
+    when h.raw::Length > 0 {
+        input = h.raw;
+        when piece::Length > 0 { input = h.raw + piece; };
+    };
+    let dc: Dechunk = dechunk(input);
     when dc.status == 2 {
         h.set_err("malformed_chunk: " + dc.msg);
         term -1;
     };
     h.set_raw(dc.tail);
     // D3 (#49): the decoded SSE bytes are the verbatim response body.
-    h.set_raw_body(append_str(h.raw_body, dc.payload));
-    let _a: Int = absorb(h, sse_feed(h.sse, dc.payload), 0);
+    when dc.payload::Length > 0 {
+        h.set_raw_body(append_str(h.raw_body, dc.payload));
+        let _a: Int = feed_model_bytes(h, dc.payload);
+    };
     when h.err::Length > 0 { term -1; };
     when dc.status == 1 { term 1; };
     term 0;
@@ -360,15 +426,21 @@ defn build_stream_request(model: String, messages_json: String, tools_json: Stri
     [true][term::Length >= model::Length]
     -> String
 {
-    let sb: StringBuilder = new_builder();
-    sb = append_str(sb, "{\"model\":");
-    sb = append_str(sb, json_quote(model));
-    sb = append_str(sb, ",\"messages\":");
-    sb = append_str(sb, messages_json);
-    sb = append_str(sb, ",\"tools\":");
-    sb = append_str(sb, tools_json);
-    sb = append_str(sb, ",\"tool_choice\":\"auto\",\"stream\":true}");
-    term stream_finish(sb);
+    term finish_stream_request(append_str(stream_request_prefix(model), messages_json), tools_json);
+};
+
+// Share the envelope with the turn loop, which writes messages directly
+// into the builder as it traverses the transcript.
+defn stream_request_prefix(model: String) [true][term.used > 0] -> StringBuilder {
+    let sb: StringBuilder = append_str(new_builder(), "{\"model\":");
+    term append_str(append_str(sb, json_quote(model)), ",\"messages\":");
+};
+
+defn finish_stream_request(sb: StringBuilder, tools_json: String)
+    [true][term::Length >= 1] -> String
+{
+    let tools: StringBuilder = append_str(append_str(sb, ",\"tools\":"), tools_json);
+    term stream_finish(append_str(tools, ",\"tool_choice\":\"auto\",\"stream\":true}"));
 };
 
 // ── Head reading ─────────────────────────────────────────────────────────
@@ -527,7 +599,7 @@ defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_m
         sock: s,
         sse: sse_new(),
         asm: asm_new(),
-        queue: [],
+        queue: DeltaQueue { slots: grow_new(64), read_at: 0, count: 0, text_at: 0 },
         chunked: chunked,
         remaining: remaining,
         raw: "",
@@ -545,7 +617,7 @@ defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_m
     when !chunked {
         // D3 (#49): body bytes that rode the head read are part of the response.
         h.set_raw_body(append_str(h.raw_body, leftover));
-        let _a: Int = absorb(h, sse_feed(h.sse, leftover), 0);
+        let _a: Int = feed_model_bytes(h, leftover);
     };
     when h.err::Length > 0 {
         let _c: Int = stream_close(h);
@@ -566,10 +638,8 @@ defn stream_open_body_ms(ep: ChatEndpoint, key: String, body: String, deadline_m
 defn stream_next(h: StreamHandle) -> StreamStep {
     when h.closed { term StreamStep.Error("socket_closed"); };
     when h.err::Length > 0 { term StreamStep.Error(h.err); };
-    when h.queue.Count#() > 0 {
-        let qh: QHead = q_take(h.queue);
-        h.set_queue(qh.rest);
-        term StreamStep.Delta(qh.head);
+    when h.queue.read_at < h.queue.count {
+        term next_delta(h.queue, h.asm.text);
     };
     when h.done { term StreamStep.Done; };
     // Chunk framing already in hand (a body that rode the head read, or a tail
@@ -580,10 +650,8 @@ defn stream_next(h: StreamHandle) -> StreamStep {
         let pc: Int = pump_chunked(h, "");
         when pc == -1 { term StreamStep.Error(h.err); };
         when pc == 1 { term finish(h); };
-        when h.queue.Count#() > 0 {
-            let qh: QHead = q_take(h.queue);
-            h.set_queue(qh.rest);
-            term StreamStep.Delta(qh.head);
+        when h.queue.read_at < h.queue.count {
+            term next_delta(h.queue, h.asm.text);
         };
         when h.done { term StreamStep.Done; };
     };
@@ -628,7 +696,7 @@ defn stream_next(h: StreamHandle) -> StreamStep {
     when !h.chunked {
         // D3 (#49): every decoded body byte is retained verbatim.
         h.set_raw_body(append_str(h.raw_body, piece));
-        let _a: Int = absorb(h, sse_feed(h.sse, piece), 0);
+        let _a: Int = feed_model_bytes(h, piece);
         when h.err::Length > 0 { term StreamStep.Error(h.err); };
         when h.remaining >= 0 {
             h.set_remaining(h.remaining - got);
@@ -636,10 +704,8 @@ defn stream_next(h: StreamHandle) -> StreamStep {
         };
     };
 
-    when h.queue.Count#() > 0 {
-        let qh: QHead = q_take(h.queue);
-        h.set_queue(qh.rest);
-        term StreamStep.Delta(qh.head);
+    when h.queue.read_at < h.queue.count {
+        term next_delta(h.queue, h.asm.text);
     };
     when h.done { term StreamStep.Done; };
     term StreamStep.Pending;
@@ -681,6 +747,7 @@ defn stream_close(h: StreamHandle)
     h.mark_closed();
     let _a: Int = asm_close(h.asm);
     builder_free(h.raw_body);
+    grow_free(h.queue.slots);
     when h.sock.fd < 0 { term 0; };
     term sock_close(h.sock);
 }; 

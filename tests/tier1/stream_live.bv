@@ -17,7 +17,7 @@
 //
 // The server is a forked CHILD running a scripted accept/respond loop over
 // 127.0.0.1 (the stdlib has no threads; same pattern as tests/tier1/openai.bv
-// and tests/tier1/http_client.bv). Seven exchanges, one connection each (the
+// and tests/tier1/http_client.bv). Eight exchanges, one connection each (the
 // client's `http_request` sends `Connection: close`):
 //
 //   1. raw, close-delimited SSE: three content deltas + finish + usage + [DONE],
@@ -36,7 +36,9 @@
 //      in the handle (#48);
 //   7. the same coalesced body with the peer kept open (RFC-default keep-alive),
 //      so a client that waits for another recv would sit until its deadline;
-//      the body is complete in hand and must settle at once.
+//      the body is complete in hand and must settle at once;
+//   8. a batch that grows the delta queue, switches to multiline CRLF framing
+//      and dispatches a final unterminated data line at EOF.
 //
 // The child exits with a raw exit(2), so no buffered output is flushed twice and
 // the parent's stdout is the only observable.
@@ -508,6 +510,14 @@ test chunk_framing_helper {
     expect hex_size(255) == "ff";
 };
 
+test model_frame_requires_a_complete_single_lf_data_line {
+    expect model_frame_end("data: abc\n\n", 0) == 9;
+    expect model_frame_end("data: abc\n", 0) == -1;
+    expect model_frame_end("data: abc\r\n\r\n", 0) == -1;
+    expect model_frame_end("data: abc\ndata: xyz\n\n", 0) == -1;
+    expect model_frame_end("data: abc\n\n: comment\n", 11) == -1;
+};
+
 // ── Pinned stdout (stream_live.golden) ───────────────────────────────────
 
 node main [beginprogram][true] {
@@ -541,13 +551,20 @@ node main [beginprogram][true] {
         mk_sse("[DONE]")
     ];
 
+    let mixed: List<String> = [];
+    foreach i in 0..12 {
+        mixed <- mk_sse(mk_text("é" + (i as String)));
+    };
+    mixed <- ": comment\r\nid: keep\r\nevent: message\r\ndata: {\r\ndata: \"choices\":[{\"delta\":{\"content\":\"😀\"}}]}\r\n\r\n";
+    mixed <- "data: " + mk_text("last");
+
     let listener: Socket = sock_tcp();
     let bound: Int = sock_bind_listen(listener, TEST_PORT, 8);
     when bound != 0 {
         endprogram 1;
     };
 
-    // Fork the scripted server; the child serves seven exchanges and exits with
+    // Fork the scripted server; the child serves eight exchanges and exits with
     // a raw exit(2), never a reactor unwind.
     let pid: Int = SysCall#(57, 0, 0, 0, 0, 0, 0);
     when pid == 0 {
@@ -558,7 +575,8 @@ node main [beginprogram][true] {
         let ok5: Int = server_stall(listener, text_events[0]);
         let ok6: Int = server_coalesced(listener, text_events);
         let ok7: Int = server_coalesced_keepalive(listener, text_events);
-        let code: Int = (ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7) - 7;
+        let ok8: Int = server_coalesced(listener, mixed);
+        let code: Int = (ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8) - 8;
         SysCall#(60, code, 0, 0, 0, 0, 0);
     };
 
@@ -692,6 +710,20 @@ node main [beginprogram][true] {
     when is_err(open7) {
         println!("open err=[" + unwrap_err(open7) + "]");
     };
+
+    println!("== mixed_batch ==");
+    let open8: Result<StreamHandle, String> = stream_open_ms(ep, "", "openai/test-model", messages, "[]", 3000);
+    when is_ok(open8) {
+        let h: StreamHandle = unwrap(open8);
+        let saved: List<String> = drain_until(h, []);
+        let reply: ChatReply = unwrap(stream_reply(h));
+        let raw: String = stream_raw(h);
+        let closed: Int = stream_close(h);
+        print_steps("step ", saved);
+        println!("mixed_raw=" + ((raw == join(mixed)) as String));
+        println!("mixed_reply=" + (replies_equal(reply, unwrap(assemble(raw))) as String));
+    };
+    when is_err(open8) { println!("open err=[" + unwrap_err(open8) + "]"); };
 
     let waited: Int = SysCall#(61, pid, 0, 0, 0, 0, 0);
     endprogram 0;

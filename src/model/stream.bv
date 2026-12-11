@@ -296,28 +296,36 @@ defn asm_feed(a: ChatAssembler, payload: String)
     [is_ok(term) || is_err(term)]
     -> Result<List<Event>, String>
 {
+    let r: Result<String, String> = asm_feed_content(a, payload);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    let text: String = unwrap(r);
+    let events: List<Event> = [];
+    when text::Length > 0 { events <- AssistantDelta(text); };
+    term Ok(events);
+};
+
+// A payload yields at most one content fragment. Streaming callers consume
+// that fragment directly; the event-list API above is for buffered callers.
+defn asm_feed_content(a: ChatAssembler, payload: String)
+    [true][is_ok(term) || is_err(term)] -> Result<String, String>
+{
     when a.done {
-        let none: List<Event> = [];
-        term Ok(none);
+        term Ok("");
     };
     when payload == "[DONE]" {
         a.set_done(true);
-        let none: List<Event> = [];
-        term Ok(none);
+        term Ok("");
     };
     let fast_text: String = delta_content(payload);
     when fast_text::Length > 0 {
         a.set_text(text_push(a.text, fast_text));
-        let events: List<Event> = [];
-        events <- AssistantDelta(fast_text);
-        term Ok(events);
+        term Ok(fast_text);
     };
     let parsed: Result<JsonValue, String> = json_parse(payload);
     when is_err(parsed) {
         term Err("malformed_chunk: " + unwrap_err(parsed));
     };
     let root: JsonValue = unwrap(parsed);
-    let events: List<Event> = [];
 
     // usage rides either its own chunk (choices: []) or the final one.
     let usage: JsonValue = field_value(root, "usage");
@@ -332,11 +340,11 @@ defn asm_feed(a: ChatAssembler, payload: String)
 
     let choices: JsonValue = field_value(root, "choices");
     when json_is_array(choices) == false {
-        term Ok(events);
+        term Ok("");
     };
     let first: Result<JsonValue, String> = json_get_by_index(choices, 0);
     when is_err(first) {
-        term Ok(events);
+        term Ok("");
     };
     let choice: JsonValue = unwrap(first);
     let delta: JsonValue = field_value(choice, "delta");
@@ -344,7 +352,6 @@ defn asm_feed(a: ChatAssembler, payload: String)
     let content: String = field_str(delta, "content");
     when content::Length > 0 {
         a.set_text(text_push(a.text, content));
-        events <- AssistantDelta(content);
     };
 
     let calls: JsonValue = field_value(delta, "tool_calls");
@@ -356,7 +363,7 @@ defn asm_feed(a: ChatAssembler, payload: String)
     when reason::Length > 0 {
         a.set_finish(reason);
     };
-    term Ok(events);
+    term Ok(content);
 };
 
 // ── Settling the message ─────────────────────────────────────────────────
@@ -438,7 +445,7 @@ defn asm_feed_body(a: ChatAssembler, evs: List<SseEvent>, i: Int)
         a.set_done(true);
         term Ok(true);
     };
-    let r: Result<List<Event>, String> = asm_feed(a, e.data);
+    let r: Result<String, String> = asm_feed_content(a, e.data);
     when is_err(r) {
         term Err(unwrap_err(r));
     };
