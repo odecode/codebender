@@ -1,0 +1,121 @@
+import "./store.bv";
+import { new_builder, append_str_in_place, into_string, builder_string: builder_to_string } from "std/string_builder.bv";
+
+// OAuth parameters are UTF-8 bytes with RFC 3986 percent escaping.
+defn oauth_escape(s: String) [true][term::Length >= s::Length] -> String {
+    let sb = new_builder();
+    let hex = "0123456789ABCDEF";
+    foreach i in 0..s::Length {
+        let b = byte_at(s, i);
+        when oauth_word(b) || b == 46 || b == 126 {
+            sb = append_str_in_place(sb, s[i:i+1]);
+        };
+        when !oauth_word(b) && b != 46 && b != 126 {
+            let hi = b / 16; let lo = b % 16;
+            sb = append_str_in_place(sb, "%" + hex[hi:hi+1] + hex[lo:lo+1]);
+        };
+    };
+    term into_string(sb);
+};
+
+defn oauth_auth_http(method: String, path: String, form: String)
+    [true][is_ok(term) || is_err(term)] -> Result<HttpResponse,String> {
+    let req = http_request(method, path, "auth.openai.com", "Content-Type: application/x-www-form-urlencoded", form);
+    let r = http_round_trip("127.0.0.1", 8445, req);
+    when is_err(r) { term Err("ChatGPT auth relay unavailable on 127.0.0.1:8445"); };
+    let res = unwrap(r);
+    when res.status != 200 { term Err("ChatGPT authentication returned HTTP " + (res.status as String)); };
+    term Ok(res);
+};
+
+defn oauth_auth_json(method: String, path: String, form: String)
+    [true][is_ok(term) || is_err(term)] -> Result<JsonValue,String> {
+    let res = oauth_auth_http(method, path, form);
+    when is_err(res) { term Err(unwrap_err(res)); };
+    let parsed = json_parse(unwrap(res).body);
+    when is_err(parsed) { term Err("invalid authentication response"); };
+    term parsed;
+};
+
+defn oauth_bearer(s: String) [true][term == true || term == false] -> Bool {
+    when s::Length == 0 { term false; };
+    foreach i in 0..s::Length {
+        let b = byte_at(s, i);
+        when b <= 32 || b >= 127 { term false; };
+    };
+    term true;
+};
+
+defn oauth_record(client: String, subject: String, tokens: JsonValue, old: JsonValue, refresh: Bool)
+    [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let access = field_str(tokens, "access_token");
+    let renewal = field_str(tokens, "refresh_token");
+    let scope = field_str(tokens, "scope");
+    when refresh && renewal == "" { renewal = field_str(old, "refresh_token"); };
+    when refresh && is_err(json_get_value(tokens, "scope")) { scope = field_str(old, "scope"); };
+    let ttl = field_int(tokens, "expires_in");
+    when is_err(ttl) || !oauth_bearer(access) || renewal == "" || to_lower_str(field_str(tokens, "token_type")) != "bearer" { term Err("incomplete OAuth token response"); };
+    when !contains(" " + scope + " ", " chatgpt.tokens.use.direct ") { term Err("ChatGPT plan usage permission was not granted"); };
+    let now = oauth_now();
+    when now <= 0 || unwrap(ttl) <= 0 || unwrap(ttl) > 31536000 { term Err("invalid access token expiry"); };
+    let record = "{\"client_id\":" + json_quote(client) + ",\"subject\":" + json_quote(subject)
+        + ",\"scope\":" + json_quote(scope) + ",\"access_token\":" + json_quote(access)
+        + ",\"refresh_token\":" + json_quote(renewal) + ",\"expires_at\":" + ((now + unwrap(ttl)) as String) + "}";
+    when !oauth_save("profile-" + oauth_profile(), record) { term Err("cannot save private ChatGPT credentials"); };
+    term Ok(access);
+};
+
+defn oauth_access_locked() [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let r = oauth_registration();
+    when is_err(r) { term Err(unwrap_err(r)); };
+    let old = unwrap(r);
+    let client = field_str(old, "client_id");
+    let renewal = field_str(old, "refresh_token");
+    let access = field_str(old, "access_token");
+    when client == "" || renewal == "" { term Err("run codebender login to connect this ChatGPT profile"); };
+    let expiry = field_int(old, "expires_at");
+    let now = oauth_now();
+    when now <= 0 { term Err("cannot read time for OAuth"); };
+    when is_ok(expiry) && unwrap(expiry) > now + 60 && oauth_bearer(access) { term Ok(access); };
+    let form = "grant_type=refresh_token&resource=https%3A%2F%2Fapi.openai.com%2Fv1&client_id=" + oauth_escape(client) + "&refresh_token=" + oauth_escape(renewal);
+    let fresh = oauth_auth_json("POST", "/api/accounts/oauth/token", form);
+    when is_err(fresh) { term Err(unwrap_err(fresh)); };
+    term oauth_record(client, field_str(old, "subject"), unwrap(fresh), old, true);
+};
+
+defn oauth_access() [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let fd = oauth_lock();
+    when fd < 0 { term Err("cannot lock private ChatGPT profile directory"); };
+    let access = oauth_access_locked();
+    fs_close(fd);
+    term access;
+};
+
+defn oauth_models() [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let access = oauth_access();
+    when is_err(access) { term Err(unwrap_err(access)); };
+    let req = http_request("GET", "/v1/models", "api.openai.com", "Authorization: Bearer " + unwrap(access), "");
+    let r = http_round_trip("127.0.0.1", 8444, req);
+    when is_err(r) { term Err("ChatGPT API relay unavailable on 127.0.0.1:8444"); };
+    let response = unwrap(r);
+    when response.status != 200 { term Err("ChatGPT models returned HTTP " + (response.status as String)); };
+    let parsed = json_parse(response.body);
+    when is_err(parsed) { term Err("invalid ChatGPT model catalog"); };
+    let root: JsonValue = unwrap(parsed);
+    let catalog: JsonValue = field_value(root, "models");
+    let count: Int = json_length(catalog);
+    let names = new_builder();
+    foreach i in 0..count {
+        let item_result: Result<JsonValue,String> = json_get_by_index(catalog, i);
+        when is_err(item_result) { builder_free(names); term Err("invalid JSON array index"); };
+        let item: JsonValue = unwrap(item_result);
+        let slug = field_str(item, "slug");
+        let id = "chatgpt/" + slug;
+        when field_str(item, "visibility") == "list" && subscription_model_id(id) {
+            when names.used > 0 { names = append_str_in_place(names, "\n"); };
+            names = append_str_in_place(names, id);
+        };
+    };
+    when names.used == 0 { builder_free(names); term Err("no visible ChatGPT models for this profile"); };
+    term Ok(into_string(names));
+};

@@ -64,6 +64,7 @@ import "std/json.bv";
 import { StringBuilder, new_builder, append_str_in_place, builder_free, builder_string: builder_to_string } from "std/string_builder.bv";
 import "./openai.bv";
 import "./stream.bv";
+import "./responses.bv";
 import { delta_literal_at } from "./stream_delta.bv";
 
 // stream_finish — copy a builder's bytes into an owned String and release its
@@ -146,6 +147,7 @@ obj StreamHandle {
     asm: ChatAssembler;
     queue: DeltaQueue;
     chunked: Bool;
+    responses: Bool;
     remaining: Int;
     raw: String;
     raw_body: StringBuilder;
@@ -257,13 +259,22 @@ defn absorb_payload(h: StreamHandle, payload: String)
     term absorb_span(h, payload, 0, payload::Length);
 };
 
+defn live_event(h: StreamHandle, payload: String, start: Int, limit: Int)
+    [start >= 0 && limit >= start && limit <= payload::Length][is_ok(term) || is_err(term)] -> Result<String,String> {
+    when !h.responses { term asm_feed_span(h.asm, payload, start, limit); };
+    when h.done { term Ok(""); };
+    let r = responses_event(h.asm, payload[start:limit]);
+    when h.asm.done { h.set_done(true); };
+    term r;
+};
+
 defn absorb_span(h: StreamHandle, payload: String, start: Int, limit: Int)
     [start >= 0 && limit >= start && limit <= payload::Length][term == 0 || term == -1] -> Int {
-    when limit - start == 6 && delta_literal_at(payload, start, "[DONE]") {
+    when !h.responses && limit - start == 6 && delta_literal_at(payload, start, "[DONE]") {
         let _d: Bool = absorb_done(h);
         term 0;
     };
-    let r: Result<String, String> = asm_feed_span(h.asm, payload, start, limit);
+    let r = live_event(h, payload, start, limit);
     when is_err(r) {
         h.set_err("malformed_chunk: " + unwrap_err(r));
         term -1;
@@ -348,6 +359,7 @@ defn take_or_done(h: StreamHandle) -> StreamStep {
 // `sse_finish`, feed it, and mark the stream done.
 defn finish(h: StreamHandle) -> StreamStep {
     let _f: Int = absorb(h, sse_finish(h.sse));
+    when h.responses && !h.done && h.err == "" { h.set_err("Responses stream ended before response.completed"); };
     let _d: Bool = absorb_done(h);
     when h.err::Length > 0 {
         term StreamStep.Error(h.err);
@@ -562,6 +574,12 @@ defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline
     [deadline_ms > 0 && body.len >= 0 && body.len <= body.cap]
     [is_ok(term) || is_err(term)] -> Result<StreamHandle, String>
 {
+    term stream_open_protocol(ep, key, body, deadline_ms, false);
+};
+
+defn stream_open_protocol(ep: ChatEndpoint, key: String, body: ByteBuf, deadline_ms: Int, responses: Bool)
+    [deadline_ms > 0 && body.len >= 0 && body.len <= body.cap]
+    [is_ok(term) || is_err(term)] -> Result<StreamHandle, String> {
     let addr_r: Result<Int, String> = host_ipv4(ep.connect_host);
     when is_err(addr_r) {
         term Err(unwrap_err(addr_r));
@@ -607,6 +625,7 @@ defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline
     buf_free(buf);
     when info.status != 200 {
         let _c: Int = sock_close(s);
+        when responses { term Err("ChatGPT inference returned HTTP " + (info.status as String)); };
         term Err("http_" + (info.status as String) + ": " + leftover);
     };
     let chunked = info.chunked;
@@ -624,6 +643,7 @@ defn stream_open_bytes_ms(ep: ChatEndpoint, key: String, body: ByteBuf, deadline
         asm: asm_new(),
         queue: DeltaQueue { slots: grow_new(64), read_at: 0, count: 0, text_at: 0 },
         chunked: chunked,
+        responses: responses,
         remaining: remaining,
         raw: "",
         raw_body: new_builder(),

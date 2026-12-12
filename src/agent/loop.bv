@@ -925,7 +925,15 @@ defn stream_step(st: TurnState)
             };
             let _applied: TurnState = apply_plan(st, plan, ex.reply.text);
         };
-        let request: StringBuilder = prepare_request(st);
+        let request = st.request_buffer;
+        when uses_subscription(st.src) {
+            let encoded = responses_request(st.cfg.api_model, messages_to_openai_json(st.messages), st.cfg.tools_json);
+            when is_err(encoded) { term fail_turn(st, unwrap_err(encoded)); };
+            release_request_buffer(st);
+            request = append_str_in_place(new_builder(), unwrap(encoded));
+            st.cache_request(request, 0, 0, -1);
+        };
+        when !uses_subscription(st.src) { request = prepare_request(st); };
         let opened: Result<StreamCall, String> =
             stream_call_open_buffer(st.src, st.model_calls, request);
         when is_err(opened) {

@@ -31,7 +31,8 @@ architecture.
 - The **pinned Briev checkout** — repo, branch, and commit in
   [`toolchain.toml`](toolchain.toml). The build scripts resolve it at
   `../briev-synced-main` by default.
-- For live model calls: **`stunnel`** (the relay) and an API key.
+- **System OpenSSL libcrypto** for PKCE and identity verification (Ubuntu/Debian build package `libssl-dev`).
+- Live model calls use **stunnel** and either a provider API key or a ChatGPT account that permits plan sharing.
 
 ## Build
 
@@ -59,6 +60,36 @@ Toolchain paths are overridable: `BRIEVC`, `BRIEV_STDLIB_PATH`, `BRIEV_ROOT`.
 ```bash
 ./build/codebender help
 ```
+
+### Continue with ChatGPT
+
+Start the relay with the checked-in configuration, then open the link printed by
+`login` in a browser on the same machine. OpenAI will ask you to authorize
+Codebender and share access to your plan. Account and workspace settings
+determine which models you can use. [OpenAI sign-in guide](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+
+```bash
+CODEBENDER_RELAY_CONF="$PWD/scripts/relay.conf.example" scripts/relay.sh start
+./build/codebender login
+./build/codebender models
+./build/codebender tui --model 'chatgpt/<slug>'
+```
+
+Replace `chatgpt/<slug>` with a full model ID printed by `models`. The same
+`--model` option works with `run`, `chat`, and `serve`.
+
+If you already run a custom relay, add the `[openai]` and `[openai-auth]` stanzas from
+`scripts/relay.conf.example` to its configuration and restart it. Sign-in
+receives the browser callback on `127.0.0.1:1455`. The verified TLS relay
+connects port 8445 to `auth.openai.com` and port 8444 to `api.openai.com`.
+
+Use `login-status` to inspect the selected local profile and `logout` to
+revoke its renewable session and clear its tokens. To use a second account
+or workspace, set `CODEBENDER_CHATGPT_PROFILE` to a distinct name before
+signing in and before running commands for that account. The default profile
+is `default`. Codebender stores profiles under `~/.codebender-chatgpt/` with
+owner-only permissions. Each profile retains its client registration after
+logout. You can also disconnect Codebender in ChatGPT Settings.
 
 ### Live model (needs the relay and a key)
 

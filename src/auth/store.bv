@@ -1,0 +1,116 @@
+// Profile names select separate registrations. All operations that read or
+// replace renewable credentials hold the same process-shared file lock.
+import "./identity.bv";
+import "std/env.bv";
+import "std/os/fs.bv";
+
+frgn flock(fd: Int, operation: Int) -> Int from #Link<c>;
+frgn mkdir(path: Int, mode: Int) -> Int from #Link<c>;
+frgn rename(old: Int, dst: Int) -> Int from #Link<c>;
+frgn fsync(fd: Int) -> Int from #Link<c>;
+
+defn oauth_profile() [true][term::Length >= 0] -> String {
+    let name = get_env("CODEBENDER_CHATGPT_PROFILE");
+    when name == "" { term "default"; };
+    when name::Length > 64 { term ""; };
+    foreach i in 0..name::Length { when !oauth_word(byte_at(name, i)) { term ""; }; };
+    term name;
+};
+
+defn oauth_home() [true][term::Length >= 0] -> String {
+    let home = get_env("HOME");
+    when !starts_with(home, "/") || oauth_profile() == "" { term ""; };
+    term home + "/.codebender-chatgpt";
+};
+
+defn oauth_open(path: String, flags: Int, mode: Int) [true][term >= -4096] -> Int {
+    let p = to_c_string(path);
+    let fd = fs_open(p, flags + 131072 + 524288, mode);
+    Free#(p as Ptr);
+    term fd;
+};
+
+// statx gives a portable Linux layout for uid, file type and permissions.
+defn oauth_private(fd: Int, mode: Int) [true][term == true || term == false] -> Bool {
+    let buf = buf_new(256);
+    let empty = to_c_string("");
+    let rc = SysCall#("Statx", fd, empty, 4096, 11, buf.ptr);
+    Free#(empty as Ptr);
+    let ok = rc == 0 && (Load#(buf.ptr + 28, 2) & 65535) == mode && Load#(buf.ptr + 20, 4) == SysCall#("GetUid");
+    buf_free(buf);
+    term ok;
+};
+
+defn oauth_lock() [true][term >= -4096] -> Int {
+    let dir = oauth_home();
+    when dir == "" { term -1; };
+    let p = to_c_string(dir);
+    let _mk = mkdir(p, 448);
+    Free#(p as Ptr);
+    let d = oauth_open(dir, 65536, 0);
+    when d < 0 { term -1; };
+    let ok = oauth_private(d, 16384 + 448);
+    fs_close(d);
+    when !ok { term -1; };
+    let fd = oauth_open(dir + "/lock", 66, 384);
+    when fd < 0 { term -1; };
+    when !oauth_private(fd, 32768 + 384) || flock(fd, 2) != 0 { fs_close(fd); term -1; };
+    term fd;
+};
+
+defn oauth_read(name: String) [true][is_ok(term) || is_err(term)] -> Result<String,Int> {
+    let fd = oauth_open(oauth_home() + "/" + name, 0, 0);
+    when fd < 0 { term Err(fd); };
+    when !oauth_private(fd, 32768 + 384) { fs_close(fd); term Err(-13); };
+    let buf = Alloc#(4104) as Int;
+    let r = read_whole(fd, buf, 4096, 0);
+    fs_close(fd);
+    term r;
+};
+
+defn oauth_save(name: String, data: String) [true][term == true || term == false] -> Bool {
+    let dir = oauth_home();
+    let rand = oauth_random();
+    when rand == "" || dir == "" { term false; };
+    let temp = dir + "/.pending-" + rand;
+    let fd = oauth_open(temp, 193, 384);
+    when fd < 0 { term false; };
+    let w = write_loop(fd, data, data::Length, 0);
+    let ok = w == data::Length && fsync(fd) == 0;
+    fs_close(fd);
+    let src = to_c_string(temp);
+    let dst = to_c_string(dir + "/" + name);
+    let saved = ok && rename(src, dst) == 0;
+    when !saved { let _rm = fs_unlink(src); };
+    Free#(src as Ptr); Free#(dst as Ptr);
+    term saved;
+};
+
+defn oauth_registration() [true][is_ok(term) || is_err(term)] -> Result<JsonValue,String> {
+    let r = oauth_read("profile-" + oauth_profile());
+    when is_err(r) {
+        when unwrap_err(r) == -2 { term json_parse("{}"); };
+        term Err("cannot read private ChatGPT profile");
+    };
+    term json_parse(unwrap(r));
+};
+
+defn oauth_host_id() [true][term::Length >= 0] -> String {
+    let saved = oauth_read("host");
+    when is_ok(saved) { term unwrap(saved); };
+    when unwrap_err(saved) != -2 { term ""; };
+    let uuid = read_file("/proc/sys/kernel/random/uuid");
+    when is_err(uuid) { term ""; };
+    let id = "urn:uuid:" + trim(unwrap(uuid));
+    when id::Length != 45 || !oauth_save("host", id) { term ""; };
+    term id;
+};
+
+defn subscription_model_id(id: String) [true][term || !term] -> Bool {
+    when !starts_with(id, "chatgpt/") || id::Length <= 8 { term false; };
+    foreach i in 8..id::Length {
+        let c = byte_at(id, i);
+        when c <= 32 || c >= 127 { term false; };
+    };
+    term true;
+};
