@@ -52,6 +52,7 @@ import "./loop.bv";
 import "./session.bv";
 import "./model_source.bv";
 import "./term.bv";
+import "./tui_models.bv";
 
 // ── the I/O driver (the thin half) ───────────────────────────────────────
 
@@ -254,6 +255,30 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
     let k: Int = read_key();
     when k < 0 { term st; };
     when k == TUI_KEY_CTRL_C || k == TUI_KEY_CTRL_D { term st; };
+    let model_command = (k == TUI_KEY_CR || k == TUI_KEY_LF) && st.input == "/model";
+    when k == 16 || model_command {
+        when model_command { st.set_input(""); };
+        when scripted {
+            st.set_blocks(tui_push_str(st.blocks, "[model] Model selection is available in live sessions."));
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let choice = tui_pick_model(st.model, cols, rows);
+        when is_err(choice) {
+            st.set_blocks(tui_push_str(st.blocks, "[error] " + unwrap_err(choice)));
+            st.set_scroll(0);
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let model = unwrap(choice);
+        when model == "" { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
+        let next = make_turn_config(base.cwd, model, base.tools, ModelSource.Subscription,
+            base.session_path, base.wire_path, base.max_steps);
+        let transcript = history;
+        when history.Count#() > 0 && history[0].text == base.system_prompt {
+            transcript = comp_append_at([system_msg(next.system_prompt)], history, 1);
+        };
+        st.set_model(model);
+        term tui_key_loop(next, ModelSource.Subscription, bodies, false, st, cols, rows, consumed, transcript);
+    };
     when k == TUI_KEY_Q { term st; };
     when k == TUI_KEY_K {
         tui_scroll_up(st);
@@ -301,6 +326,7 @@ defn tui_interactive(base: TurnConfig, source: ModelSource, bodies: List<String>
     [term.steps >= 0]
     -> TuiState
 {
+    when !scripted { st.set_blocks(tui_push_str(st.blocks, "Ctrl-P  Choose a ChatGPT model")); };
     let saved: Int = enter_raw();
     defer {
         restore_raw(saved);

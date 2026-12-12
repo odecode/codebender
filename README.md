@@ -71,12 +71,15 @@ determine which models you can use. [OpenAI sign-in guide](https://developers.op
 ```bash
 CODEBENDER_RELAY_CONF="$PWD/scripts/relay.conf.example" scripts/relay.sh start
 ./build/codebender login
-./build/codebender models
-./build/codebender tui --model 'chatgpt/<slug>'
+./build/codebender tui
 ```
 
-Replace `chatgpt/<slug>` with a full model ID printed by `models`. The same
-`--model` option works with `run`, `chat`, and `serve`.
+In the TUI, press **Ctrl-P** or type **/model** and press Enter. Use the arrow
+keys to highlight an available subscription model, then press Enter to select it
+or Esc to cancel. The next message uses your selection in the same conversation.
+Codebender remembers the model for future TUI launches under this profile.
+An explicit `--model` takes precedence on startup. For `run`, `chat`, or
+`serve`, use `models` to list IDs and pass the desired ID via `--model`.
 
 If you already run a custom relay, add the `[openai]` and `[openai-auth]` stanzas from
 `scripts/relay.conf.example` to its configuration and restart it. Sign-in

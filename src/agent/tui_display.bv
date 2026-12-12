@@ -69,6 +69,7 @@ obj TuiState {
 
     defn set_blocks(v: List<String>) [true][blocks.Count#() == v.Count#()] { blocks = v; };
     defn set_pending(v: StringBuilder) [true][pending.used == v.used] { pending = v; };
+    defn set_model(v: String) [true][model == v] { model = v; };
     defn set_input(v: String) [true][input == v] { input = v; };
     defn set_status(v: String) [true][status == v] { status = v; };
     defn set_steps(v: Int) [true][steps == v] { steps = v; };

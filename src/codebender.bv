@@ -57,7 +57,7 @@ defn print_help() -> Void {
     println!("usage: codebender <command> [options]");
     println!("  login      Continue with ChatGPT in your browser");
     println!("  login-status, logout   inspect or disconnect this ChatGPT profile");
-    println!("  models     list ChatGPT models for use with --model chatgpt/<slug>");
+    println!("  models     list ChatGPT models; press Ctrl-P in the TUI to choose one");
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
@@ -327,7 +327,8 @@ defn serve_command() -> Void {
 // size, one deterministic frame per step.
 defn tui_command() -> Void {
     let args: List<String> = collect_args();
-    let pr: Result<ClientRequest, String> = parse_args(args, default_client_defaults());
+    let defaults = client_defaults_for_model(saved_subscription_model());
+    let pr: Result<ClientRequest, String> = parse_args(args, defaults);
     when is_err(pr) {
         println!("error: " + unwrap_err(pr));
         term;
