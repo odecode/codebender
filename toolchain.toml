@@ -8,18 +8,19 @@
 # under active development and the harness intentionally tracks it.
 #
 # Includes Briev #232 and preserves the original owner of borrowed return
-# values, including transcript lines inspected by the TUI.
+# values, including transcript lines inspected by the TUI. Includes the
+# ownership-analysis performance changes submitted in Briev PR #236.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "integration/codebender-tui-borrow"
-commit  = "b5a419ae07eb9c75bda02773209f939b8c507e12"
+branch  = "perf/codebender-one-minute"
+commit  = "826c1a400493c6085246c62a106438a4ad73e88e"
 version = "1.0.0"
 
 # sha256 of the local brievc binary used to verify this pin.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "ce55b234270946ee"
+binary_sha256_prefix = "35deefbb9e3c4837"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
