@@ -99,7 +99,7 @@ defn oauth_exchange(cb: OAuthCallback, verifier: String, nonce: String, old: Jso
     when expected != "" && unwrap(identity) != expected { term Err("this profile belongs to a different ChatGPT account"); };
     let saved = oauth_record(cb.client, unwrap(identity), tokens, old, false);
     when is_err(saved) { term Err(unwrap_err(saved)); };
-    term Ok("Connected ChatGPT profile " + oauth_profile() + ". Run codebender models to list available models.");
+    term Ok("Connected ChatGPT profile " + oauth_profile() + ". Press Ctrl-P in the Codebender TUI to choose a model.");
 };
 
 defn oauth_signin(old: JsonValue) [true][is_ok(term) || is_err(term)] -> Result<String,String> {

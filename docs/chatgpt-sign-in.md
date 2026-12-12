@@ -17,6 +17,14 @@ from a completed response and returns their results with the original call IDs.
 Explicit failures and interrupted streams end the turn with an error.
 [OpenAI inference guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 
+## Picking a model inside the TUI
+
+Press Ctrl-P or submit `/model` to open the current profile’s subscription
+catalog. Up and Down move the highlight, Enter selects, and Esc returns to
+the conversation. The picker preserves a draft opened with Ctrl-P. A selection
+updates the active model for subsequent turns and saves the TUI default for
+that profile. Starting the TUI with `--model` overrides the saved default.
+
 ## Validation on December 12, 2026
 
 The Linux native build used the repository's pinned brievc 1.0.0 at
@@ -45,3 +53,11 @@ its separate link step. This affects the identity test and existing tests
 that link the live authentication path, including `cli_run`. The normal
 native build resolves libcrypto. The full suite and a personal-account
 consent flow were outside this validation. [Briev issue #237](https://github.com/Randozart/briev-lang/issues/237)
+
+`scripts/test.sh tests/tier1/tui_model_picker.bv` passed. A separate
+pseudo-terminal check exercised the native TUI against a local Briev provider
+fixture in an isolated network namespace. The first request used one model.
+After switching with Ctrl-P and the arrow keys, the second request used the
+other model and included the prior user and assistant messages plus the draft.
+The check also covered cancellation, the `/model` command, hidden catalog
+entries, profile isolation, and the saved model after relaunch.

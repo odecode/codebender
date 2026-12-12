@@ -106,6 +106,8 @@ defn oauth_host_id() [true][term::Length >= 0] -> String {
     term id;
 };
 
+// This preference is independent of the rotating OAuth credential record.
+// Only a fully qualified subscription model may change the default provider.
 defn subscription_model_id(id: String) [true][term || !term] -> Bool {
     when !starts_with(id, "chatgpt/") || id::Length <= 8 { term false; };
     foreach i in 8..id::Length {
@@ -113,4 +115,13 @@ defn subscription_model_id(id: String) [true][term || !term] -> Bool {
         when c <= 32 || c >= 127 { term false; };
     };
     term true;
+};
+
+defn saved_subscription_model() [true][term::Length >= 0] -> String {
+    when oauth_home() == "" { term ""; };
+    let saved = oauth_read("model-" + oauth_profile());
+    when is_err(saved) { term ""; };
+    let id = unwrap(saved);
+    when !subscription_model_id(id) { term ""; };
+    term id;
 };
