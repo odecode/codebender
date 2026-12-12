@@ -3,7 +3,8 @@
 The TUI rendered everything: the full body of a `read`, the full arguments of
 every tool call (an `edit`'s `old_string`/`new_string`, often multi-line), and
 all assistant/tool text. Issue #114 adds a second, more compact display mode.
-The **compact** view is the default; **`v`** toggles to the full view.
+The **compact** view is the default. The original implementation used **v** as
+the toggle. The prompt now uses **Ctrl-T** so you can type the letter **v**.
 
 ## The two modes
 

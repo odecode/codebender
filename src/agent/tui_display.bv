@@ -17,7 +17,7 @@ const TUI_MIN_ROWS: Int = 2;
 // ── display-mode constants (issue #114) ──────────────────────────────────
 
 // The two views of the same transcript. `TUI_MODE_COMPACT` is the default, so
-// an untouched TUI renders the compact view; `v` toggles to the full view.
+// an untouched TUI renders the compact view. Ctrl-T toggles to the full view.
 const TUI_MODE_FULL: Int = 0;
 const TUI_MODE_COMPACT: Int = 1;
 
@@ -259,7 +259,7 @@ defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
 // result's body (file contents) is dropped to its `[result ok]` marker, and a
 // tool call keeps its name but its argument VALUES are ellipsised to one line.
 // Every attribute key survives — only the values shrink. Because the projection
-// happens at render time, pressing `v` re-renders the whole transcript,
+// happens at render time, toggling the view re-renders the whole transcript,
 // including the blocks recorded before the toggle.
 
 // tui_str_end — the offset just past the JSON string value whose opening quote

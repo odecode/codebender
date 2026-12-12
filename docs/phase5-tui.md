@@ -19,9 +19,9 @@ structured, and the exact commands that prove it on the pinned toolchain
   - `tui_drive` / `tui_pump` — the live driver: one `turn_next` per step, events
     projected and the frame repainted **after each step** (nothing is buffered
     to the end of the turn).
-  - `tui_interactive` / `tui_key_loop` — the raw-mode key loop (`q`, Ctrl-C,
-    Ctrl-D quit; `j`/`k` and the arrow keys scroll; `v` toggles the display
-    mode (compact by default), issue #114; Enter submits; DEL edits).
+  - `tui_interactive` / `tui_key_loop` — the raw-mode key loop. Printable
+    characters enter the prompt. Up/Down scroll, Ctrl-T toggles the display
+    mode, Enter submits, DEL edits, and Ctrl-C or Ctrl-D quits.
   - `tui_run_lines` — the non-tty / scripted session driver (one turn per stdin
     line).
 - **`src/agent/term.bv`** — added `read_key()` and `KEY_EOF`, a thin wrapper
@@ -123,3 +123,12 @@ transcript line while the window still owned it. With the new pin,
 errors on the compiled fixture. The existing `tui` and `tui_long_run`
 fixtures also passed. A scripted terminal session ran a read tool and rendered
 the user, tool call, result and assistant reply with their expected colors.
+
+## Prompt key regression check
+
+Run `./build/chatgpt/codebender tui --session /tmp/cb-prompt-keys.jsonl --scripted tests/fixtures/serve/text.jsonl` in a terminal.
+Type `jkvq`, press Ctrl-T twice, then press Enter. The session's user message
+should contain all four letters. On December 12, 2026, a pseudo-terminal check
+reproduced the old shortcut behavior, then verified that the rebuilt binary
+saved every lowercase and uppercase ASCII letter in order and preserved the
+draft across both view toggles.
