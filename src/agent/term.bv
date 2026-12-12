@@ -200,3 +200,66 @@ defn dim() [true][term::Length == 4] -> String {
 defn reset() [true][term::Length == 4] -> String {
     term ESC + "[0m";
 };
+
+// ── SGR foreground colors (issue #115) ───────────────────────────────────
+// The transcript palette. ACCESSIBILITY: the maintainer is red–green color
+// blind, so red is NEVER emitted and never appears in the scheme; the base set
+// is blue / yellow / green / pink, with bright variants added so each tool type
+// gets its own distinct foreground. Every helper returns its exact SGR sequence
+// (ESC '[' <code> 'm', five bytes for both 30- and 90-range codes), so a golden
+// test can pin the bytes.
+
+// fg_blue — SGR 34 (blue).
+defn fg_blue() [true][term::Length == 5] -> String {
+    term ESC + "[34m";
+};
+
+// fg_yellow — SGR 33 (yellow).
+defn fg_yellow() [true][term::Length == 5] -> String {
+    term ESC + "[33m";
+};
+
+// fg_green — SGR 32 (green).
+defn fg_green() [true][term::Length == 5] -> String {
+    term ESC + "[32m";
+};
+
+// fg_pink — SGR 35 (magenta; the "pink" of the palette).
+defn fg_pink() [true][term::Length == 5] -> String {
+    term ESC + "[35m";
+};
+
+// fg_cyan — SGR 36 (cyan).
+defn fg_cyan() [true][term::Length == 5] -> String {
+    term ESC + "[36m";
+};
+
+// fg_white — SGR 37 (white / light gray).
+defn fg_white() [true][term::Length == 5] -> String {
+    term ESC + "[37m";
+};
+
+// fg_bright_green — SGR 92 (bright green).
+defn fg_bright_green() [true][term::Length == 5] -> String {
+    term ESC + "[92m";
+};
+
+// fg_bright_yellow — SGR 93 (bright yellow).
+defn fg_bright_yellow() [true][term::Length == 5] -> String {
+    term ESC + "[93m";
+};
+
+// fg_bright_blue — SGR 94 (bright blue).
+defn fg_bright_blue() [true][term::Length == 5] -> String {
+    term ESC + "[94m";
+};
+
+// fg_bright_magenta — SGR 95 (bright magenta).
+defn fg_bright_magenta() [true][term::Length == 5] -> String {
+    term ESC + "[95m";
+};
+
+// fg_bright_cyan — SGR 96 (bright cyan).
+defn fg_bright_cyan() [true][term::Length == 5] -> String {
+    term ESC + "[96m";
+};

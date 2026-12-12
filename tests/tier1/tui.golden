@@ -149,10 +149,10 @@ status_line=[idle] model=openrouter/deepseek/deepsee
 ansi_has_clear=true
 ansi_has_bold=true
 ansi_has_status=true
-ansi=<E>[2J<E>[HOnly edit the target file the user names<E>[K
-.<E>[K
-<E>[K
-[assistant] Read the fixture.<E>[K
+ansi=<E>[2J<E>[H<E>[37mOnly edit the target file the user names<E>[0m<E>[K
+<E>[37m.<E>[0m<E>[K
+<E>[37m<E>[0m<E>[K
+<E>[32m[assistant] Read the fixture.<E>[0m<E>[K
 [turn_end] stop in=20 out=5<E>[K
 <E>[1m[idle] model=openrouter/deepseek/deepsee<E>[0m
 

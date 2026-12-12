@@ -1,0 +1,41 @@
+== ansi lines ==
+L0=<E>[34m[user] hi<E>[0m
+L1=<E>[32m[assistant] Let me look.<E>[0m
+L2=<E>[36m[tool] read {"path":"AGENTS.md"}<E>[0m
+L3=<E>[37m[result ok] file body<E>[0m
+L4=<E>[95m[tool] grep {"pattern":"x"}<E>[0m
+L5=<E>[33m[tool] edit {"path":"a"}<E>[0m
+L6=<E>[93m[tool] write {"path":"b"}<E>[0m
+L7=<E>[96m[tool] bash {"cmd":"ls"}<E>[0m
+L8=<E>[94m[tool] glob {"pat":"*.bv"}<E>[0m
+L9=<E>[92m[tool] tree {}<E>[0m
+L10=[turn_end] stop in=3 out=4
+L11=
+L12=
+L13=
+L14=
+L15=
+L16=
+L17=
+L18=
+== kinds ==
+user_color=blue
+assistant_color=green
+result_color=white
+assistant_ne_tool=true
+== tools ==
+read=cyan
+grep=bright-magenta
+edit=yellow
+write=bright-yellow
+bash=bright-cyan
+glob=bright-blue
+tree=bright-green
+read_ne_edit=true
+== accessibility ==
+no_red=true
+assistant_uses_green=true
+== plain ==
+plain_line0=[user] hi
+plain_has_esc=false
+plain_read=[tool] read {"path":"AGENTS.md"}

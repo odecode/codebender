@@ -104,3 +104,19 @@ positive: the built binary applies the deltas and scrolls correctly (the golden
 pins both). The liveness analysis does not treat an `obj`-field write reached
 through a setter as observable. This is not blocking and no workaround was
 added; it is recorded here.
+
+### Transcript colors (#115)
+
+Interactive frames mark users in blue, the assistant in green, tool results in
+white and errors in magenta. Each tool keeps its name and has its own ANSI
+foreground. Read uses cyan, edit yellow, grep bright magenta, glob bright blue,
+write bright yellow, bash bright cyan and tree bright green. Other tools use
+magenta. Each wrapped row resets its color before the next row. Piped TUI
+output remains plain text.
+
+The feature pins Briev `b5a419ae0`. The previous compiler could release a
+transcript line while the window still owned it. With the new pin,
+`scripts/test.sh tests/tier1/tui_color.bv` passed and Memcheck reported zero
+errors on the compiled fixture. The existing `tui` and `tui_long_run`
+fixtures also passed. A scripted terminal session ran a read tool and rendered
+the user, tool call, result and assistant reply with their expected colors.
