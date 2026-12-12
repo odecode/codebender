@@ -134,6 +134,7 @@ defn tc_build() [true][term.ansi.Count#() == TC_ROWS - 1]
     -> TcState
 {
     let st: TuiState = tui_new("test/model", "test-session");
+    st.set_mode(TUI_MODE_FULL);
     tui_user(st, "hi");
     tui_on_delta(st, "Let me look.");
     tui_on_tool_call(st, "read", "{\"path\":\"AGENTS.md\"}");
