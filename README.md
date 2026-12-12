@@ -118,8 +118,8 @@ The relay config is `~/.config/codebender/relay.conf` (see
 
 - **On a terminal:** full-screen; raw mode; the transcript streams assistant
   text as it arrives, with tool calls/results inline; a status line shows the
-  model, session, step and token counts. Scroll with `j`/`k` (or arrows); quit
-  with `q` or Ctrl-D. The terminal is restored on every exit path.
+  model, session, step and token counts. Use Up/Down to scroll, Ctrl-T to toggle compact/full
+  view, and Ctrl-C or Ctrl-D to quit. The terminal is restored on every exit path.
 - **Through a pipe / in tests:** degrades to plain, deterministic frames (no raw
   mode, fixed size).
 - Rendering is a **pure function of state**, so frames are golden-testable
