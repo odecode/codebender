@@ -1,0 +1,29 @@
+import "../../src/model/responses.bv";
+import { contains } from "std/string.bv";
+
+let done: Bool = false;
+node main [!done][done] {
+    let messages = "[{\"role\":\"system\",\"content\":\"rules\"},{\"role\":\"user\",\"content\":\"read\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"ok\"}]";
+    let tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read\",\"parameters\":{\"type\":\"object\"}}}]";
+    let encoded = responses_request("chatgpt/demo", messages, tools);
+    println!(is_ok(encoded));
+    let body = unwrap(encoded);
+    println!(is_ok(json_parse(body)) && contains(body, "\"model\":\"demo\"") && contains(body, "\"store\":false,\"stream\":true"));
+    println!(contains(body, "\"role\":\"developer\"") && contains(body, "\"function_call_output\",\"call_id\":\"c\""));
+    println!(contains(body, "\"namespace\":\"codebender\"") && contains(body, "\"type\":\"namespace\""));
+    let a = asm_new();
+    println!(is_ok(responses_event(a, "{\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}")));
+    println!(is_ok(responses_event(a, "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"partial\"}")) && a.frags.Count#() == 0);
+    let complete = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"namespace\":\"codebender\",\"name\":\"read\",\"call_id\":\"c\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}}";
+    println!(is_ok(responses_event(a, complete)) && a.done);
+    let reply = asm_finish(a);
+    println!(reply.text == "hello" && reply.tool_calls.Count#() == 1 && reply.tool_calls[0].args == "{}" && reply.usage_in == 8 && reply.usage_out == 3);
+    let _close = asm_close(a);
+    let b = asm_new();
+    println!(is_err(responses_event(b, "{\"type\":\"response.failed\"}")) && !b.done);
+    println!(is_err(responses_event(b, "{\"type\":\"response.incomplete\"}")) && !b.done);
+    println!(is_err(responses_event(b, "[DONE]")) && !b.done);
+    let _close2 = asm_close(b);
+    done = true;
+    term;
+};

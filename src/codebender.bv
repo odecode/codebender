@@ -31,6 +31,7 @@ import "std/cli.bv";
 import "std/result.bv";
 import "std/os/fs.bv";
 import "./client.bv";
+import "./auth/login.bv";
 import "./agent/model_source.bv";
 import "./agent/render.bv";
 import "./agent/tui.bv";
@@ -39,6 +40,7 @@ let done: Bool = false;
 
 // is_known — does the harness recognize this subcommand?
 defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
+    when cmd == "login" || cmd == "logout" || cmd == "login-status" || cmd == "models" { term true; };
     when cmd == "version" { term true; };
     when cmd == "help" { term true; };
     when cmd == "argv" { term true; };
@@ -53,6 +55,9 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
 defn print_help() -> Void {
     println!("codebender - a coding agent harness written in Briev");
     println!("usage: codebender <command> [options]");
+    println!("  login      Continue with ChatGPT in your browser");
+    println!("  login-status, logout   inspect or disconnect this ChatGPT profile");
+    println!("  models     list ChatGPT models for use with --model chatgpt/<slug>");
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
@@ -159,7 +164,7 @@ defn run_command() -> Void {
         term;
     };
 
-    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let source: ModelSource = provider_source(req.model_id);
     when req.scripted_path::Length > 0 {
         let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
         when is_err(sr) {
@@ -221,7 +226,7 @@ defn chat_command() -> Void {
     };
     let lines: List<String> = unwrap(linesr);
 
-    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let source: ModelSource = provider_source(req.model_id);
     let bodies: List<String> = [];
     when req.scripted_path::Length > 0 {
         let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
@@ -289,7 +294,7 @@ defn serve_command() -> Void {
         term;
     };
 
-    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let source: ModelSource = provider_source(req.model_id);
     let bodies: List<String> = [];
     when req.scripted_path::Length > 0 {
         let sr: Result<List<String>, String> = load_scripted(req.scripted_path);
@@ -356,7 +361,7 @@ defn tui_command() -> Void {
         term;
     };
 
-    let source: ModelSource = ModelSource.Live(live_endpoint(), live_key());
+    let source: ModelSource = provider_source(req.model_id);
     let bodies: List<String> = [];
     let scripted: Bool = false;
     when req.scripted_path::Length > 0 {
@@ -410,8 +415,26 @@ defn tui_command() -> Void {
     term;
 };
 
+defn provider_source(model: String) [true][model_source_live(term)] -> ModelSource {
+    when starts_with(model, "chatgpt/") { term ModelSource.Subscription; };
+    term ModelSource.Live(live_endpoint(), live_key());
+};
+
+defn show_login_result(r: Result<String,String>) [true] -> Void {
+    when is_err(r) {
+        println!("error: " + unwrap_err(r));
+        let _flushed = stdout_flush();
+        let _exit = SysCall#("ExitGroup", 1);
+        term;
+    };
+    println!(unwrap(r));
+    term;
+};
+
 node main [done == false][done == true] {
     let cmd: String = entry_cmd();
+    when cmd == "login" || cmd == "logout" || cmd == "login-status" { show_login_result(oauth_cli(cmd)); };
+    when cmd == "models" { show_login_result(oauth_models()); };
     when cmd == "version" {
         println!("codebender 0.0.1");
     };

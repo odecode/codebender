@@ -52,6 +52,7 @@
 // tests/tier1/loop_step.bv (+ .golden).
 
 import "../model/openai.bv";
+import "../auth/session.bv";
 import "../model/stream.bv";
 import "../model/stream_live.bv";
 import "std/result.bv";
@@ -87,6 +88,7 @@ struct ModelExchange {
 // ModelSource — where a reply comes from. Data, never a callback (#202).
 enum ModelSource {
     Live(ChatEndpoint, String),
+    Subscription,
     Scripted(List<String>),
 };
 
@@ -123,6 +125,52 @@ defn from_chat_reply(r: ChatReply)
 };
 
 // ── the call ─────────────────────────────────────────────────────────────
+
+defn subscription_open(body: ByteBuf) [true][is_ok(term) || is_err(term)] -> Result<StreamHandle,String> {
+    when body.len < 0 || body.len > body.cap { term Err("invalid Responses request size"); };
+    let access = oauth_access();
+    when is_err(access) { term Err(unwrap_err(access)); };
+    term stream_open_protocol(subscription_endpoint(), unwrap(access), body, DEFAULT_READ_DEADLINE_MS, true);
+};
+
+defn subscription_stream(body: ByteBuf) [true][is_ok(term) || is_err(term)] -> Result<StreamCall,String> {
+    let r = subscription_open(body);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    term Ok(StreamCall.Live(unwrap(r)));
+};
+
+defn subscription_string(body: String) [true][is_ok(term) || is_err(term)] -> Result<StreamCall,String> {
+    term subscription_stream(ByteBuf { ptr: ((body as Data) as Int) + 8, len: body::Length, cap: body::Length });
+};
+
+defn subscription_drain(h: StreamHandle) [true][is_ok(term) || is_err(term)] -> Result<ChatReply,String> {
+    term match stream_next(h) {
+        StreamStep.Done => stream_reply(h),
+        StreamStep.Pending => subscription_drain(h),
+        StreamStep.Delta(_) => subscription_drain(h),
+        StreamStep.Timeout => Err("ChatGPT response timed out"),
+        StreamStep.Error(e) => Err(e),
+    };
+};
+
+defn subscription_call(model: String, messages: String, tools: String)
+    [true][is_ok(term) || is_err(term)] -> Result<ModelExchange,String> {
+    let r = responses_request(model, messages, tools);
+    when is_err(r) { term Err(unwrap_err(r)); };
+    let body = unwrap(r);
+    let opened = subscription_open(ByteBuf { ptr: ((body as Data) as Int) + 8, len: body::Length, cap: body::Length });
+    when is_err(opened) { term Err(unwrap_err(opened)); };
+    let h = unwrap(opened);
+    let reply = subscription_drain(h);
+    let raw = stream_raw(h);
+    let _close = stream_close(h);
+    when is_err(reply) { term Err(unwrap_err(reply)); };
+    term Ok(ModelExchange { request: body, response: raw, reply: from_chat_reply(unwrap(reply)) });
+};
+
+defn uses_subscription(src: StreamSource) [true][term || !term] -> Bool {
+    term match src { StreamSource.Subscription => true, _ => false };
+};
 
 // live_call — POST to the endpoint and wrap the exchange. Err is the transport
 // / status / parse failure from openai.chat.
@@ -164,6 +212,7 @@ defn model_call(src: ModelSource, index: Int, model: String, messages_json: Stri
 {
     let request: String = build_chat_request(model, messages_json, tools_json);
     term match src {
+        ModelSource.Subscription => subscription_call(model, messages_json, tools_json),
         ModelSource.Live(ep, key) => live_call(ep, key, model, messages_json, tools_json),
         ModelSource.Scripted(bodies) => scripted_call(bodies, index, request),
     };
@@ -187,6 +236,7 @@ defn model_call(src: ModelSource, index: Int, model: String, messages_json: Stri
 // StreamSource — where a streaming reply comes from. Mirrors `ModelSource`.
 enum StreamSource {
     Live(ChatEndpoint, String),
+    Subscription,
     Scripted(List<String>),
 };
 
@@ -196,6 +246,7 @@ defn model_source_live(src: ModelSource)
     -> Bool
 {
     term match src {
+        ModelSource.Subscription => true,
         ModelSource.Live(_, _) => true,
         ModelSource.Scripted(_) => false,
     };
@@ -207,6 +258,7 @@ defn stream_source_live(src: StreamSource)
     -> Bool
 {
     term match src {
+        StreamSource.Subscription => true,
         StreamSource.Live(_, _) => true,
         StreamSource.Scripted(_) => false,
     };
@@ -219,6 +271,7 @@ defn to_stream_source(src: ModelSource)
     -> StreamSource
 {
     term match src {
+        ModelSource.Subscription => StreamSource.Subscription,
         ModelSource.Live(ep, key) => StreamSource.Live(ep, key),
         ModelSource.Scripted(bodies) => StreamSource.Scripted(bodies),
     };
@@ -303,6 +356,7 @@ defn stream_call_open(src: StreamSource, index: Int, request: String)
 {
     when index < 0 { term Err("negative call index"); };
     term match src {
+        StreamSource.Subscription => subscription_string(request),
         StreamSource.Live(ep, key) => open_live_call(ep, key, request),
         StreamSource.Scripted(bodies) => open_scripted_call(bodies, index),
     };
@@ -323,6 +377,7 @@ defn stream_call_open_buffer(src: StreamSource, index: Int, body: StringBuilder)
     [body.used >= 0][is_ok(term) || is_err(term)] -> Result<StreamCall, String> {
     when index < 0 { term Err("negative call index"); };
     term match src {
+        StreamSource.Subscription => subscription_stream(ByteBuf { ptr: body.ptr, len: body.used, cap: body.used }),
         StreamSource.Live(ep, key) => open_live_buffer(ep, key, body),
         StreamSource.Scripted(bodies) => open_scripted_call(bodies, index),
     };
