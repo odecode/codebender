@@ -15,8 +15,8 @@
 //   5. the non-tty degradation is the plain renderer (no ANSI bytes); the ANSI
 //      frame builder is pinned separately with ESC shown as `<E>`;
 //   6. `scroll` shifts the transcript window;
-//   7. the display mode (issue #114): 'm' toggles full <-> compact; the default
-//      is full; compact drops a tool result's file contents and ellipsises a
+//   7. the display mode (issue #114): 'v' toggles compact <-> full; the default
+//      is compact; compact drops a tool result's file contents and ellipsises a
 //      tool call's long argument values to one line, keeping every key.
 //
 // There is deliberately no interpreter `test` block: `brievc test`'s typed path
@@ -260,15 +260,13 @@ node main [done == false][done == true] {
     println!("ansi=" + tv_escape(ansi));
 
     // ── Scenario E: the compact display mode (issue #114) ────────────────
-    // 'm' flips the mode (the default is the full view); the compact frame
+    // 'v' flips the mode (the default is the compact view); the compact frame
     // drops the `read` result body (the file contents) but keeps every
     // tool-argument key, ellipsising a long value to one line.
     println!("== compact ==");
     println!("mode_default=" + tui_mode_label(st2.mode));
-    tui_toggle_mode(st2);
-    println!("mode_after_m=" + tui_mode_label(st2.mode));
     let compact: String = render_frame_plain(st2, TV_COLS, TV_ROWS);
-    println!("compact_has_file_contents=" + tv_bool(tv_has(compact, "# Loop fixture rules")));
+    println!("compact_has_file_contents=" + tv_bool(tv_has(compact, "Only edit the target file")));
     println!("compact_frame=" + tv_escape(compact));
 
     // A tool call with long, multi-line argument values: each value is
@@ -284,9 +282,15 @@ node main [done == false][done == true] {
     println!("compact_edit_one_line=" + tv_bool(!tv_has(compact_edit, "\n")));
     println!("compact_edit_ellipsised=" + tv_bool(tv_has(compact_edit, "…")));
 
-    // Back to full: the toggle is symmetric and the default is restored.
+    // 'v' toggles to the full view (the `read` body returns); a second 'v'
+    // returns to compact (the default).
     tui_toggle_mode(st2);
-    println!("mode_after_second_m=" + tui_mode_label(st2.mode));
+    println!("mode_after_v=" + tui_mode_label(st2.mode));
+    let full: String = render_frame_plain(st2, TV_COLS, TV_ROWS);
+    println!("full_has_file_contents=" + tv_bool(tv_has(full, "Only edit the target file")));
+    println!("full_frame=" + tv_escape(full));
+    tui_toggle_mode(st2);
+    println!("mode_after_second_v=" + tui_mode_label(st2.mode));
 
     // Cleanup: the fixed /tmp artifacts do not accumulate.
     remove_file(TV_SESSION);

@@ -2,15 +2,13 @@
 
 The TUI rendered everything: the full body of a `read`, the full arguments of
 every tool call (an `edit`'s `old_string`/`new_string`, often multi-line), and
-all assistant/tool text. Issue #114 adds a second, more compact display mode,
-toggled by `m`.
+all assistant/tool text. Issue #114 adds a second, more compact display mode.
+The **compact** view is the default; **`v`** toggles to the full view.
 
 ## The two modes
 
-- **full** (the default, `TUI_MODE_FULL = 0`) — exactly as before. An untouched
-  TUI renders byte-for-byte what it rendered before #114.
-- **compact** (`TUI_MODE_COMPACT = 1`) — a render-time projection of the same
-  transcript:
+- **compact** (the default, `TUI_MODE_COMPACT = 1`) — a render-time projection
+  of the same transcript:
   - a tool **result**'s body (the file contents a `read` returns) is dropped,
     leaving only its `[result ok]`/`[result error]` marker line;
   - a tool **call** keeps its name, but each string argument VALUE is
@@ -18,6 +16,7 @@ toggled by `m`.
     "old_string":"this is a lo…","new_string":"this is a lo…}`. Every attribute
     key survives; only values shrink;
   - assistant and tool messages, the user line, and `turn_end` are unchanged.
+- **full** (`TUI_MODE_FULL = 0`) — exactly as before #114. `v` toggles to it.
 
 ## Where it lives
 
@@ -34,8 +33,8 @@ toggled by `m`.
   `args` JSON that copies keys verbatim and shortens `"…"` string values longer
   than `TUI_ARG_VALUE_MAX` (16 bytes, incl. the 3-byte `…`) to that width with
   a trailing ellipsis. A non-object or malformed body is returned verbatim.
-- the status line now carries `mode=<full|compact>`; `m` is the keybinding in
-  `src/agent/tui.bv`'s `tui_key_loop` (`TUI_KEY_M = 109`).
+- the status line now carries `mode=<full|compact>`; `v` is the keybinding in
+  `src/agent/tui.bv`'s `tui_key_loop` (`TUI_KEY_V = 118`).
 
 ## Acceptance
 
@@ -43,8 +42,7 @@ toggled by `m`.
 modes and asserts:
 
 ```
-mode_default=full              # the default is the current full view
-mode_after_m=compact
+mode_default=compact           # the default is the compact view
 compact_has_file_contents=false   # the `read` body (AGENTS.md) is gone
 compact_frame=...              # tool call, marker, assistant, turn_end kept
 compact_edit=[tool] edit {"path":"src/client.bv","old_string":"this is a lo…,"new_string":"this is a lo…}
@@ -53,7 +51,10 @@ compact_edit_has_old=true
 compact_edit_has_new=true
 compact_edit_one_line=true     # no newline in the call
 compact_edit_ellipsised=true
-mode_after_second_m=full       # the toggle is symmetric
+mode_after_v=full              # `v` shows the full view
+full_has_file_contents=true    # the `read` body returns
+full_frame=...
+mode_after_second_v=compact    # the toggle is symmetric
 ```
 
 The `mode=` status-line token also shifts `tests/tier1/tui.golden` and

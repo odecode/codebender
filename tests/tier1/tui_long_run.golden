@@ -3,202 +3,202 @@
 [turn_end] stop in=0 out=0
 
 
-[idle] mode=full model=test/model steps=[assistant] a0
+[idle] mode=compact model=test/model ste[assistant] a0
 [turn_end] stop in=0 out=0
 [user] u1
 [assistant] a1
 [turn_end] stop in=1 out=2
-[idle] mode=full model=test/model steps=[assistant] a1
+[idle] mode=compact model=test/model ste[assistant] a1
 [turn_end] stop in=1 out=2
 [user] u2
 [assistant] a2
 [turn_end] stop in=2 out=4
-[idle] mode=full model=test/model steps=[assistant] a2
+[idle] mode=compact model=test/model ste[assistant] a2
 [turn_end] stop in=2 out=4
 [user] u3
 [assistant] a3
 [turn_end] stop in=3 out=6
-[idle] mode=full model=test/model steps=[assistant] a3
+[idle] mode=compact model=test/model ste[assistant] a3
 [turn_end] stop in=3 out=6
 [user] u4
 [assistant] a4
 [turn_end] stop in=4 out=8
-[idle] mode=full model=test/model steps=[assistant] a4
+[idle] mode=compact model=test/model ste[assistant] a4
 [turn_end] stop in=4 out=8
 [user] u5
 [assistant] a5
 [turn_end] stop in=5 out=10
-[idle] mode=full model=test/model steps=[assistant] a5
+[idle] mode=compact model=test/model ste[assistant] a5
 [turn_end] stop in=5 out=10
 [user] u6
 [assistant] a6
 [turn_end] stop in=6 out=12
-[idle] mode=full model=test/model steps=[assistant] a6
+[idle] mode=compact model=test/model ste[assistant] a6
 [turn_end] stop in=6 out=12
 [user] u7
 [assistant] a7
 [turn_end] stop in=7 out=14
-[idle] mode=full model=test/model steps=[assistant] a7
+[idle] mode=compact model=test/model ste[assistant] a7
 [turn_end] stop in=7 out=14
 [user] u8
 [assistant] a8
 [turn_end] stop in=8 out=16
-[idle] mode=full model=test/model steps=[assistant] a8
+[idle] mode=compact model=test/model ste[assistant] a8
 [turn_end] stop in=8 out=16
 [user] u9
 [assistant] a9
 [turn_end] stop in=9 out=18
-[idle] mode=full model=test/model steps=[assistant] a9
+[idle] mode=compact model=test/model ste[assistant] a9
 [turn_end] stop in=9 out=18
 [user] u10
 [assistant] a10
 [turn_end] stop in=10 out=20
-[idle] mode=full model=test/model steps=[assistant] a10
+[idle] mode=compact model=test/model ste[assistant] a10
 [turn_end] stop in=10 out=20
 [user] u11
 [assistant] a11
 [turn_end] stop in=11 out=22
-[idle] mode=full model=test/model steps=[assistant] a11
+[idle] mode=compact model=test/model ste[assistant] a11
 [turn_end] stop in=11 out=22
 [user] u12
 [assistant] a12
 [turn_end] stop in=12 out=24
-[idle] mode=full model=test/model steps=[assistant] a12
+[idle] mode=compact model=test/model ste[assistant] a12
 [turn_end] stop in=12 out=24
 [user] u13
 [assistant] a13
 [turn_end] stop in=13 out=26
-[idle] mode=full model=test/model steps=[assistant] a13
+[idle] mode=compact model=test/model ste[assistant] a13
 [turn_end] stop in=13 out=26
 [user] u14
 [assistant] a14
 [turn_end] stop in=14 out=28
-[idle] mode=full model=test/model steps=[assistant] a14
+[idle] mode=compact model=test/model ste[assistant] a14
 [turn_end] stop in=14 out=28
 [user] u15
 [assistant] a15
 [turn_end] stop in=15 out=30
-[idle] mode=full model=test/model steps=[assistant] a15
+[idle] mode=compact model=test/model ste[assistant] a15
 [turn_end] stop in=15 out=30
 [user] u16
 [assistant] a16
 [turn_end] stop in=16 out=32
-[idle] mode=full model=test/model steps=[assistant] a16
+[idle] mode=compact model=test/model ste[assistant] a16
 [turn_end] stop in=16 out=32
 [user] u17
 [assistant] a17
 [turn_end] stop in=17 out=34
-[idle] mode=full model=test/model steps=[assistant] a17
+[idle] mode=compact model=test/model ste[assistant] a17
 [turn_end] stop in=17 out=34
 [user] u18
 [assistant] a18
 [turn_end] stop in=18 out=36
-[idle] mode=full model=test/model steps=[assistant] a18
+[idle] mode=compact model=test/model ste[assistant] a18
 [turn_end] stop in=18 out=36
 [user] u19
 [assistant] a19
 [turn_end] stop in=19 out=38
-[idle] mode=full model=test/model steps=[assistant] a19
+[idle] mode=compact model=test/model ste[assistant] a19
 [turn_end] stop in=19 out=38
 [user] u20
 [assistant] a20
 [turn_end] stop in=20 out=40
-[idle] mode=full model=test/model steps=[assistant] a20
+[idle] mode=compact model=test/model ste[assistant] a20
 [turn_end] stop in=20 out=40
 [user] u21
 [assistant] a21
 [turn_end] stop in=21 out=42
-[idle] mode=full model=test/model steps=[assistant] a21
+[idle] mode=compact model=test/model ste[assistant] a21
 [turn_end] stop in=21 out=42
 [user] u22
 [assistant] a22
 [turn_end] stop in=22 out=44
-[idle] mode=full model=test/model steps=[assistant] a22
+[idle] mode=compact model=test/model ste[assistant] a22
 [turn_end] stop in=22 out=44
 [user] u23
 [assistant] a23
 [turn_end] stop in=23 out=46
-[idle] mode=full model=test/model steps=[assistant] a23
+[idle] mode=compact model=test/model ste[assistant] a23
 [turn_end] stop in=23 out=46
 [user] u24
 [assistant] a24
 [turn_end] stop in=24 out=48
-[idle] mode=full model=test/model steps=[assistant] a24
+[idle] mode=compact model=test/model ste[assistant] a24
 [turn_end] stop in=24 out=48
 [user] u25
 [assistant] a25
 [turn_end] stop in=25 out=50
-[idle] mode=full model=test/model steps=[assistant] a25
+[idle] mode=compact model=test/model ste[assistant] a25
 [turn_end] stop in=25 out=50
 [user] u26
 [assistant] a26
 [turn_end] stop in=26 out=52
-[idle] mode=full model=test/model steps=[assistant] a26
+[idle] mode=compact model=test/model ste[assistant] a26
 [turn_end] stop in=26 out=52
 [user] u27
 [assistant] a27
 [turn_end] stop in=27 out=54
-[idle] mode=full model=test/model steps=[assistant] a27
+[idle] mode=compact model=test/model ste[assistant] a27
 [turn_end] stop in=27 out=54
 [user] u28
 [assistant] a28
 [turn_end] stop in=28 out=56
-[idle] mode=full model=test/model steps=[assistant] a28
+[idle] mode=compact model=test/model ste[assistant] a28
 [turn_end] stop in=28 out=56
 [user] u29
 [assistant] a29
 [turn_end] stop in=29 out=58
-[idle] mode=full model=test/model steps=[assistant] a29
+[idle] mode=compact model=test/model ste[assistant] a29
 [turn_end] stop in=29 out=58
 [user] u30
 [assistant] a30
 [turn_end] stop in=30 out=60
-[idle] mode=full model=test/model steps=[assistant] a30
+[idle] mode=compact model=test/model ste[assistant] a30
 [turn_end] stop in=30 out=60
 [user] u31
 [assistant] a31
 [turn_end] stop in=31 out=62
-[idle] mode=full model=test/model steps=[assistant] a31
+[idle] mode=compact model=test/model ste[assistant] a31
 [turn_end] stop in=31 out=62
 [user] u32
 [assistant] a32
 [turn_end] stop in=32 out=64
-[idle] mode=full model=test/model steps=[assistant] a32
+[idle] mode=compact model=test/model ste[assistant] a32
 [turn_end] stop in=32 out=64
 [user] u33
 [assistant] a33
 [turn_end] stop in=33 out=66
-[idle] mode=full model=test/model steps=[assistant] a33
+[idle] mode=compact model=test/model ste[assistant] a33
 [turn_end] stop in=33 out=66
 [user] u34
 [assistant] a34
 [turn_end] stop in=34 out=68
-[idle] mode=full model=test/model steps=[assistant] a34
+[idle] mode=compact model=test/model ste[assistant] a34
 [turn_end] stop in=34 out=68
 [user] u35
 [assistant] a35
 [turn_end] stop in=35 out=70
-[idle] mode=full model=test/model steps=[assistant] a35
+[idle] mode=compact model=test/model ste[assistant] a35
 [turn_end] stop in=35 out=70
 [user] u36
 [assistant] a36
 [turn_end] stop in=36 out=72
-[idle] mode=full model=test/model steps=[assistant] a36
+[idle] mode=compact model=test/model ste[assistant] a36
 [turn_end] stop in=36 out=72
 [user] u37
 [assistant] a37
 [turn_end] stop in=37 out=74
-[idle] mode=full model=test/model steps=[assistant] a37
+[idle] mode=compact model=test/model ste[assistant] a37
 [turn_end] stop in=37 out=74
 [user] u38
 [assistant] a38
 [turn_end] stop in=38 out=76
-[idle] mode=full model=test/model steps=[assistant] a38
+[idle] mode=compact model=test/model ste[assistant] a38
 [turn_end] stop in=38 out=76
 [user] u39
 [assistant] a39
 [turn_end] stop in=39 out=78
-[idle] mode=full model=test/model steps=blocks=120
+[idle] mode=compact model=test/model steblocks=120
 expected=120
 pending_empty=true
 transcript_len=2204
@@ -209,7 +209,7 @@ status=idle
 
 
 
-[idle] mode=full model=test/model steps=st2_blocks=1
+[idle] mode=compact model=test/model stest2_blocks=1
 st2_transcript=[user] only
 pending_tail_preserved=true
 pending_scroll_preserved=true

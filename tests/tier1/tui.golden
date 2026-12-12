@@ -5,49 +5,49 @@
 
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 1 --
 [user] Say hello.
 [assistant] Hel
 
 
 
-[streaming] mode=full model=openrouter/d
+[streaming] mode=compact model=openroute
 -- frame 2 --
 [user] Say hello.
 [assistant] Hello, 
 
 
 
-[streaming] mode=full model=openrouter/d
+[streaming] mode=compact model=openroute
 -- frame 3 --
 [user] Say hello.
 [assistant] Hello, world!
 
 
 
-[streaming] mode=full model=openrouter/d
+[streaming] mode=compact model=openroute
 -- frame 4 --
 [user] Say hello.
 [assistant] Hello, world!
 
 
 
-[streaming] mode=full model=openrouter/d
+[streaming] mode=compact model=openroute
 -- frame 5 --
 [user] Say hello.
 [assistant] Hello, world!
 
 
 
-[streaming] mode=full model=openrouter/d
+[streaming] mode=compact model=openroute
 -- frame 6 --
 [user] Say hello.
 [assistant] Hello, world!
 [turn_end] stop in=11 out=7
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 incremental=true
 text: ok=true reason=stop steps=1
 == tool frames ==
@@ -57,108 +57,107 @@ text: ok=true reason=stop steps=1
 
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 1 --
 [user] Read the fixture.
 
 
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 2 --
 [user] Read the fixture.
 
 
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 3 --
 [user] Read the fixture.
 
 
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 4 --
 [user] Read the fixture.
 [tool] read {"path":"AGENTS.md"}
 
 
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 5 --
-# Loop fixture rules
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 
-Only edit the target file the user names
-.
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 6 --
-# Loop fixture rules
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 
-Only edit the target file the user names
-.
 
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 -- frame 7 --
-
-Only edit the target file the user names
-.
-
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 [assistant] Read the fixture.
-[streaming] mode=full model=openrouter/d
+
+[streaming] mode=compact model=openroute
 -- frame 8 --
-
-Only edit the target file the user names
-.
-
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 [assistant] Read the fixture.
-[streaming] mode=full model=openrouter/d
+
+[streaming] mode=compact model=openroute
 -- frame 9 --
-
-Only edit the target file the user names
-.
-
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 [assistant] Read the fixture.
-[streaming] mode=full model=openrouter/d
--- frame 10 --
-Only edit the target file the user names
-.
 
+[streaming] mode=compact model=openroute
+-- frame 10 --
+[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 [assistant] Read the fixture.
 [turn_end] stop in=20 out=5
-[idle] mode=full model=openrouter/deepse
+[idle] mode=compact model=openrouter/dee
 tool_incremental=true
 tool: ok=true reason=stop steps=2 in=20 out=5
 == scroll ==
-scrolled_up_2=# Loop fixture rules
-
-Only edit the target file the user names
-.
-
-[idle] mode=full model=openrouter/deepse
-scrolled_down_1=
-Only edit the target file the user names
-.
-
+scrolled_up_2=[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
 [assistant] Read the fixture.
-[idle] mode=full model=openrouter/deepse
+[turn_end] stop in=20 out=5
+[idle] mode=compact model=openrouter/dee
+scrolled_down_1=[user] Read the fixture.
+[tool] read {"path":"AGENTS.md"}
+[result ok]
+[assistant] Read the fixture.
+[turn_end] stop in=20 out=5
+[idle] mode=compact model=openrouter/dee
 scroll_floor=0
 == status ==
-status_line=[idle] mode=full model=openrouter/deepse
+status_line=[idle] mode=compact model=openrouter/dee
 ansi_has_clear=true
 ansi_has_bold=true
 ansi_has_status=true
-ansi=<E>[2J<E>[HOnly edit the target file the user names<E>[K
-.<E>[K
-<E>[K
+ansi=<E>[2J<E>[H[user] Read the fixture.<E>[K
+[tool] read {"path":"AGENTS.md"}<E>[K
+[result ok]<E>[K
 [assistant] Read the fixture.<E>[K
 [turn_end] stop in=20 out=5<E>[K
-<E>[1m[idle] mode=full model=openrouter/deepse<E>[0m
+<E>[1m[idle] mode=compact model=openrouter/dee<E>[0m
 
 == compact ==
-mode_default=full
-mode_after_m=compact
+mode_default=compact
 compact_has_file_contents=false
 compact_frame=[user] Read the fixture.
 [tool] read {"path":"AGENTS.md"}
@@ -172,4 +171,12 @@ compact_edit_has_old=true
 compact_edit_has_new=true
 compact_edit_one_line=true
 compact_edit_ellipsised=true
-mode_after_second_m=full
+mode_after_v=full
+full_has_file_contents=true
+full_frame=Only edit the target file the user names
+.
+
+[assistant] Read the fixture.
+[turn_end] stop in=20 out=5
+[idle] mode=full model=openrouter/deepse
+mode_after_second_v=compact

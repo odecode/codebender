@@ -20,8 +20,8 @@ structured, and the exact commands that prove it on the pinned toolchain
     projected and the frame repainted **after each step** (nothing is buffered
     to the end of the turn).
   - `tui_interactive` / `tui_key_loop` — the raw-mode key loop (`q`, Ctrl-C,
-    Ctrl-D quit; `j`/`k` and the arrow keys scroll; `m` toggles the display
-    mode, issue #114; Enter submits; DEL edits).
+    Ctrl-D quit; `j`/`k` and the arrow keys scroll; `v` toggles the display
+    mode (compact by default), issue #114; Enter submits; DEL edits).
   - `tui_run_lines` — the non-tty / scripted session driver (one turn per stdin
     line).
 - **`src/agent/term.bv`** — added `read_key()` and `KEY_EOF`, a thin wrapper

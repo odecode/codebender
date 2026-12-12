@@ -16,8 +16,8 @@ const TUI_MIN_ROWS: Int = 2;
 
 // ── display-mode constants (issue #114) ──────────────────────────────────
 
-// The two views of the same transcript. `TUI_MODE_FULL` is the default, so an
-// untouched TUI renders exactly as before.
+// The two views of the same transcript. `TUI_MODE_COMPACT` is the default, so
+// an untouched TUI renders the compact view; `v` toggles to the full view.
 const TUI_MODE_FULL: Int = 0;
 const TUI_MODE_COMPACT: Int = 1;
 
@@ -29,9 +29,9 @@ const TUI_ARG_VALUE_MAX: Int = 16;
 // The single-glyph ellipsis (U+2026, 3 UTF-8 bytes).
 const TUI_ELLIPSIS: String = "…";
 
-// tui_mode_toggle — flip `full` <-> `compact`. Any value that is not
-// `TUI_MODE_COMPACT` toggles to compact (the default and only other mode is
-// full), so the result is always one of the two known modes.
+// tui_mode_toggle — flip `compact` <-> `full`. Any value that is not
+// `TUI_MODE_COMPACT` toggles to compact, so the result is always one of the
+// two known modes.
 defn tui_mode_toggle(m: Int) [true][term == TUI_MODE_FULL || term == TUI_MODE_COMPACT] -> Int {
     when m == TUI_MODE_COMPACT { term TUI_MODE_FULL; };
     term TUI_MODE_COMPACT;
@@ -90,12 +90,12 @@ const TUI_ASSISTANT_PREFIX: String = "[assistant] ";
 
 // tui_new — a fresh state for `model` and `session`. The transcript is empty,
 // the status is "idle", the view follows the tail (`scroll` 0) and the display
-// mode is the default full view.
+// mode is the default compact view.
 defn tui_new(model: String, session: String)
     [true]
     [term.model == model && term.session == session && term.blocks.Count#() == 0
         && term.pending.used == 0 && term.scroll == 0 && term.quit == false
-        && term.mode == TUI_MODE_FULL]
+        && term.mode == TUI_MODE_COMPACT]
     -> TuiState
 {
     term TuiState {
@@ -110,7 +110,7 @@ defn tui_new(model: String, session: String)
         tokens_out: 0,
         scroll: 0,
         quit: false,
-        mode: TUI_MODE_FULL,
+        mode: TUI_MODE_COMPACT,
     };
 };
 
@@ -179,7 +179,7 @@ defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
 // result's body (file contents) is dropped to its `[result ok]` marker, and a
 // tool call keeps its name but its argument VALUES are ellipsised to one line.
 // Every attribute key survives — only the values shrink. Because the projection
-// happens at render time, pressing `m` re-renders the whole transcript,
+// happens at render time, pressing `v` re-renders the whole transcript,
 // including the blocks recorded before the toggle.
 
 // tui_str_end — the offset just past the JSON string value whose opening quote
