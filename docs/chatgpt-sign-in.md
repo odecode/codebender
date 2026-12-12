@@ -43,16 +43,12 @@ For a focused check on the pinned checkout, run
 ```bash
 scripts/pin-check.sh
 scripts/build.sh build/chatgpt
-scripts/test.sh tests/tier1/chatgpt_responses.bv tests/tier1/stream_live.bv
-../briev-synced-main/target/release/brievc build tests/tier1/chatgpt_identity.bv --out build/chatgpt-tests --stdlib-path ../briev-synced-main/lib
-build/chatgpt-tests/chatgpt_identity | diff -u tests/tier1/chatgpt_identity.golden -
+scripts/test.sh -j 2 tests/tier1/chatgpt_identity.bv tests/tier1/chatgpt_responses.bv tests/tier1/stream_live.bv
 ```
 
-The pinned `brievc test` command drops libraries declared with `#Link` during
-its separate link step. This affects the identity test and existing tests
-that link the live authentication path, including `cli_run`. The normal
-native build resolves libcrypto. The full suite and a personal-account
-consent flow were outside this validation. [Briev issue #237](https://github.com/Randozart/briev-lang/issues/237)
+The identity test uses local key and token fixtures. The pinned test runner
+uses the native build driver to link the OpenSSL routines declared with
+`#Link<crypto>`. [Briev issue #237](https://github.com/Randozart/briev-lang/issues/237)
 
 `scripts/test.sh tests/tier1/tui_model_picker.bv` passed. A separate
 pseudo-terminal check exercised the native TUI against a local Briev provider
