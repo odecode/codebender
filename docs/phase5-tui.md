@@ -20,7 +20,8 @@ structured, and the exact commands that prove it on the pinned toolchain
     projected and the frame repainted **after each step** (nothing is buffered
     to the end of the turn).
   - `tui_interactive` / `tui_key_loop` — the raw-mode key loop (`q`, Ctrl-C,
-    Ctrl-D quit; `j`/`k` and the arrow keys scroll; Enter submits; DEL edits).
+    Ctrl-D quit; `j`/`k` and the arrow keys scroll; `v` toggles the display
+    mode (compact by default), issue #114; Enter submits; DEL edits).
   - `tui_run_lines` — the non-tty / scripted session driver (one turn per stdin
     line).
 - **`src/agent/term.bv`** — added `read_key()` and `KEY_EOF`, a thin wrapper
@@ -98,9 +99,11 @@ before the commit).
 ## Compiler note (non-blocking)
 
 The build emits a `has no observable effect` warning for `tui_on_delta`,
-`tui_scroll_up`, and `tui_scroll_down` — functions whose only effect is a write
+`tui_scroll_up`, `tui_scroll_down`, and `tui_toggle_mode` — functions whose
+only effect is a write
 to a field of the `TuiState` `obj` through its setters. The warning is a false
-positive: the built binary applies the deltas and scrolls correctly (the golden
+positive: the built binary applies the deltas, scrolls and mode flips correctly
+(the golden
 pins both). The liveness analysis does not treat an `obj`-field write reached
 through a setter as observable. This is not blocking and no workaround was
 added; it is recorded here.
