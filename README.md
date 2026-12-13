@@ -157,6 +157,10 @@ A test path compiles **only that file and its imports**, so the fast inner loop
 is `brievc check <file>` (~7 s) or a single-file test; run the full suite once,
 before committing.
 
+## Android client
+
+See [Codebender for Android](mobile/README.md) to build the app and pair it with the Linux companion.
+
 ## Layout
 
 ```
@@ -165,6 +169,7 @@ src/
   agent/            turn loop, event protocol, session, TUI, terminal, audit, bounded execution
   model/            OpenAI-compatible client, streaming (SSE) assembly, live socket client
   tools/            read, write, edit (str_replace), glob, grep, bash
+mobile/             standalone Android client and Linux HTTPS companion
 tests/tier1/        *.bv tests with .golden stdout pins
 scripts/            build / test / pin-check / relay (bash plumbing)
 docs/               design notes, stdlib gaps, the upstream-bug process
