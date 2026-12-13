@@ -1,0 +1,32 @@
+# Codebender for Android
+
+A standalone Android 8+ client and a single-user Linux companion for [Codebender](https://github.com/odecode/codebender/tree/a8a1c48). The phone handles the conversation. Your machine runs the original Briev executable with its existing environment, tools, working directory and model credentials. No harness changes are required.
+
+## Connect
+
+1. Build the debug APK as described below, then install it on Android. The app only requests internet access.
+2. On the machine where the TUI works, use the absolute path to this directory’s `companion.py`. Use the same shell environment and keep the usual model relay running. You'll need Python 3.9+ and OpenSSL. Run `hostname -I` to find the machine's private IPv4 address or `tailscale ip -4` for Tailscale.
+3. In the directory you want Codebender to work in, run the following command, replacing the address and paths.
+
+```sh
+python3 /path/to/codebender/mobile/companion.py 192.168.1.42 --binary ~/codebender/build/codebender
+```
+
+If `codebender` is on PATH you can omit `--binary`. If you normally use a launcher such as `codebender-live`, pass its executable path to `--binary` so it can set up the relay and model environment. Leave the companion running. Use the same trusted Wi-Fi network or a private VPN on both devices. Allow TCP port 8743 from the phone only. Use --port to change it. Never forward this port to the public internet.
+
+4. Transfer the entire printed code privately to the phone, paste it into the app and tap **Connect**. Try “Summarize this repository without editing anything.” Tap a tool row to inspect arguments and output. Select text to copy it. The square stops the active process group. Changes already made remain on disk.
+5. The plus button starts a fresh chat. Closing the app leaves work running. Reopen to catch up. Ctrl+C on the computer stops the companion. Each restart clears the in-memory chat and reuses the saved pairing credentials. If the address or port changes, paste the updated printed code. Tap the retry status or use the top-right menu to pair again.
+
+## Trust and limits
+
+Treat the code like a password. It contains the address, a SHA-256 certificate pin and a random bearer token. Anyone with it and network access can direct Codebender with your account's permissions. Use a restricted account or isolated workspace for sensitive projects. The working directory is not a sandbox. The app stores the code in private preferences with backups disabled. Forgetting it removes the local copy. To revoke access, stop the companion, run `python3 /path/to/codebender/mobile/companion.py --rotate-key`, then start it again and pair with the newly printed code. Use the same `--state-dir` option for both commands if you set one. Credentials are stored in the user state directory (`~/.local/state/codebender-mobile` by default, or under `$XDG_STATE_HOME` if set). Model calls and Codebender's own session and wire files on the host still follow its usual behavior.
+
+There is one active chat per companion. The app uses HTTPS long polling with a cursor. The transcript stays in companion memory until reset or exit. Very large transcripts can consume memory on both devices. This version has no background notifications, existing TUI session import or approval prompts.
+
+At a8a1c48, serve reads through EOF before processing and starts with empty history. The companion launches one serve process per message, using a single physical input line. It includes recent successful exchanges as quoted JSON in follow-ups, keeping roughly 48,000 characters, up to 12,000 characters from each response and up to 2,000 per tool event. This can omit earlier details. It never submits earlier prompts as separate turns. Multiline input is encoded inside the request. Each message is limited to 16,000 characters.
+
+## Build and verification
+
+From this `mobile/` directory, set `ANDROID_HOME` and run `./build.sh` on Linux with JDK 17, Android SDK platform 35, build tools 35.0.0, zip and Bash. This produces Codebender.apk and verifies the signature. Keep the generated debug key under ~/.android for your own upgrades. If you installed an APK signed with a different key, uninstall it before installing your locally signed build. For a custom signing key set KEYSTORE and KEY_PASS.
+
+Run `JSON_JAR=/absolute/path/to/json-20240303.jar tests/test.sh` with the org.json library from Maven Central. This test runs the Java networking code on a JVM against the real HTTPS companion and a fake executable that replays the tool section of Codebender's tests/tier1/serve.golden. It checks bad pins and tokens, tool delivery, replay, multiline follow-up context, live output, cancellation, reset, and pairing credential persistence and rotation. It does not exercise Android UI or a live model.
