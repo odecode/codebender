@@ -28,7 +28,9 @@ class Chat:
         self.binary, self.root = binary, root
         self.changed = threading.Condition()
         self.process = None
+        self.model = ""
         self.reset()
+        self.model = self.active_model()
 
     def reset(self):
         self.chat = uuid.uuid4().hex
@@ -36,14 +38,45 @@ class Chat:
         self.history = []
         self.busy = self.cancelled = False
 
+    # probe — run the harness once and capture its stdout. Used for the model
+    # commands (`model`, `models`), which do not touch the chat session, so they
+    # are safe to run beside a serve turn. A non-zero exit is reported to the
+    # caller, not raised.
+    def probe(self, args):
+        try:
+            done = subprocess.run(
+                [self.binary, *args], cwd=self.root, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, timeout=30)
+        except Exception as exc:
+            return 1, str(exc)
+        return done.returncode, done.stdout.decode("utf-8", "replace").strip()
+
+    # clean_error — the harness prints failures as `error: <msg>` on stdout.
+    def clean_error(self, out):
+        return out[7:] if out.startswith("error: ") else (out or "the model command failed")
+
+    # active_model — the model this profile uses with no explicit `--model`:
+    # its saved ChatGPT model, or the built-in default. Empty only if the
+    # harness cannot be run at all.
+    def active_model(self):
+        code, out = self.probe(["model"])
+        return out if code == 0 else ""
+
     def emit(self, event):
         with self.changed:
             self.events.append(event)
             self.changed.notify_all()
 
     def action(self, request):
+        op = request["op"]
+        # The model commands run the harness (up to 30s) and must NOT hold
+        # `changed`: a concurrent long-poll would be starved past the client's
+        # read timeout. They also never touch the serve process or session.
+        if op == "models":
+            return self.list_models()
+        if op == "model":
+            return self.choose_model(request.get("model", ""))
         with self.changed:
-            op = request["op"]
             same = request.get("chat") == self.chat
             if op == "poll":
                 pos = int(request.get("pos", 0)) if same else 0
@@ -56,7 +89,8 @@ class Chat:
                 batch = self.events[pos:pos+512]
                 more = pos + len(batch) < len(self.events)
                 return dict(chat=self.chat, events=batch, pos=pos+len(batch),
-                            busy=self.busy or more, root=self.root.name)
+                            busy=self.busy or more, root=self.root.name,
+                            model=self.model)
             if not same:
                 raise ValueError()
             if op == "stop" and self.busy:
@@ -75,6 +109,44 @@ class Chat:
                 raise ValueError()
             self.changed.notify_all()
             return {}
+
+    # list_models — the catalog of ChatGPT models the phone can select, plus the
+    # active one. Raises ValueError (-> HTTP 409) when the harness reports a
+    # failure (for example, no signed-in profile or the relay down).
+    def list_models(self):
+        code, out = self.probe(["models"])
+        if code != 0 or not out:
+            raise ValueError(self.clean_error(out))
+        names = [n for n in out.split("\n") if n]
+        if not names:
+            raise ValueError("no available ChatGPT models")
+        return dict(models=names, model=self.model)
+
+    # choose_model — persist a new selection through the harness (`model <id>`),
+    # which validates the id shape and shares the TUI's per-profile preference.
+    # The companion is stricter than the TUI: it also requires the id to be in
+    # this profile's current catalog, so a client bug or a stale id can never
+    # pin a turn to a model the profile cannot use. An empty/missing id just
+    # reports the active model. The harness probes run outside the lock; only
+    # the `busy` guard and the final assignment are inside.
+    def choose_model(self, name):
+        name = (name or "").strip()
+        if not name:
+            return dict(model=self.model)
+        with self.changed:
+            if self.busy:
+                raise ValueError("a turn is in progress")
+        if name not in self.list_models()["models"]:
+            raise ValueError("not a selectable ChatGPT model: " + name)
+        code, out = self.probe(["model", name])
+        if code != 0 or out != name:
+            raise ValueError(self.clean_error(out))
+        with self.changed:
+            self.model = name
+            # No transcript event: `poll` reports the active model alongside
+            # `chat` and `busy`, so every polling client (and a reconnecting one)
+            # learns the new selection from the next poll.
+            return dict(model=name)
 
     def kill(self):
         if self.process:
@@ -100,9 +172,14 @@ class Chat:
                 with self.changed:
                     if self.cancelled:
                         return
+                    command = [self.binary, "serve", "--session", "mobile-" + self.chat]
+                    # Pin the turn to the selected model so a choice made between
+                    # turns applies to this one even if the saved default changes
+                    # under us. Empty means "use the harness default".
+                    if self.model:
+                        command += ["--model", self.model]
                     p = self.process = subprocess.Popen(
-                        [self.binary, "serve", "--session", "mobile-" + self.chat],
-                        cwd=self.root, stdin=inp, stdout=subprocess.PIPE,
+                        command, cwd=self.root, stdin=inp, stdout=subprocess.PIPE,
                         start_new_session=True)
                 with p.stdout:
                     for raw in p.stdout:
@@ -152,8 +229,16 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 128000:
                 raise ValueError()
             reply = self.server.chat.action(json.loads(self.rfile.read(size)))
-        except (ValueError, KeyError, TypeError, AttributeError):
-            self.send_error(409)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Surface the reason (e.g. "no available ChatGPT models") in the
+            # body so a client can show it instead of a bare status code.
+            message = str(exc) or "request rejected"
+            data = compact(dict(error=message)).encode()
+            self.send_response(409)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         data = compact(reply).encode()
         self.send_response(200)

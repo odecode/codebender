@@ -48,6 +48,7 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
     when cmd == "chat" { term true; };
     when cmd == "serve" { term true; };
     when cmd == "tui" { term true; };
+    when cmd == "model" { term true; };
     term false;
 };
 
@@ -58,6 +59,7 @@ defn print_help() -> Void {
     println!("  login      Continue with ChatGPT in your browser");
     println!("  login-status, logout   inspect or disconnect this ChatGPT profile");
     println!("  models     list ChatGPT models; press Ctrl-P in the TUI to choose one");
+    println!("  model      print the saved ChatGPT model (or `model <id>` to select one)");
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
@@ -260,7 +262,11 @@ defn serve_error(msg: String) -> Void {
 // is emitted as `{"type":"error",...}`.
 defn serve_command() -> Void {
     let args: List<String> = collect_args();
-    let pr: Result<ClientRequest, String> = parse_args(args, default_client_defaults());
+    // Match `tui`: when the user has saved a ChatGPT model for this profile and
+    // passes no `--model`, that saved model is the default. This is what makes
+    // a model chosen in one front end apply to the next `serve` turn.
+    let defaults = client_defaults_for_model(saved_subscription_model());
+    let pr: Result<ClientRequest, String> = parse_args(args, defaults);
     when is_err(pr) {
         serve_error(unwrap_err(pr));
         term;
@@ -421,6 +427,47 @@ defn provider_source(model: String) [true][model_source_live(term)] -> ModelSour
     term ModelSource.Live(live_endpoint(), live_key());
 };
 
+// effective_model_id — the model this profile uses with no explicit `--model`:
+// its saved ChatGPT model, or the built-in default. `effective_model_of` is the
+// pure precedence (src/client.bv); this binds it to the private store.
+defn effective_model_id() [true][term::Length > 0] -> String {
+    term effective_model_of(saved_subscription_model());
+};
+
+// model_command — the `model` subcommand: read or set the saved ChatGPT model
+// for the active profile.
+//
+//   codebender model            print the effective model id
+//   codebender model <id>       validate and save it as this profile's default
+//
+// The saved value is the same per-profile preference the TUI picker writes
+// (`model-<profile>`), so a selection here and a selection in the TUI agree.
+// Setting is write-only and off the hot path; a front end (the mobile
+// companion) calls it to switch models, then passes the returned id on with
+// `--model` when it runs a turn.
+defn model_command() -> Void {
+    let args: List<String> = collect_args();
+    when args.Count#() < 2 {
+        println!(effective_model_id());
+        term;
+    };
+    when args.Count#() > 2 {
+        println!("error: model takes at most one argument");
+        let _flushed = stdout_flush();
+        let _exit = SysCall#("ExitGroup", 1);
+        term;
+    };
+    let id: String = args[1];
+    when !save_subscription_model(id) {
+        println!("error: not a selectable ChatGPT model: " + id);
+        let _flushed = stdout_flush();
+        let _exit = SysCall#("ExitGroup", 1);
+        term;
+    };
+    println!(id);
+    term;
+};
+
 defn show_login_result(r: Result<String,String>) [true] -> Void {
     when is_err(r) {
         println!("error: " + unwrap_err(r));
@@ -436,6 +483,9 @@ node main [done == false][done == true] {
     let cmd: String = entry_cmd();
     when cmd == "login" || cmd == "logout" || cmd == "login-status" { show_login_result(oauth_cli(cmd)); };
     when cmd == "models" { show_login_result(oauth_models()); };
+    when cmd == "model" {
+        model_command();
+    };
     when cmd == "version" {
         println!("codebender 0.0.1");
     };

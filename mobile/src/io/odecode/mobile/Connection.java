@@ -6,12 +6,20 @@ import java.security.*;
 import java.security.cert.*;
 import javax.net.ssl.*;
 import org.json.JSONObject;
+import org.json.JSONException;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 final class Connection {
     private final URL url;
     private final String token;
     private final SSLContext tls;
+
+    // Rejected — the companion answered a well-formed request with a non-200
+    // status. The body may carry `{"error":"..."}` (a model command) or nothing
+    // (a malformed request); `message` holds the server's reason when present.
+    static final class Rejected extends IOException {
+        Rejected(String reason) { super(reason == null || reason.isEmpty() ? "Request rejected" : reason); }
+    }
 
     Connection(String code) throws Exception {
         if (!code.matches("[0-9.]+:[0-9]{1,5}/[a-f0-9]{64}/[a-zA-Z0-9_-]{32}"))
@@ -53,14 +61,28 @@ final class Connection {
             byte[] data = request.toString().getBytes(UTF_8);
             http.setFixedLengthStreamingMode(data.length);
             try (OutputStream out = http.getOutputStream()) { out.write(data); }
-            if (http.getResponseCode() != 200) throw new IOException("Request rejected");
-            try (InputStream in = http.getInputStream()) {
-                ByteArrayOutputStream buf = new ByteArrayOutputStream();
-                byte[] chunk = new byte[8192];
-                int n;
-                while ((n = in.read(chunk)) != -1) buf.write(chunk, 0, n);
-                return new JSONObject(buf.toString("UTF-8"));
+            int status = http.getResponseCode();
+            InputStream in = status == 200 ? http.getInputStream() : http.getErrorStream();
+            String body = "";
+            if (in != null) {
+                try (InputStream stream = in) {
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[8192];
+                    int n;
+                    while ((n = stream.read(chunk)) != -1) buf.write(chunk, 0, n);
+                    body = buf.toString("UTF-8");
+                }
             }
+            if (status != 200) throw new Rejected(errorMessage(body));
+            return new JSONObject(body);
         } finally { http.disconnect(); }
+    }
+
+    // errorMessage — the companion's `{"error":"..."}` reason, or "" when the
+    // body is empty or not the shape this client expects.
+    private static String errorMessage(String body) {
+        if (body == null || body.isEmpty()) return "";
+        try { return new JSONObject(body).optString("error", ""); }
+        catch (JSONException e) { return ""; }
     }
 }

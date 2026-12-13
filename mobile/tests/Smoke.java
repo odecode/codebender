@@ -27,6 +27,8 @@ public class Smoke {
             for(Object e : poll()) all.put(e);
         } while(cursor.getBoolean("busy"));
         assert all.length()==5 && all.getJSONObject(2).getBoolean("ok");
+        // The active model rides every poll response.
+        assert cursor.getString("model").equals("chatgpt/alpha");
         cursor = new JSONObject();
         assert poll().length()==5;
         call("send","follow\nup");
@@ -39,6 +41,27 @@ public class Smoke {
         assert poll().getJSONObject(0).getString("reason").equals("stopped");
         call("new","");
         assert poll().length()==0;
-        System.out.println("PASS: certificate pin, auth, tool events, replay, follow-up, live delta, stop, reset");
+
+        // Model picker: the catalog, the active model, and switching. The
+        // companion runs the harness `model`/`models` commands; the fake binary
+        // stands in for them.
+        JSONObject catalog = client.post(new JSONObject().put("op","models"));
+        JSONArray models = catalog.getJSONArray("models");
+        assert models.length()==2 && models.getString(0).equals("chatgpt/alpha");
+        assert catalog.getString("model").equals("chatgpt/alpha");
+        // Selecting a model persists it and reports it; the next poll agrees.
+        JSONObject picked = client.post(new JSONObject().put("op","model").put("model","chatgpt/beta"));
+        assert picked.getString("model").equals("chatgpt/beta");
+        assert poll().length()==0 && cursor.getString("model").equals("chatgpt/beta");
+        // An unknown id is refused (409) and does not change the selection.
+        try {
+            client.post(new JSONObject().put("op","model").put("model","chatgpt/nope"));
+            throw new AssertionError();
+        } catch(Connection.Rejected expected) {
+            assert expected.getMessage().contains("not a selectable");
+        }
+        assert client.post(new JSONObject().put("op","model")).getString("model").equals("chatgpt/beta");
+        System.out.println("PASS: certificate pin, auth, tool events, replay, follow-up, "
+            + "live delta, stop, reset, model picker");
     }
 }
