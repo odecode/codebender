@@ -606,6 +606,9 @@ struct ServeTurn {
 defn emit_step(evs: List<Event>) -> Void {
     foreach i in 0..evs.Count#() {
         emit_event(evs[i]);
+        // Briev buffers stdout even across newlines. Publish each full record
+        // before the next model read or tool dispatch can block.
+        let _flushed = stdout_flush();
     };
     term;
 };
@@ -621,6 +624,8 @@ defn serve_output_step(st: TurnState)
         match pull {
             StreamStep.Delta(text) => {
                 emit_delta(text);
+                // Direct deltas bypass emit_step and may block inside this batch.
+                let _flushed = stdout_flush();
             },
             _ => { term apply_read(st, pull); },
         };
