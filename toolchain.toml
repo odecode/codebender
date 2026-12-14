@@ -9,17 +9,19 @@
 #
 # Upstream Briev main at 07ad74167 plus PR #236 (faster ownership analysis),
 # PR #245 (LLVM string globals), and PR #247 (interpreter string projections).
+# This pin also integrates shared type environments, call graph summaries,
+# and a worklist for HIR reclamation.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "integration/codebender-upstream-236"
-commit  = "1ff75d0b78a7598d435d39b74e4e8676aae56636"
+branch  = "integration/codebender-scaling"
+commit  = "2102a3e4826cac1a115c5370d7a36e2999d83c19"
 version = "1.0.0"
 
 # sha256 of the local brievc binary used to verify this pin.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "5faa4b4102bde1c2"
+binary_sha256_prefix = "f8df11efe013d9e6"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
