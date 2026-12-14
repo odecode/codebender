@@ -28,31 +28,31 @@ serve_wire_has_seed=true
 
 
 
-[idle] model=openrouter/deepseek/deepsee[user] seed
+[idle] mode=compact model=openrouter/dee[user] seed
 [assistant] tui seed
 
 
 
-[streaming] model=openrouter/deepseek/de[user] seed
+[streaming] mode=compact model=openroute[user] seed
 [assistant] tui seed
 [turn_end] stop in=4 out=1
 
 
-[idle] model=openrouter/deepseek/deepsee== tui ==
+[idle] mode=compact model=openrouter/dee== tui ==
 tui_seed count=3
 [user] more
 
 
 
 
-[idle] model=openrouter/deepseek/deepsee[user] more
+[idle] mode=compact model=openrouter/dee[user] more
 [assistant] tui more
 
 
 
-[streaming] model=openrouter/deepseek/de[user] more
+[streaming] mode=compact model=openroute[user] more
 [assistant] tui more
 [turn_end] stop in=4 out=2
 
 
-[idle] model=openrouter/deepseek/deepseetui_wire_has_seed=true
+[idle] mode=compact model=openrouter/deetui_wire_has_seed=true
