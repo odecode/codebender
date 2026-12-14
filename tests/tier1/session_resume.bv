@@ -1,0 +1,293 @@
+// session_resume — acceptance for issue #81: `run` / `chat` / `serve` / `tui`
+// continue a prior conversation across invocations.
+//
+// `load_session` (src/agent/session.bv) read a session file back into a
+// transcript but had no production caller: every client started from an empty
+// history, so `--session <id>` named only the WRITE target and a second run
+// began fresh. This fixture proves the resume half is wired:
+//
+//   1. an ABSENT session starts empty (no regression — a fresh session);
+//   2. two consecutive invocations with the same `--session <id>` continue the
+//      transcript: the second invocation's request body (captured from the D3
+//      wire sidecar) includes the FIRST turn's messages;
+//   3. a present-but-malformed session is an explicit Err, never silently
+//      truncated (the fail-fast policy, D4);
+//   4. `chat`/`serve`/`tui` thread the same loaded history.
+//
+// Deterministic and hermetic: the fixture repo (with its committed AGENTS.md)
+// supplies `cwd`, the scripted model replays canned SSE in memory, the
+// session/wire artifacts live at fixed /tmp paths and are removed before and
+// after, and no timings or run ids are printed.
+//
+// Fixture: tests/fixtures/loop/repo/AGENTS.md
+import "../../src/client.bv";
+import "../../src/agent/session.bv";
+import "../../src/agent/render.bv";
+import "../../src/agent/protocol.bv";
+import "../../src/agent/model_source.bv";
+import "../../src/agent/loop.bv";
+import "../../src/agent/tui.bv";
+import "std/os/fs.bv";
+import "std/result.bv";
+
+// SG_MODEL — the model id the scripted turns are configured with; it only
+// conditions the system prompt, which the assertions never print.
+const SG_MODEL: String = "openrouter/deepseek/deepseek-v4.1-flash";
+
+// SG_CWD — the fixture repo (holds AGENTS.md; read for the system prompt).
+const SG_CWD: String = "tests/fixtures/loop/repo";
+
+const SG_SESSION: String = "/tmp/codebender-resume-session.jsonl";
+const SG_WIRE1: String = "/tmp/codebender-resume-wire1.jsonl";
+const SG_WIRE2: String = "/tmp/codebender-resume-wire2.jsonl";
+const SG_WIRE3: String = "/tmp/codebender-resume-wire3.jsonl";
+const SG_CHAT_SESSION: String = "/tmp/codebender-resume-chat-session.jsonl";
+const SG_CHAT_WIRE: String = "/tmp/codebender-resume-chat-wire.jsonl";
+const SG_SERVE_SESSION: String = "/tmp/codebender-resume-serve-session.jsonl";
+const SG_SERVE_WIRE: String = "/tmp/codebender-resume-serve-wire.jsonl";
+const SG_TUI_SESSION: String = "/tmp/codebender-resume-tui-session.jsonl";
+const SG_TUI_WIRE: String = "/tmp/codebender-resume-tui-wire.jsonl";
+const SG_BAD: String = "/tmp/codebender-resume-bad.jsonl";
+
+// ── scripted SSE builders (the framing src/model/stream.bv settles) ──────
+
+// sg_sse — frame one JSON chunk as `data: <payload>` + blank line.
+defn sg_sse(payload: String) [true][term::Length >= payload::Length] -> String {
+    term "data: " + payload + "\n\n";
+};
+
+// sg_text — a content-only delta.
+defn sg_text(s: String) [true][term::Length >= s::Length] -> String {
+    term "{\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_quote(s) + "}}]}";
+};
+
+// sg_text_body — one SSE reply that is text-only and stops, with usage.
+defn sg_text_body(msg: String, uin: Int, uout: Int)
+    [uin >= 0 && uout >= 0]
+    [term::Length >= msg::Length]
+    -> String
+{
+    term sg_sse(sg_text(msg)) + sg_sse("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}")
+        + sg_sse("{\"choices\":[],\"usage\":{\"prompt_tokens\":" + (uin as String)
+            + ",\"completion_tokens\":" + (uout as String) + "}}")
+        + sg_sse("[DONE]");
+};
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+// sg_bool — Bool -> "true"/"false" for the golden lines.
+defn sg_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// sg_matches_at — does `needle` occur in `hay` at offset `at`?
+defn sg_matches_at(hay: String, needle: String, at: Int, j: Int)
+    [at >= 0 && j >= 0][term == true || term == false]
+    -> Bool
+{
+    when j >= needle::Length { term true; };
+    when at + j >= hay::Length { term false; };
+    when byte_at(hay, at + j) != byte_at(needle, j) { term false; };
+    term sg_matches_at(hay, needle, at, j + 1);
+};
+
+// sg_contains_from — does `hay` contain `needle` at or after index `i`?
+defn sg_contains_from(hay: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i + needle::Length > hay::Length { term false; };
+    when sg_matches_at(hay, needle, i, 0) { term true; };
+    term sg_contains_from(hay, needle, i + 1);
+};
+
+// sg_contains — does `hay` contain `needle` anywhere? Used to assert the
+// captured request body carries a prior message's content.
+defn sg_contains(hay: String, needle: String) [true][term == true || term == false] -> Bool {
+    when needle::Length == 0 { term true; };
+    term sg_contains_from(hay, needle, 0);
+};
+
+// sg_any_line_contains — does any line of `lines` contain `needle`?
+defn sg_any_line_contains(lines: List<String>, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when i >= lines.Count#() { term false; };
+    when sg_contains(lines[i], needle) { term true; };
+    term sg_any_line_contains(lines, needle, i + 1);
+};
+
+// sg_req — a ClientRequest for one scripted invocation. `scripted` is
+// non-empty so a chat/serve fold advances the scripted cursor across turns.
+defn sg_req(sub: String, prompt: String, scripted: String, session: String, wire: String)
+    [session::Length > 0 && wire::Length > 0]
+    [term.max_steps > 0 && term.session_path == session && term.wire_path == wire]
+    -> ClientRequest
+{
+    term ClientRequest {
+        cwd: SG_CWD,
+        subcommand: sub,
+        prompt: prompt,
+        raw: false,
+        session_path: session,
+        wire_path: wire,
+        model_id: SG_MODEL,
+        scripted_path: scripted,
+        max_steps: 8,
+    };
+};
+
+// sg_loaded_count — the message count of a transcript Result, or -1 on Err.
+defn sg_loaded_count(r: Result<List<Message>, String>)
+    [true][term >= -1]
+    -> Int
+{
+    when is_err(r) { term 0 - 1; };
+    term unwrap(r).Count#();
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    remove_file(SG_SESSION);
+    remove_file(SG_WIRE1);
+    remove_file(SG_WIRE2);
+    remove_file(SG_WIRE3);
+    remove_file(SG_CHAT_SESSION);
+    remove_file(SG_CHAT_WIRE);
+    remove_file(SG_BAD);
+
+    // ── 1. An absent session starts empty (no regression) ───────────────
+    let e0: Result<List<Message>, String> = resume_history(SG_SESSION);
+    println!("== absent ==");
+    println!("absent_ok=" + sg_bool(is_ok(e0))
+        + " absent_count=" + (sg_loaded_count(e0) as String));
+
+    // ── 2. First invocation: write a turn into the session ───────────────
+    let req1: ClientRequest = sg_req("run", "first", "", SG_SESSION, SG_WIRE1);
+    let bodies1: List<String> = [sg_text_body("first reply", 5, 2)];
+    let tr1: TurnResult = run_source(req1, ModelSource.Scripted(bodies1));
+    println!("== first ==");
+    println!("first ok=" + sg_bool(tr1.ok) + " steps=" + (tr1.steps as String)
+        + " messages=" + (tr1.messages.Count#() as String));
+
+    // The session file now holds the first transcript (system/user/assistant).
+    let r1: Result<List<Message>, String> = resume_history(SG_SESSION);
+    println!("resume1_count=" + (sg_loaded_count(r1) as String));
+
+    // ── 3. Second invocation continues the transcript ────────────────────
+    // `run_source_with` hands the loaded history to the loop as the turn's
+    // starting transcript, so the second request carries the first turn.
+    let req2: ClientRequest = sg_req("run", "second", "", SG_SESSION, SG_WIRE2);
+    let bodies2: List<String> = [sg_text_body("second reply", 6, 3)];
+    let tr2: TurnResult = run_source_with(req2, ModelSource.Scripted(bodies2), unwrap(r1));
+
+    println!("== second ==");
+    println!("second ok=" + sg_bool(tr2.ok) + " steps=" + (tr2.steps as String)
+        + " messages=" + (tr2.messages.Count#() as String));
+
+    // The captured request for the second turn is the proof: its body carries
+    // the first turn's messages. The D3 wire log escapes the body's quotes, so
+    // the needles below are quote-free (the first assistant reply, which only
+    // exists in the resumed history — a fresh turn would not include it).
+    let wire2: List<String> = unwrap(read_lines(SG_WIRE2));
+    println!("wire2_has_first_reply=" + sg_bool(sg_any_line_contains(wire2, "first reply", 0)));
+    println!("wire2_has_second_prompt=" + sg_bool(sg_any_line_contains(wire2, "second", 0)));
+
+    // Before/after: a fresh (non-resuming) invocation does NOT carry the first
+    // turn — the same request shape, empty history. This is the regression the
+    // resume wiring fixes.
+    let req3: ClientRequest = sg_req("run", "second", "", SG_SESSION, SG_WIRE3);
+    let tr3: TurnResult = run_source(req3, ModelSource.Scripted(bodies2));
+    let wire3: List<String> = unwrap(read_lines(SG_WIRE3));
+    println!("fresh_has_first_reply=" + sg_bool(sg_any_line_contains(wire3, "first reply", 0)));
+    println!("fresh_messages=" + (tr3.messages.Count#() as String));
+
+    remove_file(SG_BAD);
+
+    // ── 4. A malformed present session is an explicit Err ────────────────
+    write_file(SG_BAD, "{\"role\":\"user\",\"text\":\"ok\"}\nnot json\n");
+    let b: Result<List<Message>, String> = resume_history(SG_BAD);
+    println!("== malformed ==");
+    println!("bad_is_err=" + sg_bool(is_err(b)));
+    println!("bad_msg=" + unwrap_err(b));
+
+    // ── 5. chat threads the same loaded history ─────────────────────────
+    remove_file(SG_CHAT_SESSION);
+    remove_file(SG_CHAT_WIRE);
+    // Seed the chat session with one turn, then resume it.
+    let creq1: ClientRequest = sg_req("chat", "", "in-memory", SG_CHAT_SESSION, SG_CHAT_WIRE);
+    let cbodies1: List<String> = [sg_text_body("seed reply", 4, 1)];
+    let cr1: ChatResult = chat_lines(creq1, ModelSource.Scripted(cbodies1), cbodies1, ["seed"]);
+    let cseed: Result<List<Message>, String> = resume_history(SG_CHAT_SESSION);
+    println!("== chat ==");
+    println!("chat_seed ok=" + sg_bool(cr1.ok) + " count=" + (sg_loaded_count(cseed) as String));
+
+    let creq2: ClientRequest = sg_req("chat", "", "in-memory", SG_CHAT_SESSION, SG_CHAT_WIRE);
+    let cbodies2: List<String> = [sg_text_body("more reply", 4, 2)];
+    let cr2: ChatResult = chat_lines_with(creq2, ModelSource.Scripted(cbodies2), cbodies2,
+        ["more"], unwrap(cseed));
+    println!("chat_resumed ok=" + sg_bool(cr2.ok) + " messages="
+        + (cr2.messages.Count#() as String));
+
+    // ── 6. serve threads the same loaded history ────────────────────────
+    remove_file(SG_SERVE_SESSION);
+    remove_file(SG_SERVE_WIRE);
+    let sreq1: ClientRequest = sg_req("serve", "", "in-memory", SG_SERVE_SESSION, SG_SERVE_WIRE);
+    let sbodies1: List<String> = [sg_text_body("serve seed", 4, 1)];
+    let sr1: ChatResult = serve_session_with(sreq1, ModelSource.Scripted(sbodies1), sbodies1,
+        ["seed"], [], false);
+    let sseed: Result<List<Message>, String> = resume_history(SG_SERVE_SESSION);
+    println!("== serve ==");
+    println!("serve_seed ok=" + sg_bool(sr1.ok) + " count=" + (sg_loaded_count(sseed) as String));
+
+    let sreq2: ClientRequest = sg_req("serve", "", "in-memory", SG_SERVE_SESSION, SG_SERVE_WIRE);
+    let sbodies2: List<String> = [sg_text_body("serve more", 4, 2)];
+    let sr2: ChatResult = serve_session_with(sreq2, ModelSource.Scripted(sbodies2), sbodies2,
+        ["more"], unwrap(sseed), false);
+    let swire2: List<String> = unwrap(read_lines(SG_SERVE_WIRE));
+    println!("serve_resumed ok=" + sg_bool(sr2.ok) + " messages="
+        + (sr2.messages.Count#() as String));
+    println!("serve_wire_has_seed=" + sg_bool(sg_any_line_contains(swire2, "serve seed", 0)));
+
+    // ── 7. tui (non-tty plain path) threads the same loaded history ─────
+    remove_file(SG_TUI_SESSION);
+    remove_file(SG_TUI_WIRE);
+    let treq1: ClientRequest = sg_req("tui", "", "in-memory", SG_TUI_SESSION, SG_TUI_WIRE);
+    let tbodies1: List<String> = [sg_text_body("tui seed", 4, 1)];
+    let tcfg1: TurnConfig = make_turn_config(SG_CWD, SG_MODEL, registered_tools,
+        ModelSource.Scripted(tbodies1), SG_TUI_SESSION, SG_TUI_WIRE, 8);
+    let tst1: TuiState = tui_new(SG_MODEL, SG_TUI_SESSION);
+    let _t1: TuiState = tui_run_lines_with(tcfg1, ModelSource.Scripted(tbodies1), tbodies1,
+        true, ["seed"], [], tst1, 40, 6, false);
+    let tseed: Result<List<Message>, String> = resume_history(SG_TUI_SESSION);
+    println!("== tui ==");
+    println!("tui_seed count=" + (sg_loaded_count(tseed) as String));
+
+    let tbodies2: List<String> = [sg_text_body("tui more", 4, 2)];
+    let tcfg2: TurnConfig = make_turn_config(SG_CWD, SG_MODEL, registered_tools,
+        ModelSource.Scripted(tbodies2), SG_TUI_SESSION, SG_TUI_WIRE, 8);
+    let tst2: TuiState = tui_new(SG_MODEL, SG_TUI_SESSION);
+    let _t2: TuiState = tui_run_lines_with(tcfg2, ModelSource.Scripted(tbodies2), tbodies2,
+        true, ["more"], unwrap(tseed), tst2, 40, 6, false);
+    let twire2: List<String> = unwrap(read_lines(SG_TUI_WIRE));
+    println!("tui_wire_has_seed=" + sg_bool(sg_any_line_contains(twire2, "tui seed", 0)));
+
+    // Cleanup: the fixed /tmp artifacts do not accumulate.
+    remove_file(SG_SESSION);
+    remove_file(SG_WIRE1);
+    remove_file(SG_WIRE2);
+    remove_file(SG_WIRE3);
+    remove_file(SG_CHAT_SESSION);
+    remove_file(SG_CHAT_WIRE);
+    remove_file(SG_SERVE_SESSION);
+    remove_file(SG_SERVE_WIRE);
+    remove_file(SG_TUI_SESSION);
+    remove_file(SG_TUI_WIRE);
+    remove_file(SG_BAD);
+
+    done = true;
+    term;
+};
