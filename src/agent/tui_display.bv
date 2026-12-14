@@ -14,6 +14,40 @@ import { buf_slice_string } from "std/net/http.bv";
 // least two rows.
 const TUI_MIN_ROWS: Int = 2;
 
+// ── display-mode constants (issue #114) ──────────────────────────────────
+
+// The two views of the same transcript. `TUI_MODE_COMPACT` is the default, so
+// an untouched TUI renders the compact view. Ctrl-T toggles to the full view.
+const TUI_MODE_FULL: Int = 0;
+const TUI_MODE_COMPACT: Int = 1;
+
+// In compact mode a tool-argument string value is capped to this many bytes
+// (including room for the 3-byte ellipsis), so the field fits one display line:
+// `old_string: "this is a lon…"`. Every attribute key still survives.
+const TUI_ARG_VALUE_MAX: Int = 16;
+
+// The single-glyph ellipsis (U+2026, 3 UTF-8 bytes).
+const TUI_ELLIPSIS: String = "…";
+
+// tui_mode_toggle — flip `compact` <-> `full`. Any value that is not
+// `TUI_MODE_COMPACT` toggles to compact, so the result is always one of the
+// two known modes.
+defn tui_mode_toggle(m: Int) [true][term == TUI_MODE_FULL || term == TUI_MODE_COMPACT] -> Int {
+    when m == TUI_MODE_COMPACT { term TUI_MODE_FULL; };
+    term TUI_MODE_COMPACT;
+};
+
+// tui_is_compact — is `m` the compact view? True only for the compact mode.
+defn tui_is_compact(m: Int) [true][term == true || term == false] -> Bool {
+    term m == TUI_MODE_COMPACT;
+};
+
+// tui_mode_label — the one-word name a status line shows for `m`.
+defn tui_mode_label(m: Int) [true][term::Length > 0] -> String {
+    when tui_is_compact(m) { term "compact"; };
+    term "full";
+};
+
 // ── the display state ────────────────────────────────────────────────────
 
 // TuiState — the pure display model. The frame builders read it; the event
@@ -31,9 +65,11 @@ obj TuiState {
     tokens_out: Int;
     scroll: Int;
     quit: Bool;
+    mode: Int;
 
     defn set_blocks(v: List<String>) [true][blocks.Count#() == v.Count#()] { blocks = v; };
     defn set_pending(v: StringBuilder) [true][pending.used == v.used] { pending = v; };
+    defn set_model(v: String) [true][model == v] { model = v; };
     defn set_input(v: String) [true][input == v] { input = v; };
     defn set_status(v: String) [true][status == v] { status = v; };
     defn set_steps(v: Int) [true][steps == v] { steps = v; };
@@ -43,6 +79,7 @@ obj TuiState {
     };
     defn set_scroll(v: Int) [true][scroll == v] { scroll = v; };
     defn set_quit(v: Bool) [true][quit == v] { quit = v; };
+    defn set_mode(v: Int) [true][mode == v] { mode = v; };
 };
 
 // A zero pointer owns no allocation. Start a builder only on the first delta.
@@ -52,12 +89,93 @@ defn tui_no_pending() [true][term.ptr == 0 && term.used == 0] -> StringBuilder {
 
 const TUI_ASSISTANT_PREFIX: String = "[assistant] ";
 
+// ── color coding (issue #115) ────────────────────────────────────────────
+//
+// The transcript is color-coded per message kind and per tool type. The mapping
+// is pure: a block's SGR prefix is a function of its text (the "[kind] ..."
+// tag the event handlers already write) and the `ansi` flag — non-ANSI output
+// gets the empty prefix, so a pipe / `--json` viewer sees byte-identical text.
+//
+// ACCESSIBILITY. The maintainer is red–green color blind, so the scheme NEVER
+// emits red (no SGR 31 / 91 / 38;5;1). Assistant is green, user is blue, and
+// each tool type is its own hue drawn from the preferred palette
+// {blue, yellow, green, pink} plus cyan/white/bright variants:
+//
+//   user        blue   (34)      read    cyan           (36)
+//   assistant   green  (32)      edit    yellow         (33)
+//   result      white  (37)      grep    bright magenta (95)
+//   error       pink   (35)      glob    bright blue    (94)
+//   turn_end    none             write   bright yellow  (93)
+//                                bash    bright cyan    (96)
+//                                tree    bright green   (92)
+//                                other   pink           (35)
+//
+// Each block's SGR prefix is duplicated onto every wrapped display line (a
+// line can be split across rows), so a color never bleeds past its own block;
+// the frame's per-line `erase_to_end` and the final `reset()` close it.
+
+const TUI_TOOL_TAG: String = "[tool] ";
+const TUI_ASSISTANT_TAG: String = "[assistant] ";
+const TUI_USER_TAG: String = "[user] ";
+const TUI_RESULT_OK_TAG: String = "[result ok]";
+const TUI_RESULT_ERR_TAG: String = "[result error]";
+const TUI_ERROR_TAG: String = "[error] ";
+
+// tui_first_word_end — the index of the first space in `s` at or after `i`,
+// or `s`'s length when there is none.
+defn tui_first_word_end(s: String, i: Int)
+    [i >= 0][term >= i && term <= s::Length]
+    -> Int
+{
+    when i >= s::Length { term i; };
+    when byte_at(s, i) == 32 { term i; };
+    term tui_first_word_end(s, i + 1);
+};
+
+// tui_tool_name — the tool name in a "[tool] <name> ..." block, or "" when the
+// block is not a tool call. The name is the first word after the tag.
+defn tui_tool_name(block: String) [true][term::Length <= block::Length] -> String {
+    when !tui_starts_with(block, TUI_TOOL_TAG) { term ""; };
+    let p: Int = TUI_TOOL_TAG::Length;
+    let rest: String = block[p:block::Length];
+    term rest[0:tui_first_word_end(rest, 0)];
+};
+
+// tui_tool_color — the SGR prefix for tool `name`; an unknown tool gets the
+// generic pink. Never red (accessibility).
+defn tui_tool_color(name: String) [true][term::Length == 5] -> String {
+    when name == "read" { term fg_cyan(); };
+    when name == "edit" { term fg_yellow(); };
+    when name == "grep" { term fg_bright_magenta(); };
+    when name == "glob" { term fg_bright_blue(); };
+    when name == "write" { term fg_bright_yellow(); };
+    when name == "bash" { term fg_bright_cyan(); };
+    when name == "tree" { term fg_bright_green(); };
+    term fg_pink();
+};
+
+// tui_block_color — the SGR prefix for transcript `block`: by message kind and,
+// for a tool call, by tool type. Empty when `ansi` is false, so non-ANSI output
+// is unchanged.
+defn tui_block_color(block: String, ansi: Bool) [true][term::Length == 0 || term::Length == 5] -> String {
+    when !ansi { term ""; };
+    when tui_starts_with(block, TUI_ASSISTANT_TAG) { term fg_green(); };
+    when tui_starts_with(block, TUI_USER_TAG) { term fg_blue(); };
+    when tui_starts_with(block, TUI_TOOL_TAG) { term tui_tool_color(tui_tool_name(block)); };
+    when tui_starts_with(block, TUI_RESULT_OK_TAG) { term fg_white(); };
+    when tui_starts_with(block, TUI_RESULT_ERR_TAG) { term fg_white(); };
+    when tui_starts_with(block, TUI_ERROR_TAG) { term fg_pink(); };
+    term "";
+};
+
 // tui_new — a fresh state for `model` and `session`. The transcript is empty,
-// the status is "idle", and the view follows the tail (`scroll` 0).
+// the status is "idle", the view follows the tail (`scroll` 0) and the display
+// mode is the default compact view.
 defn tui_new(model: String, session: String)
     [true]
     [term.model == model && term.session == session && term.blocks.Count#() == 0
-        && term.pending.used == 0 && term.scroll == 0 && term.quit == false]
+        && term.pending.used == 0 && term.scroll == 0 && term.quit == false
+        && term.mode == TUI_MODE_COMPACT]
     -> TuiState
 {
     term TuiState {
@@ -72,6 +190,7 @@ defn tui_new(model: String, session: String)
         tokens_out: 0,
         scroll: 0,
         quit: false,
+        mode: TUI_MODE_COMPACT,
     };
 };
 
@@ -134,6 +253,139 @@ defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
     term "error";
 };
 
+// ── compact rendering (issue #114) ───────────────────────────────────────
+//
+// The compact view is a render-time projection of the same transcript: a tool
+// result's body (file contents) is dropped to its `[result ok]` marker, and a
+// tool call keeps its name but its argument VALUES are ellipsised to one line.
+// Every attribute key survives — only the values shrink. Because the projection
+// happens at render time, toggling the view re-renders the whole transcript,
+// including the blocks recorded before the toggle.
+
+// tui_str_end — the offset just past the JSON string value whose opening quote
+// is at `q`. A backslash escape passes two bytes; an unterminated string stops
+// at the end. Always in [q, s::Length].
+defn tui_str_end(s: String, q: Int) [q >= 0][term >= 0 && term <= s::Length] -> Int {
+    when q >= s::Length { term s::Length; };
+    when byte_at(s, q) == 34 { term q + 1; };
+    when byte_at(s, q) == 92 { term tui_str_end(s, q + 2); };
+    term tui_str_end(s, q + 1);
+};
+
+// tui_preceded_by_colon — is the nearest non-space byte before offset `q` a
+// `:`? A JSON string preceded by `:` is a member VALUE; one preceded by `{`, `,`
+// or `[` is a key or array element. (Offset 0 has nothing before it.)
+defn tui_preceded_by_colon(s: String, q: Int) [q >= 0][term == true || term == false] -> Bool {
+    when q == 0 { term false; };
+    let c: Int = byte_at(s, q - 1);
+    when c == 32 || c == 9 || c == 10 || c == 13 { term tui_preceded_by_colon(s, q - 1); };
+    term c == 58;
+};
+
+// tui_compact_value — the compact form of one argument value: a quoted string
+// longer than `TUI_ARG_VALUE_MAX` bytes is shortened to that width with a
+// trailing ellipsis (so it fits one line); every other value is verbatim. The
+// result is never longer than the value it was given.
+defn tui_compact_value(v: String) [true][term::Length <= v::Length] -> String {
+    when v::Length == 0 { term v; };
+    when byte_at(v, 0) != 34 { term v; };
+    when v::Length <= TUI_ARG_VALUE_MAX { term v; };
+    term v[0:TUI_ARG_VALUE_MAX - TUI_ELLIPSIS::Length] + TUI_ELLIPSIS;
+};
+
+// tui_compact_args — a tool call's `args` JSON with every string VALUE
+// ellipsised to one line; keys are copied verbatim, so every attribute key is
+// still shown. Any value that is not an object, or a malformed body, is
+// returned verbatim. The result is never longer than its input.
+defn tui_compact_args(s: String) [true][term::Length >= 0 && term::Length <= s::Length] -> String {
+    when s::Length == 0 || byte_at(s, 0) != 123 { term s; };
+    term tui_compact_args_at(s, 0, new_builder());
+};
+
+// tui_compact_args_at — copy `s[i..n)` to `b`, transcoding each string value.
+// A value term at the end returns the whole copy.
+defn tui_compact_args_at(s: String, i: Int, b: StringBuilder)
+    [i >= 0][term::Length >= b.used && term::Length <= s::Length]
+    -> String
+{
+    when i >= s::Length || byte_at(s, i) == 125 {
+        when i < s::Length { b = append_str(b, s[i:s::Length]); };
+        term into_string(b);
+    };
+    when byte_at(s, i) == 34 {
+        let q: Int = tui_str_end(s, i + 1);
+        let field: String = s[i:q];
+        let emitted: String = field;
+        when tui_preceded_by_colon(s, i) { emitted = tui_compact_value(field); };
+        term tui_compact_args_at(s, q, append_str(b, emitted));
+    };
+    term tui_compact_args_at(s, i + 1, append_str(b, s[i:i + 1]));
+};
+
+// tui_prefix_eq — do `s` and `p` share the bytes from offset `i`? (The `p`
+// substring of `s` starting at `i`.)
+defn tui_prefix_eq(s: String, p: String, i: Int) [true][term == true || term == false] -> Bool {
+    when i >= p::Length { term true; };
+    when i >= s::Length { term false; };
+    when byte_at(s, i) != byte_at(p, i) { term false; };
+    term tui_prefix_eq(s, p, i + 1);
+};
+
+// tui_starts_with — does `s` begin with `p`?
+defn tui_starts_with(s: String, p: String) [true][term == true || term == false] -> Bool {
+    when p::Length > s::Length { term false; };
+    term tui_prefix_eq(s, p, 0);
+};
+
+// tui_index_of — the first offset at or after `i` whose byte is `b`, or -1.
+defn tui_index_of(s: String, b: Int, i: Int) [i >= 0][term >= -1] -> Int {
+    when i >= s::Length { term -1; };
+    when byte_at(s, i) == b { term i; };
+    term tui_index_of(s, b, i + 1);
+};
+
+// tui_compact_block — one transcript block in compact form. A tool result
+// loses its body (the file contents) and keeps only its `[result ok]` marker
+// line; a tool call keeps its name but its argument values are ellipsised; any
+// other block is unchanged.
+defn tui_compact_block(s: String) [true][term::Length >= 0 && term::Length <= s::Length] -> String {
+    when tui_starts_with(s, "[result ") {
+        let e: Int = tui_index_of(s, 93, 0);
+        when e < 0 { term s; };
+        term s[0:e + 1];
+    };
+    when tui_starts_with(s, "[tool] ") {
+        let ne: Int = tui_index_of(s, 32, 7);
+        when ne < 0 { term s; };
+        term s[0:ne + 1] + tui_compact_args(s[ne + 1:s::Length]);
+    };
+    term s;
+};
+
+// tui_compact_blocks_at — `acc` followed by every block of `blocks[i..n)` in
+// compact form.
+defn tui_compact_blocks_at(blocks: List<String>, i: Int, acc: List<String>)
+    [i >= 0][term.Count#() >= acc.Count#()]
+    -> List<String>
+{
+    when i >= blocks.Count#() { term acc; };
+    acc <- tui_compact_block(blocks[i]);
+    term tui_compact_blocks_at(blocks, i + 1, acc);
+};
+
+// tui_view_blocks — the blocks a frame renders: the transcript itself in full
+// mode (unchanged), the compact projection of it in compact mode.
+defn tui_view_blocks(st: TuiState) [true][term.Count#() >= 0] -> List<String> {
+    when !tui_is_compact(st.mode) { term st.blocks; };
+    term tui_compact_blocks_at(st.blocks, 0, []);
+};
+
+// tui_toggle_mode — flip the display mode between full and compact.
+defn tui_toggle_mode(st: TuiState) -> Void {
+    st.set_mode(tui_mode_toggle(st.mode));
+    term;
+};
+
 // ── the display model (pure) ─────────────────────────────────────────────
 
 // Count wrapped lines without creating Strings. A pending reply is already
@@ -159,16 +411,22 @@ defn tui_block_lines(s: String, cols: Int) [cols > 0][term >= 1] -> Int {
     term tui_byte_lines(((s as Data) as Int) + 8, s::Length, cols);
 };
 
-defn tui_line_slice(buf: ByteBuf, start: Int, end: Int)
+defn tui_line_slice(buf: ByteBuf, start: Int, end: Int, color: String)
     [true][term::Length >= 0] -> String
 {
     when start < 0 || end < start || end > buf.len { term ""; };
-    term buf_slice_string(buf, start, end - start);
+    let text: String = buf_slice_string(buf, start, end - start);
+    when color::Length == 0 { term text; };
+    term color + text + reset();
 };
 
 // Materialize only the requested lines. The buffer is borrowed for this call;
-// the returned lines own their bytes and can outlive it.
-defn tui_wrap_slice(buf: ByteBuf, cols: Int, skip: Int, take: Int, acc: List<String>)
+// the returned lines own their bytes and can outlive it. `color` is the SGR
+// prefix (`""` for plain output); each returned display line is wrapped as
+// `color + text + reset()` so the transcript is color-coded per block (issue
+// #115). The color is applied AFTER slicing, so it never affects wrapping.
+defn tui_wrap_slice(buf: ByteBuf, cols: Int, skip: Int, take: Int,
+                    acc: List<String>, color: String)
     [cols > 0 && skip >= 0 && take >= 0]
     [term.Count#() >= acc.Count#() && term.Count#() <= acc.Count#() + take]
     -> List<String>
@@ -179,13 +437,13 @@ defn tui_wrap_slice(buf: ByteBuf, cols: Int, skip: Int, take: Int, acc: List<Str
     foreach i in 0..buf.len {
         let b: Int = Load#(buf.ptr + i, 1);
         when b == 10 || i - st >= cols {
-            when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, i); };
+            when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, i, color); };
             idx = idx + 1;
             st = i;
             when b == 10 { st = i + 1; };
         };
     };
-    when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, buf.len); };
+    when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, buf.len, color); };
     term kept;
 };
 
@@ -201,8 +459,9 @@ defn tui_total_lines_at(blocks: List<String>, i: Int, cols: Int, acc: Int)
 // tui_window_from — append the display lines of `blocks[i..n)` whose global
 // index is in [start, start+pane). `idx` is the global index of block `i`'s
 // first line. Blocks entirely below the window are counted but not wrapped.
+// Each block's lines carry its per-kind color prefix when `ansi` is true.
 defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
-                     start: Int, pane: Int, acc: List<String>)
+                     start: Int, pane: Int, acc: List<String>, ansi: Bool)
     [i >= 0 && cols > 0 && idx >= 0 && start >= 0 && pane >= 0]
     [term.Count#() >= acc.Count#() && term.Count#() <= pane]
     -> List<String>
@@ -217,9 +476,10 @@ defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
         let block: String = blocks[i];
         let n: Int = block::Length;
         let view: ByteBuf = ByteBuf { ptr: ((block as Data) as Int) + 8, len: n, cap: n };
-        kept = tui_wrap_slice(view, cols, skip, pane - acc.Count#(), kept);
+        kept = tui_wrap_slice(view, cols, skip, pane - acc.Count#(), kept,
+            tui_block_color(block, ansi));
     };
-    term tui_window_from(blocks, i + 1, cols, next, start, pane, kept);
+    term tui_window_from(blocks, i + 1, cols, next, start, pane, kept, ansi);
 };
 
 // tui_window — the `rows - 1` display lines a frame shows. A short transcript
@@ -228,13 +488,14 @@ defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
 // only the visible window (issue #66) so a frame's transient allocation is
 // O(pane), not O(transcript): the whole transcript is counted, but only the
 // blocks that intersect the window are materialized.
-defn tui_window(st: TuiState, cols: Int, rows: Int)
+defn tui_window(st: TuiState, cols: Int, rows: Int, ansi: Bool)
     [cols > 0 && rows > 0]
     [term.Count#() == rows - 1]
     -> List<String>
 {
     let pane: Int = rows - 1;
-    let base: Int = tui_total_lines_at(st.blocks, 0, cols, 0);
+    let view: List<String> = tui_view_blocks(st);
+    let base: Int = tui_total_lines_at(view, 0, cols, 0);
     let total: Int = base;
     let pending: StringBuilder = st.pending;
     when pending.used > 0 {
@@ -243,10 +504,13 @@ defn tui_window(st: TuiState, cols: Int, rows: Int)
     let max_scroll: Int = tui_imax(total - pane, 0);
     let end: Int = total - tui_clamp_scroll(st.scroll, max_scroll);
     let start: Int = tui_imax(end - pane, 0);
-    let win: List<String> = tui_window_from(st.blocks, 0, cols, 0, start, pane, []);
+    let win: List<String> = tui_window_from(view, 0, cols, 0, start, pane, [], ansi);
     when pending.used > 0 && win.Count#() < pane {
         let view: ByteBuf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
-        win = tui_wrap_slice(view, cols, tui_imax(start - base, 0), pane - win.Count#(), win);
+        let pcol: String = "";
+        when ansi { pcol = fg_green(); };
+        win = tui_wrap_slice(view, cols, tui_imax(start - base, 0), pane - win.Count#(),
+            win, pcol);
     };
     term tui_pad_to(win, pane);
 };
@@ -258,7 +522,7 @@ defn tui_status_line(st: TuiState, cols: Int)
     [cols > 0][term::Length <= cols]
     -> String
 {
-    let base: String = "[" + st.status + "] model=" + st.model
+    let base: String = "[" + st.status + "] mode=" + tui_mode_label(st.mode) + " model=" + st.model
         + " steps=" + (st.steps as String)
         + " in=" + (st.tokens_in as String) + " out=" + (st.tokens_out as String)
         + " session=" + st.session;
@@ -305,7 +569,7 @@ defn render_frame(st: TuiState, cols: Int, rows: Int)
     [term::Length >= 0]
     -> String
 {
-    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows), true);
     let sb: StringBuilder = tui_frame_lines(win, append_str(new_builder(), clear_screen()), erase_to_end() + "\r\n");
     let status: StringBuilder = append_str(append_str(sb, bold()), tui_status_line(st, cols));
     term into_string(append_str(append_str(status, reset()), "\r\n"));
@@ -319,7 +583,7 @@ defn render_frame_plain(st: TuiState, cols: Int, rows: Int)
     [term::Length >= 0]
     -> String
 {
-    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows), false);
     let sb: StringBuilder = tui_frame_lines(win, new_builder(), "\n");
     term into_string(append_str(sb, tui_status_line(st, cols)));
 };
@@ -442,7 +706,7 @@ defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
     [true]
     -> Void
 {
-    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows));
+    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows), ansi);
     let ending: String = "\n";
     when ansi {
         print!(clear_screen());

@@ -31,7 +31,8 @@ architecture.
 - The **pinned Briev checkout** — repo, branch, and commit in
   [`toolchain.toml`](toolchain.toml). The build scripts resolve it at
   `../briev-synced-main` by default.
-- For live model calls: **`stunnel`** (the relay) and an API key.
+- **System OpenSSL libcrypto** for PKCE and identity verification (Ubuntu/Debian build package `libssl-dev`).
+- Live model calls use **stunnel** and either a provider API key or a ChatGPT account that permits plan sharing.
 
 ## Build
 
@@ -60,6 +61,42 @@ Toolchain paths are overridable: `BRIEVC`, `BRIEV_STDLIB_PATH`, `BRIEV_ROOT`.
 ./build/codebender help
 ```
 
+### Continue with ChatGPT
+
+Start the relay with the checked-in configuration, then open the link printed by
+`login` in a browser on the same machine. OpenAI will ask you to authorize
+Codebender and share access to your plan. Account and workspace settings
+determine which models you can use. [OpenAI sign-in guide](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+
+```bash
+CODEBENDER_RELAY_CONF="$PWD/scripts/relay.conf.example" scripts/relay.sh start
+./build/codebender login
+./build/codebender tui
+```
+
+In the TUI, press **Ctrl-P** or type **/model** and press Enter. Use the arrow
+keys to highlight an available subscription model, then press Enter to select it
+or Esc to cancel. The next message uses your selection in the same conversation.
+Codebender remembers the model for future TUI launches under this profile.
+An explicit `--model` takes precedence on startup. For `run`, `chat`, or
+`serve`, use `models` to list IDs and pass the desired ID via `--model`. The
+bare `model` command prints the effective model and `model <id>` saves one, so
+a front end (the mobile companion) and the TUI share the same per-profile
+selection.
+
+If you already run a custom relay, add the `[openai]` and `[openai-auth]` stanzas from
+`scripts/relay.conf.example` to its configuration and restart it. Sign-in
+receives the browser callback on `127.0.0.1:1455`. The verified TLS relay
+connects port 8445 to `auth.openai.com` and port 8444 to `api.openai.com`.
+
+Use `login-status` to inspect the selected local profile and `logout` to
+revoke its renewable session and clear its tokens. To use a second account
+or workspace, set `CODEBENDER_CHATGPT_PROFILE` to a distinct name before
+signing in and before running commands for that account. The default profile
+is `default`. Codebender stores profiles under `~/.codebender-chatgpt/` with
+owner-only permissions. Each profile retains its client registration after
+logout. You can also disconnect Codebender in ChatGPT Settings.
+
 ### Live model (needs the relay and a key)
 
 ```bash
@@ -84,8 +121,8 @@ The relay config is `~/.config/codebender/relay.conf` (see
 
 - **On a terminal:** full-screen; raw mode; the transcript streams assistant
   text as it arrives, with tool calls/results inline; a status line shows the
-  model, session, step and token counts. Scroll with `j`/`k` (or arrows); quit
-  with `q` or Ctrl-D. The terminal is restored on every exit path.
+  model, session, step and token counts. Use Up/Down to scroll, Ctrl-T to toggle compact/full
+  view, and Ctrl-C or Ctrl-D to quit. The terminal is restored on every exit path.
 - **Through a pipe / in tests:** degrades to plain, deterministic frames (no raw
   mode, fixed size).
 - Rendering is a **pure function of state**, so frames are golden-testable
@@ -123,6 +160,10 @@ A test path compiles **only that file and its imports**, so the fast inner loop
 is `brievc check <file>` (~7 s) or a single-file test; run the full suite once,
 before committing.
 
+## Android client
+
+See [Codebender for Android](mobile/README.md) to build the app and pair it with the Linux companion.
+
 ## Layout
 
 ```
@@ -131,6 +172,7 @@ src/
   agent/            turn loop, event protocol, session, TUI, terminal, audit, bounded execution
   model/            OpenAI-compatible client, streaming (SSE) assembly, live socket client
   tools/            read, write, edit (str_replace), glob, grep, bash
+mobile/             standalone Android client and Linux HTTPS companion
 tests/tier1/        *.bv tests with .golden stdout pins
 scripts/            build / test / pin-check / relay (bash plumbing)
 docs/               design notes, stdlib gaps, the upstream-bug process

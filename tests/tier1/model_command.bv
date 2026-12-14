@@ -1,0 +1,106 @@
+// model_command — the saved-model preference and the `effective_model_of`
+// precedence (the harness side of the mobile model picker).
+//
+// The mobile companion switches models by running `codebender model <id>`, which
+// must persist to the SAME per-profile record the TUI picker writes
+// (`model-<profile>`, src/auth/store.bv), and reads back the effective model
+// with `codebender model` (no argument). This fixture pins:
+//
+//   1. `effective_model_of` — the pure precedence: a valid saved ChatGPT model
+//      wins, otherwise the built-in default. Total for any input, including
+//      values that are not selectable ids.
+//   2. `save_subscription_model` / `saved_subscription_model` round-trip through
+//      the private store under a synthetic HOME, so the write the companion does
+//      is exactly the read the TUI does.
+//   3. `save_subscription_model` rejects a non-subscription id (leaving the
+//      previous selection intact), which is what makes the companion's
+//      validation honest.
+//
+// `HOME` is overridden by clobbering the captured environ (SetEnv# is not
+// lowered by this backend), the same trick tests/tier1/tools_bash.bv uses. The
+// synthetic home is a fixed /tmp path, removed before and after, so the run is
+// deterministic and never touches the real `$HOME`.
+//
+// Hermetic: fixed /tmp paths, no network, no relay, no timing.
+import "../../src/auth/store.bv";
+import "../../src/client.bv";
+import "std/string.bv";
+import "std/string_c.bv";
+import "std/os/fs.bv";
+
+const MC_HOME: String = "/tmp/cb-model-command-home";
+
+// mc_bstr — Bool -> "true"/"false" for the golden lines.
+defn mc_bstr(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// mc_env_slot — the index of the `KEY=` entry in the captured environ, or -1.
+defn mc_env_slot(environ: Int, i: Int, key: String)
+    [i >= 0][term >= -1]
+    -> Int {
+    let e: Int = Load#(environ + 8 * i, 8);
+    when e == 0 { term 0 - 1; };
+    let ok: Bool = true;
+    foreach j in 0..key::Length {
+        when Load#(e + j, 1) != byte_at(key, j) { ok = false; };
+    };
+    when ok { term i; };
+    term mc_env_slot(environ, i + 1, key);
+};
+
+// mc_set_home — point HOME at `home` by overwriting its environ slot. The entry
+// is allocated, left in the array (which stays NULL-terminated, length
+// unchanged) and deliberately never freed: it must outlive the process.
+defn mc_set_home(home: String) [home::Length > 0][term == true || term == false] -> Bool {
+    let environ: Int = Environ#();
+    when environ <= 0 { term false; };
+    let slot: Int = mc_env_slot(environ, 0, "HOME=");
+    when slot < 0 { term false; };
+    let s: Int = to_c_string("HOME=" + home);
+    Store#(environ + 8 * slot, s, 8);
+    term true;
+};
+
+let done: Bool = false;
+
+node main [done == false][done == true] {
+    // ── 1. pure precedence ───────────────────────────────────────────────
+    let def: String = default_model_id();
+    println!("default_nonempty=" + mc_bstr(def::Length > 0));
+    println!("effective_none=" + effective_model_of(""));
+    println!("effective_saved=" + effective_model_of("chatgpt/gpt-4o"));
+    // Not a selectable id -> still a non-empty effective model (the default).
+    println!("effective_plain=" + effective_model_of("openrouter/other"));
+    println!("effective_is_default=" + mc_bstr(effective_model_of("openrouter/other") == def));
+
+    // ── 2. store round-trip under a synthetic HOME ────────────────────────
+    // The private store lives at `$HOME/.codebender-chatgpt` (src/auth/store.bv).
+    // `oauth_lock` creates the leaf but not `$HOME`, so create that here. Clear
+    // any selection a previous run left so the first assertion is deterministic.
+    let _mk = create_dir(MC_HOME);
+    let _rf = remove_file(MC_HOME + "/.codebender-chatgpt/model-default");
+    let seeded: Bool = mc_set_home(MC_HOME);
+    println!("home_seeded=" + mc_bstr(seeded));
+    println!("home_ok=" + mc_bstr(oauth_home() == MC_HOME + "/.codebender-chatgpt"));
+
+    // Before any selection, the effective model is the built-in default.
+    println!("initial_effective=" + effective_model_of(saved_subscription_model()));
+
+    // A valid selection persists and reads back verbatim.
+    let saved: Bool = save_subscription_model("chatgpt/gpt-5.2-codex");
+    println!("save_ok=" + mc_bstr(saved));
+    println!("read_back=" + saved_subscription_model());
+    println!("effective_after=" + effective_model_of(saved_subscription_model()));
+
+    // A non-subscription id is refused and does not clobber the selection.
+    let refused: Bool = save_subscription_model("openrouter/not-chatgpt");
+    println!("refuse_bad=" + mc_bstr(!refused));
+    println!("kept_after_refuse=" + saved_subscription_model());
+
+    // Cleanup the private record so repeated runs start from "no selection".
+    let _rm2 = remove_file(MC_HOME + "/.codebender-chatgpt/model-default");
+    done = true;
+    term;
+};

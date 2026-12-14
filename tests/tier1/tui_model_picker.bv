@@ -1,0 +1,16 @@
+import "../../src/agent/tui_models.bv";
+
+let done: Bool = false;
+node main [!done][done] {
+    let ids: List<String> = ["chatgpt/alpha", "chatgpt/beta", "chatgpt/third"];
+    let first = tui_model_frame(ids, 0, 60, 4);
+    let last = tui_model_frame(ids, 2, 60, 4);
+    println!(contains(first, "> chatgpt/alpha") && contains(first, "  chatgpt/beta") && !contains(first, "chatgpt/third"));
+    println!(contains(last, "> chatgpt/third") && !contains(last, "chatgpt/alpha"));
+    println!(contains(first, "Esc to cancel"));
+    println!(tui_model_frame(ids, 1, 5, 1) == clear_screen() + "> cha");
+    println!(subscription_model_id("chatgpt/example.2") && !subscription_model_id("chatgpt/"));
+    println!(!subscription_model_id("chatgpt/one\ntwo") && !subscription_model_id("openrouter/example"));
+    done = true;
+    term;
+};

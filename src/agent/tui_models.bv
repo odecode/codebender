@@ -1,0 +1,65 @@
+// The picker runs between turns in the TUI's existing raw terminal mode.
+import "./tui_display.bv";
+import "../auth/session.bv";
+import "../model/stream_live.bv";
+
+defn tui_model_frame(ids: List<String>, pos: Int, cols: Int, rows: Int)
+    [pos >= 0 && pos < ids.Count#() && cols > 0 && rows > 0][term::Length > 0] -> String {
+    let visible = tui_imax(rows - 2, 1);
+    let first = (pos / visible) * visible;
+    let sb = append_str(new_builder(), clear_screen());
+    when rows >= 2 {
+        sb = append_str(append_str(sb, tui_truncate("ChatGPT models", cols)), "\r\n");
+    };
+    foreach i in first..(first + visible) {
+        when i < ids.Count#() {
+            let marker = "  ";
+            when i == pos { marker = "> "; };
+            sb = append_str(sb, tui_truncate(marker + ids[i], cols));
+            when rows > 1 { sb = append_str(sb, "\r\n"); };
+        };
+    };
+    when rows >= 3 { sb = append_str(sb, tui_truncate("Up/Down  Enter to select  Esc to cancel", cols)); };
+    term into_string(sb);
+};
+
+defn tui_choose_model(ids: List<String>, pos: Int, cols: Int, rows: Int)
+    [pos >= 0 && pos < ids.Count#() && cols > 0 && rows > 0][term::Length >= 0] -> String {
+    print!(tui_model_frame(ids, pos, cols, rows));
+    let _flushed = stdout_flush();
+    let key = read_key();
+    when key == 13 || key == 10 { term ids[pos]; };
+    when key < 0 || key == 3 || key == 4 || key == 113 { term ""; };
+    // Escape by itself cancels. An arrow starts with ESC [ or ESC O.
+    when key == 27 {
+        when poll_readable(0, 100) <= 0 { term ""; };
+        let prefix = read_key();
+        when prefix != 91 && prefix != 79 { term ""; };
+        when poll_readable(0, 100) <= 0 { term ""; };
+        let direction = read_key();
+        key = 0;
+        when direction == 65 { key = 107; };
+        when direction == 66 { key = 106; };
+    };
+    let next = pos;
+    when key == 107 && pos > 0 { next = pos - 1; };
+    when key == 106 && pos + 1 < ids.Count#() { next = pos + 1; };
+    when next < 0 || next >= ids.Count#() { term ""; };
+    term tui_choose_model(ids, next, cols, rows);
+};
+
+defn tui_pick_model(current: String, cols: Int, rows: Int)
+    [cols > 0 && rows > 0][is_ok(term) || is_err(term)] -> Result<String,String> {
+    print!(clear_screen() + "Loading ChatGPT models...");
+    let _flushed = stdout_flush();
+    let catalog = oauth_models();
+    when is_err(catalog) { term Err(unwrap_err(catalog)); };
+    let ids = split(unwrap(catalog), "\n");
+    when ids.Count#() == 0 { term Err("no available ChatGPT models"); };
+    let pos = 0;
+    foreach i in 0..ids.Count#() { when ids[i] == current { pos = i; }; };
+    when pos < 0 || pos >= ids.Count#() { term Err("invalid model selection"); };
+    let chosen = tui_choose_model(ids, pos, cols, rows);
+    when chosen != "" && !oauth_save("model-" + oauth_profile(), chosen) { term Err("could not save the selected model"); };
+    term Ok(chosen);
+};

@@ -1,0 +1,67 @@
+package io.odecode.mobile;
+import org.json.*;
+import java.io.IOException;
+
+public class Smoke {
+    static Connection client;
+    static JSONObject cursor = new JSONObject();
+    static JSONObject call(String op, String text) throws Exception {
+        return client.post(cursor.put("op",op).put("text",text));
+    }
+    static JSONArray poll() throws Exception {
+        cursor = call("poll","");
+        return (JSONArray)cursor.remove("events");
+    }
+    public static void main(String[] args) throws Exception {
+        String code = args[0];
+        for(String invalid : new String[]{code.replaceFirst("/[0-9a-f]{64}/","/"+ "0".repeat(64)+"/"),
+                code.replaceFirst("/[^/]+$","/"+"a".repeat(32))}) {
+            client = new Connection(invalid);
+            try { poll(); throw new AssertionError(); } catch(IOException expected) {}
+        }
+        client = new Connection(code);
+        assert poll().length()==0;
+        call("send","hello");
+        JSONArray all=new JSONArray();
+        do {
+            for(Object e : poll()) all.put(e);
+        } while(cursor.getBoolean("busy"));
+        assert all.length()==5 && all.getJSONObject(2).getBoolean("ok");
+        // The active model rides every poll response.
+        assert cursor.getString("model").equals("chatgpt/alpha");
+        cursor = new JSONObject();
+        assert poll().length()==5;
+        call("send","follow\nup");
+        boolean seen=false;
+        while(!seen) {
+            for(Object obj : poll()) if("Thinking…".equals(((JSONObject)obj).optString("text"))) seen=true;
+            assert cursor.getBoolean("busy");
+        }
+        call("stop","");
+        assert poll().getJSONObject(0).getString("reason").equals("stopped");
+        call("new","");
+        assert poll().length()==0;
+
+        // Model picker: the catalog, the active model, and switching. The
+        // companion runs the harness `model`/`models` commands; the fake binary
+        // stands in for them.
+        JSONObject catalog = client.post(new JSONObject().put("op","models"));
+        JSONArray models = catalog.getJSONArray("models");
+        assert models.length()==2 && models.getString(0).equals("chatgpt/alpha");
+        assert catalog.getString("model").equals("chatgpt/alpha");
+        // Selecting a model persists it and reports it; the next poll agrees.
+        JSONObject picked = client.post(new JSONObject().put("op","model").put("model","chatgpt/beta"));
+        assert picked.getString("model").equals("chatgpt/beta");
+        assert poll().length()==0 && cursor.getString("model").equals("chatgpt/beta");
+        // An unknown id is refused (409) and does not change the selection.
+        try {
+            client.post(new JSONObject().put("op","model").put("model","chatgpt/nope"));
+            throw new AssertionError();
+        } catch(Connection.Rejected expected) {
+            assert expected.getMessage().contains("not a selectable");
+        }
+        assert client.post(new JSONObject().put("op","model")).getString("model").equals("chatgpt/beta");
+        System.out.println("PASS: certificate pin, auth, tool events, replay, follow-up, "
+            + "live delta, stop, reset, model picker");
+    }
+}

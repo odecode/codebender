@@ -1,0 +1,105 @@
+// Wire format for ChatGPT subscription inference. Calls become executable
+// only after the provider sends a successful terminal event.
+import "./stream.bv";
+import { starts_with } from "std/string.bv";
+
+defn subscription_endpoint() [true][term.port == 8444] -> ChatEndpoint {
+    term ChatEndpoint { connect_host: "127.0.0.1", port: 8444, host_header: "api.openai.com", path: "/v1/responses" };
+};
+
+defn responses_item(sb: StringBuilder, item: String) [true][term.used >= item::Length] -> StringBuilder {
+    let dst = sb;
+    when dst.used > 0 { dst = append_str_in_place(dst, ","); };
+    term append_str_in_place(dst, item);
+};
+
+defn responses_request(model: String, messages: String, tools: String)
+    [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    when !starts_with(model, "chatgpt/") || model::Length <= 8 { term Err("use --model chatgpt/<slug> from codebender models"); };
+    let ms = json_parse(messages); let ts = json_parse(tools);
+    when is_err(ms) || is_err(ts) { term Err("invalid model request"); };
+    let history = unwrap(ms); let schemas = unwrap(ts);
+    when !json_is_array(history) || !json_is_array(schemas) { term Err("invalid model request arrays"); };
+    let input = new_builder();
+    foreach i in 0..json_length(history) {
+        let msg_result: Result<JsonValue,String> = json_get_by_index(history, i);
+        when is_err(msg_result) { builder_free(input); term Err("invalid JSON array index"); };
+        let msg: JsonValue = unwrap(msg_result);
+        let role = field_str(msg, "role");
+        let body = field_str(msg, "content");
+        when role == "system" { role = "developer"; };
+        when role == "tool" {
+            input = responses_item(input, "{\"type\":\"function_call_output\",\"call_id\":" + json_quote(field_str(msg, "tool_call_id")) + ",\"output\":" + json_quote(body) + "}");
+        };
+        when role != "tool" && (role != "assistant" || body != "") {
+            input = responses_item(input, "{\"role\":" + json_quote(role) + ",\"content\":" + json_quote(body) + "}");
+        };
+        let calls = field_value(msg, "tool_calls");
+        foreach j in 0..json_length(calls) {
+            let item_result: Result<JsonValue,String> = json_get_by_index(calls, j);
+            when is_err(item_result) { builder_free(input); term Err("invalid JSON array index"); };
+            let item: JsonValue = unwrap(item_result);
+            let fn = field_value(item, "function");
+            input = responses_item(input, "{\"type\":\"function_call\",\"namespace\":\"codebender\",\"call_id\":" + json_quote(field_str(item, "id"))
+                + ",\"name\":" + json_quote(field_str(fn, "name")) + ",\"arguments\":" + json_quote(field_str(fn, "arguments")) + "}");
+        };
+    };
+    let functions = new_builder();
+    foreach i in 0..json_length(schemas) {
+        let entry_result: Result<JsonValue,String> = json_get_by_index(schemas, i);
+        when is_err(entry_result) { builder_free(input); builder_free(functions); term Err("invalid JSON array index"); };
+        let entry: JsonValue = unwrap(entry_result);
+        let fn = field_value(entry, "function");
+        let schema = json_stringify(field_value(fn, "parameters"));
+        when is_err(schema) { builder_free(input); builder_free(functions); term Err("invalid tool schema"); };
+        functions = responses_item(functions, "{\"type\":\"function\",\"strict\":false,\"name\":" + json_quote(field_str(fn, "name"))
+            + ",\"description\":" + json_quote(field_str(fn, "description")) + ",\"parameters\":" + unwrap(schema) + "}");
+    };
+    let tail = "";
+    when functions.used > 0 {
+        tail = ",\"tools\":[{\"type\":\"namespace\",\"name\":\"codebender\",\"description\":\"Codebender workspace tools\",\"tools\":[" + builder_string(functions) + "]}]";
+    };
+    builder_free(functions);
+    let input_json = builder_string(input);
+    builder_free(input);
+    term Ok("{\"model\":" + json_quote(model[8:model::Length]) + ",\"store\":false,\"stream\":true,\"input\":[" + input_json + "]" + tail + "}");
+};
+
+defn responses_event(a: ChatAssembler, data: String)
+    [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let r = json_parse(data);
+    when is_err(r) { term Err("invalid Responses event"); };
+    let ev = unwrap(r);
+    let kind = field_str(ev, "type");
+    when kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        let delta = field_str(ev, "delta");
+        a.set_text(text_push(a.text, delta));
+        term Ok(delta);
+    };
+    when kind == "response.failed" || kind == "response.incomplete" || kind == "error" {
+        let detail = field_str(field_value(field_value(ev, "response"), "error"), "code");
+        term Err(kind + " " + detail);
+    };
+    when kind == "" { term Err("missing Responses event type"); };
+    when kind != "response.completed" { term Ok(""); };
+    let response = field_value(ev, "response");
+    let output = field_value(response, "output");
+    when field_str(response, "status") != "completed" || !json_is_array(output) { term Err("invalid completed response"); };
+    foreach i in 0..json_length(output) {
+        let item_result: Result<JsonValue,String> = json_get_by_index(output, i);
+        when is_err(item_result) { term Err("invalid JSON array index"); };
+        let item: JsonValue = unwrap(item_result);
+        when field_str(item, "type") == "function_call" {
+            let id = field_str(item, "call_id");
+            let name = field_str(item, "name");
+            let args = field_str(item, "arguments");
+            when field_str(item, "namespace") != "codebender" || id == "" || name == "" || args == "" { term Err("invalid Codebender tool call"); };
+            a.set_frags(frag_merge(a.frags, i, id, name, args));
+        };
+    };
+    let usage = field_value(response, "usage");
+    let in_count = field_int(usage, "input_tokens"); let out_count = field_int(usage, "output_tokens");
+    when is_ok(in_count) && is_ok(out_count) { a.set_usage(unwrap(in_count), unwrap(out_count)); };
+    a.set_done(true);
+    term Ok("");
+};

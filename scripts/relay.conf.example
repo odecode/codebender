@@ -42,3 +42,12 @@ sni         = api.openai.com
 CAfile      = /etc/ssl/certs/ca-certificates.crt
 verifyChain = yes
 checkHost   = api.openai.com
+
+[openai-auth]
+client      = yes
+accept      = 127.0.0.1:8445
+connect     = auth.openai.com:443
+sni         = auth.openai.com
+CAfile      = /etc/ssl/certs/ca-certificates.crt
+verifyChain = yes
+checkHost   = auth.openai.com

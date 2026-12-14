@@ -19,8 +19,9 @@ structured, and the exact commands that prove it on the pinned toolchain
   - `tui_drive` / `tui_pump` — the live driver: one `turn_next` per step, events
     projected and the frame repainted **after each step** (nothing is buffered
     to the end of the turn).
-  - `tui_interactive` / `tui_key_loop` — the raw-mode key loop (`q`, Ctrl-C,
-    Ctrl-D quit; `j`/`k` and the arrow keys scroll; Enter submits; DEL edits).
+  - `tui_interactive` / `tui_key_loop` — the raw-mode key loop. Printable
+    characters enter the prompt. Up/Down scroll, Ctrl-T toggles the display
+    mode, Enter submits, DEL edits, and Ctrl-C or Ctrl-D quits.
   - `tui_run_lines` — the non-tty / scripted session driver (one turn per stdin
     line).
 - **`src/agent/term.bv`** — added `read_key()` and `KEY_EOF`, a thin wrapper
@@ -98,9 +99,36 @@ before the commit).
 ## Compiler note (non-blocking)
 
 The build emits a `has no observable effect` warning for `tui_on_delta`,
-`tui_scroll_up`, and `tui_scroll_down` — functions whose only effect is a write
+`tui_scroll_up`, `tui_scroll_down`, and `tui_toggle_mode` — functions whose
+only effect is a write
 to a field of the `TuiState` `obj` through its setters. The warning is a false
-positive: the built binary applies the deltas and scrolls correctly (the golden
+positive: the built binary applies the deltas, scrolls and mode flips correctly
+(the golden
 pins both). The liveness analysis does not treat an `obj`-field write reached
 through a setter as observable. This is not blocking and no workaround was
 added; it is recorded here.
+
+### Transcript colors (#115)
+
+Interactive frames mark users in blue, the assistant in green, tool results in
+white and errors in magenta. Each tool keeps its name and has its own ANSI
+foreground. Read uses cyan, edit yellow, grep bright magenta, glob bright blue,
+write bright yellow, bash bright cyan and tree bright green. Other tools use
+magenta. Each wrapped row resets its color before the next row. Piped TUI
+output remains plain text.
+
+The feature pins Briev `b5a419ae0`. The previous compiler could release a
+transcript line while the window still owned it. With the new pin,
+`scripts/test.sh tests/tier1/tui_color.bv` passed and Memcheck reported zero
+errors on the compiled fixture. The existing `tui` and `tui_long_run`
+fixtures also passed. A scripted terminal session ran a read tool and rendered
+the user, tool call, result and assistant reply with their expected colors.
+
+## Prompt key regression check
+
+Run `./build/chatgpt/codebender tui --session /tmp/cb-prompt-keys.jsonl --scripted tests/fixtures/serve/text.jsonl` in a terminal.
+Type `jkvq`, press Ctrl-T twice, then press Enter. The session's user message
+should contain all four letters. On December 12, 2026, a pseudo-terminal check
+reproduced the old shortcut behavior, then verified that the rebuilt binary
+saved every lowercase and uppercase ASCII letter in order and preserved the
+draft across both view toggles.

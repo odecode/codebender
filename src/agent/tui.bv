@@ -35,9 +35,10 @@
 // newest line (0 = follow the tail). Lines are hard-wrapped to `cols` bytes
 // (byte wrap, not word wrap — v1; see D10).
 //
-// KEY LOOP (live tty only, `tui_interactive`): 'q', Ctrl-C and Ctrl-D quit;
-// 'j'/'k' and the arrow keys scroll; Enter submits the input line; DEL edits
-// it. Single-threaded and blocking: a key pressed while a model call is in
+// KEY LOOP (live tty only, `tui_interactive`): Ctrl-C and Ctrl-D quit.
+// The arrow keys scroll, Ctrl-T toggles compact/full view, and Ctrl-P opens
+// the model picker. Printable keys edit the prompt. Enter submits it.
+// Single-threaded and blocking: a key pressed while a model call is in
 // flight is handled after the turn settles (the stdlib tty lane has no
 // non-blocking input; docs/phase5-tui.md records the scope).
 //
@@ -51,6 +52,7 @@ import "./loop.bv";
 import "./session.bv";
 import "./model_source.bv";
 import "./term.bv";
+import "./tui_models.bv";
 
 // ── the I/O driver (the thin half) ───────────────────────────────────────
 
@@ -208,9 +210,8 @@ const TUI_KEY_CR: Int = 13;
 const TUI_KEY_LF: Int = 10;
 const TUI_KEY_DEL: Int = 127;
 const TUI_KEY_ESC: Int = 27;
-const TUI_KEY_Q: Int = 113;
-const TUI_KEY_J: Int = 106;
-const TUI_KEY_K: Int = 107;
+const TUI_KEY_CTRL_P: Int = 16;
+const TUI_KEY_CTRL_T: Int = 20;
 const TUI_KEY_BRACKET: Int = 91;
 const TUI_KEY_UP: Int = 65;
 const TUI_KEY_DOWN: Int = 66;
@@ -268,21 +269,44 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
     let k: Int = read_key();
     when k < 0 { term st; };
     when k == TUI_KEY_CTRL_C || k == TUI_KEY_CTRL_D { term st; };
-    when k == TUI_KEY_Q { term st; };
-    when k == TUI_KEY_K {
-        tui_scroll_up(st);
+    let model_command = (k == TUI_KEY_CR || k == TUI_KEY_LF) && st.input == "/model";
+    when k == TUI_KEY_CTRL_P || model_command {
+        when model_command { st.set_input(""); };
+        when scripted {
+            st.set_blocks(tui_push_str(st.blocks, "[model] Model selection is available in live sessions."));
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let choice = tui_pick_model(st.model, cols, rows);
+        when is_err(choice) {
+            st.set_blocks(tui_push_str(st.blocks, "[error] " + unwrap_err(choice)));
+            st.set_scroll(0);
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let model = unwrap(choice);
+        when model == "" { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
+        let next = make_turn_config(base.cwd, model, base.tools, ModelSource.Subscription,
+            base.session_path, base.wire_path, base.max_steps);
+        let transcript = history;
+        when history.Count#() > 0 && history[0].text == base.system_prompt {
+            transcript = comp_append_at([system_msg(next.system_prompt)], history, 1);
+        };
+        st.set_model(model);
+        term tui_key_loop(next, ModelSource.Subscription, bodies, false, st, cols, rows, consumed, transcript);
+    };
+    when k == TUI_KEY_CTRL_T {
+        tui_toggle_mode(st);
         term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
     };
-    when k == TUI_KEY_J {
-        tui_scroll_down(st);
-        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
-    };
-    when k == TUI_KEY_ESC {
-        let a: Int = read_key();
-        let b: Int = read_key();
-        when a == TUI_KEY_BRACKET && b == TUI_KEY_UP { tui_scroll_up(st); };
-        when a == TUI_KEY_BRACKET && b == TUI_KEY_DOWN { tui_scroll_down(st); };
-        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    when k == TUI_KEY_ESC && poll_readable(0, 100) > 0 {
+        k = read_key();
+        when k == TUI_KEY_BRACKET || k == 79 {
+            when poll_readable(0, 100) > 0 {
+                let direction = read_key();
+                when direction == TUI_KEY_UP { tui_scroll_up(st); };
+                when direction == TUI_KEY_DOWN { tui_scroll_down(st); };
+            };
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
     };
     when k == TUI_KEY_DEL {
         when st.input::Length > 0 {
@@ -325,6 +349,7 @@ defn tui_interactive_with(base: TurnConfig, source: ModelSource, bodies: List<St
     [term.steps >= 0]
     -> TuiState
 {
+    when !scripted { st.set_blocks(tui_push_str(st.blocks, "Ctrl-P  Choose a ChatGPT model")); };
     let saved: Int = enter_raw();
     defer {
         restore_raw(saved);

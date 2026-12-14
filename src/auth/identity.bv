@@ -1,0 +1,182 @@
+// Cryptographic operations for the ChatGPT public client. OpenSSL owns the
+// RSA object and its two BIGNUMs after a successful RSA_set0_key.
+import "../model/openai.bv";
+import "std/net/base64.bv";
+import "std/os/time.bv";
+import { starts_with, contains, trim, split, to_lower_str } from "std/string.bv";
+
+frgn RAND_bytes(dst: Int, size: Int) -> Int from #Link<crypto>;
+frgn SHA256(src: Int, size: Int, dst: Int) -> Int from #Link<crypto>;
+frgn EVP_DecodeBlock(dst: Int, src: Int, size: Int) -> Bit<32> from #Link<crypto>;
+frgn BN_bin2bn(src: Int, size: Int, existing: Int) -> Int from #Link<crypto>;
+frgn BN_free(bn: Int) -> Void from #Link<crypto>;
+frgn RSA_new() -> Int from #Link<crypto>;
+frgn RSA_free(key: Int) -> Void from #Link<crypto>;
+frgn RSA_set0_key(key: Int, n: Int, e: Int, d: Int) -> Int from #Link<crypto>;
+frgn RSA_verify(nid: Int, digest: Int, len: Int, sig: Int, size: Int, key: Int) -> Int from #Link<crypto>;
+
+defn oauth_b64(buf: ByteBuf) [true][term::Length >= 0] -> String {
+    let standard = base64_encode(buf);
+    let p = to_c_string(standard);
+    let n = 0;
+    foreach i in 0..standard::Length {
+        let c = byte_at(standard, i);
+        when c == 43 { Store#(p + i, 45, 1); };
+        when c == 47 { Store#(p + i, 95, 1); };
+        when c != 61 { n = n + 1; };
+    };
+    let view = ByteBuf { ptr: p, len: n, cap: standard::Length };
+    let encoded = buf_slice_string(view, 0, n);
+    Free#(p as Ptr);
+    term encoded;
+};
+
+defn oauth_random() [true][term::Length == 43 || term == ""] -> String {
+    let buf = buf_new(32);
+    let s = "";
+    when RAND_bytes(buf.ptr, 32) == 1 { s = oauth_b64(buf.claim(32)); };
+    buf_free(buf);
+    term s;
+};
+
+defn oauth_challenge(verifier: String) [true][term::Length == 43 || term == ""] -> String {
+    let buf = buf_new(32);
+    let src = to_c_string(verifier);
+    let ptr = SHA256(src, verifier::Length, buf.ptr);
+    Free#(src as Ptr);
+    let s = "";
+    when ptr != 0 { s = oauth_b64(buf.claim(32)); };
+    buf_free(buf);
+    term s;
+};
+
+defn oauth_word(b: Int) [true][term == true || term == false] -> Bool {
+    term (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95;
+};
+
+// JWT segments and JWK integers are unpadded base64url.
+defn oauth_decode(s: String) [true][is_ok(term) || is_err(term)] -> Result<ByteBuf,String> {
+    let n = s::Length;
+    when n == 0 || n > 65536 || n % 4 == 1 { term Err("invalid base64url length"); };
+    foreach i in 0..n { when !oauth_word(byte_at(s, i)) { term Err("invalid base64url character"); }; };
+    let padded = 4 * ((n + 3) / 4);
+    when padded <= 0 { term Err("invalid segment size"); };
+    let raw = buf_new(padded);
+    foreach i in 0..padded {
+        let c = 61;
+        when i < n {
+            c = byte_at(s, i);
+            when c == 45 { c = 43; };
+            when c == 95 { c = 47; };
+        };
+        Store#(raw.ptr + i, c, 1);
+    };
+    let buf = buf_new(padded);
+    let size = EVP_DecodeBlock(buf.ptr, raw.ptr, padded);
+    buf_free(raw);
+    when (size as Int) != 3 * (padded / 4) { buf_free(buf); term Err("invalid base64url"); };
+    term Ok(buf.claim(n * 6 / 8));
+};
+
+defn oauth_part(s: String) [true][is_ok(term) || is_err(term)] -> Result<JsonValue,String> {
+    let r = oauth_decode(s);
+    when is_err(r) { term Err("invalid JWT segment"); };
+    let b = unwrap(r);
+    when b.len < 0 { buf_free(b); term Err("invalid segment size"); };
+    let payload = buf_slice_string(b, 0, b.len);
+    buf_free(b);
+    term json_parse(payload);
+};
+
+defn oauth_bn(s: String) [true][term >= 0] -> Int {
+    let r = oauth_decode(s);
+    when is_err(r) { term 0; };
+    let b = unwrap(r);
+    let value = BN_bin2bn(b.ptr, b.len, 0);
+    buf_free(b);
+    term value;
+};
+
+defn oauth_verify(jwk: JsonValue, data: String, signature: ByteBuf) [true][term == true || term == false] -> Bool {
+    let rsa = RSA_new();
+    when rsa == 0 { term false; };
+    let n = oauth_bn(field_str(jwk, "n"));
+    let e = oauth_bn(field_str(jwk, "e"));
+    when n == 0 || e == 0 || RSA_set0_key(rsa, n, e, 0) != 1 {
+        BN_free(n); BN_free(e); RSA_free(rsa); term false;
+    };
+    let src = to_c_string(data);
+    let digest = buf_new(32);
+    let ok = SHA256(src, data::Length, digest.ptr) != 0 && RSA_verify(672, digest.ptr, 32, signature.ptr, signature.len, rsa) == 1;
+    Free#(src as Ptr);
+    buf_free(digest);
+    RSA_free(rsa);
+    term ok;
+};
+
+defn oauth_signed(keys: JsonValue, kid: String, data: String, signature: String)
+    [true][term == true || term == false] -> Bool {
+    let sig = oauth_decode(signature);
+    when is_err(sig) { term false; };
+    let bytes = unwrap(sig);
+    let valid = false;
+    foreach i in 0..json_length(keys) {
+        let r = json_get_by_index(keys, i);
+        when is_ok(r) {
+            let key = unwrap(r);
+            let alg = field_str(key, "alg");
+            let use = field_str(key, "use");
+            when field_str(key, "kid") == kid && field_str(key, "kty") == "RSA" && (alg == "" || alg == "RS256") && (use == "" || use == "sig") {
+                valid = oauth_verify(key, data, bytes);
+            };
+        };
+    };
+    buf_free(bytes);
+    term valid;
+};
+
+defn oauth_now() [true][term >= 0] -> Int {
+    let r = clock_ns_res(0);
+    when is_err(r) { term 0; };
+    term unwrap(r) / 1000000000;
+};
+
+// A single audience may be encoded as a string or an array. With multiple
+// audiences the authorized party must identify this exact public client.
+defn oauth_audience(claims: JsonValue, client: String) [true][term || !term] -> Bool {
+    let azp = field_str(claims, "azp");
+    when azp != "" && azp != client { term false; };
+    let aud = field_value(claims, "aud");
+    when !json_is_array(aud) { term field_str(claims, "aud") == client; };
+    let n = json_length(aud);
+    when n > 1 && azp != client { term false; };
+    foreach i in 0..n {
+        let v = json_get_by_index(aud, i);
+        when is_ok(v) {
+            let name = resolve_str_val(unwrap(v));
+            when is_ok(name) && unwrap(name) == client { term true; };
+        };
+    };
+    term false;
+};
+
+defn oauth_subject(jwt: String, jwks: JsonValue, client: String, nonce: String, now: Int)
+    [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let parts = split(jwt, ".");
+    when parts.Count#() != 3 || nonce == "" || client == "" || now <= 0 { term Err("invalid identity token"); };
+    let h = oauth_part(parts[0]);
+    when is_err(h) { term Err("invalid identity header"); };
+    let header = unwrap(h);
+    let kid = field_str(header, "kid");
+    when field_str(header, "alg") != "RS256" || kid == "" { term Err("unsupported identity key"); };
+    when !oauth_signed(field_value(jwks, "keys"), kid, parts[0] + "." + parts[1], parts[2]) { term Err("identity signature mismatch"); };
+    let cr = oauth_part(parts[1]);
+    when is_err(cr) { term Err("invalid identity claims"); };
+    let claims = unwrap(cr);
+    let exp = field_int(claims, "exp");
+    let iat = field_int(claims, "iat");
+    let sub = field_str(claims, "sub");
+    when is_err(exp) || is_err(iat) { term Err("missing identity timestamps"); };
+    when unwrap(exp) <= now || unwrap(iat) > now + 60 || sub == "" || field_str(claims, "iss") != "https://auth.openai.com" || !oauth_audience(claims, client) || field_str(claims, "nonce") != nonce { term Err("identity claims mismatch"); };
+    term Ok(sub);
+};

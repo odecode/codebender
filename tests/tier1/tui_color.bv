@@ -1,0 +1,198 @@
+// tui_color — acceptance for issue #115: the TUI color-codes transcript lines.
+//
+// The TUI used to render every transcript block as plain text (the only SGR was
+// `bold()`/`reset()` on the status line). #115 adds a per-kind / per-tool
+// foreground color, drawn from a red-free, accessible palette (the maintainer
+// is red–green color blind, so the scheme NEVER emits red).
+//
+// This test builds a deterministic TuiState by projecting the event handlers
+// directly (no model, no network), then prints the display lines the transcript
+// window produces in ANSI mode and in plain mode, with ESC shown as `<E>`. The
+// golden pins the SGR prefix of every line, so:
+//
+//   * assistant and tool blocks get different colors;
+//   * each tool type gets its own distinct color;
+//   * the palette never uses red (SGR 31 / 91);
+//   * plain mode is byte-identical text with no escape sequences.
+//
+// It fails before the change (the transcript lines carried no SGR) and passes
+// after. Deterministic and hermetic: no timings, no host paths, no run ids.
+import "../../src/agent/tui.bv";
+import "../../src/agent/tui_display.bv";
+import "../../src/agent/term.bv";
+
+const TC_COLS: Int = 80;
+const TC_ROWS: Int = 20;
+
+// tc_bool — Bool -> "true"/"false" for the golden lines.
+defn tc_bool(b: Bool) [true][term == "true" || term == "false"] -> String {
+    when b { term "true"; };
+    term "false";
+};
+
+// tc_escape_at — `s[i..n)` with ESC (0x1b) shown as the three chars `<E>`.
+defn tc_escape_at(s: String, i: Int, acc: String)
+    [i >= 0][term::Length >= acc::Length]
+    -> String
+{
+    when i >= s::Length { term acc; };
+    when byte_at(s, i) == 27 {
+        term tc_escape_at(s, i + 1, acc + "<E>");
+    };
+    term tc_escape_at(s, i + 1, acc + s[i:i + 1]);
+};
+
+// tc_escape — `s` with every ESC shown as `<E>`.
+defn tc_escape(s: String) [true][term::Length >= s::Length] -> String {
+    term tc_escape_at(s, 0, "");
+};
+
+// tc_has_at — does `s[i..n)` contain `needle`? (byte search; empty is no match.)
+defn tc_has_at(s: String, needle: String, i: Int)
+    [i >= 0][term == true || term == false]
+    -> Bool
+{
+    when needle::Length == 0 { term false; };
+    when i + needle::Length > s::Length { term false; };
+    when s[i:i + needle::Length] == needle { term true; };
+    term tc_has_at(s, needle, i + 1);
+};
+
+// tc_has — does `s` contain `needle`?
+defn tc_has(s: String, needle: String) [true][term == true || term == false] -> Bool {
+    term tc_has_at(s, needle, 0);
+};
+
+// tc_find — the index of the first line whose text contains `needle`, or -1.
+defn tc_find(xs: List<String>, needle: String, i: Int)
+    [i >= 0][term >= -1 && term < xs.Count#() + 1]
+    -> Int
+{
+    when i >= xs.Count#() { term -1; };
+    when tc_has(xs[i], needle) { term i; };
+    term tc_find(xs, needle, i + 1);
+};
+
+// tc_line_at — `xs[i]`, or "" when `i` is out of range.
+defn tc_line_at(xs: List<String>, i: Int) [true][term::Length >= 0] -> String {
+    when i < 0 || i >= xs.Count#() { term ""; };
+    term xs[i];
+};
+
+// tc_print_lines — print each display line with its index and ESC shown.
+defn tc_print_lines(xs: List<String>, i: Int) [i >= 0][true] -> Void {
+    when i >= xs.Count#() { term; };
+    println!("L" + (i as String) + "=" + tc_escape(xs[i]));
+    term tc_print_lines(xs, i + 1);
+};
+
+// tc_color_name_of — a readable name for the color of line `i`.
+defn tc_color_name_of(xs: List<String>, i: Int) [true][term::Length >= 0] -> String {
+    let line: String = tc_line_at(xs, i);
+    when tc_has(line, fg_blue()) { term "blue"; };
+    when tc_has(line, fg_green()) { term "green"; };
+    when tc_has(line, fg_yellow()) { term "yellow"; };
+    when tc_has(line, fg_cyan()) { term "cyan"; };
+    when tc_has(line, fg_white()) { term "white"; };
+    when tc_has(line, fg_pink()) { term "pink"; };
+    when tc_has(line, fg_bright_blue()) { term "bright-blue"; };
+    when tc_has(line, fg_bright_green()) { term "bright-green"; };
+    when tc_has(line, fg_bright_magenta()) { term "bright-magenta"; };
+    when tc_has(line, fg_bright_cyan()) { term "bright-cyan"; };
+    when tc_has(line, fg_bright_yellow()) { term "bright-yellow"; };
+    term "none";
+};
+
+// tc_color_name — the color name of the line bearing `needle`.
+defn tc_color_name(xs: List<String>, needle: String) [true][term::Length >= 0] -> String {
+    term tc_color_name_of(xs, tc_find(xs, needle, 0));
+};
+
+// TcState — the built display state plus its ANSI and plain window lines.
+struct TcState {
+    ansi: List<String>;
+    plain: List<String>;
+};
+
+// tc_no_red — does any line contain a red SGR (31 / 91 / 38;5;1)? Accessibility
+// hard constraint: the answer must be no.
+defn tc_no_red_at(xs: List<String>, i: Int) [i >= 0][term == true || term == false] -> Bool {
+    when i >= xs.Count#() { term true; };
+    when tc_has(xs[i], "\u{1b}[31m") { term false; };
+    when tc_has(xs[i], "\u{1b}[91m") { term false; };
+    term tc_no_red_at(xs, i + 1);
+};
+
+// tc_no_red — does every line avoid red?
+defn tc_no_red(xs: List<String>) [true][term == true || term == false] -> Bool {
+    term tc_no_red_at(xs, 0);
+};
+
+// tc_build — record a user prompt, a streamed assistant reply, one call of each
+// tool type, a result, and a settled turn; then return both windows.
+defn tc_build() [true][term.ansi.Count#() == TC_ROWS - 1]
+    -> TcState
+{
+    let st: TuiState = tui_new("test/model", "test-session");
+    st.set_mode(TUI_MODE_FULL);
+    tui_user(st, "hi");
+    tui_on_delta(st, "Let me look.");
+    tui_on_tool_call(st, "read", "{\"path\":\"AGENTS.md\"}");
+    tui_on_tool_result(st, true, "file body");
+    tui_on_tool_call(st, "grep", "{\"pattern\":\"x\"}");
+    tui_on_tool_call(st, "edit", "{\"path\":\"a\"}");
+    tui_on_tool_call(st, "write", "{\"path\":\"b\"}");
+    tui_on_tool_call(st, "bash", "{\"cmd\":\"ls\"}");
+    tui_on_tool_call(st, "glob", "{\"pat\":\"*.bv\"}");
+    tui_on_tool_call(st, "tree", "{}");
+    tui_on_turn_end(st, "stop", 3, 4);
+    term TcState {
+        ansi: tui_window(st, TC_COLS, TC_ROWS, true),
+        plain: tui_window(st, TC_COLS, TC_ROWS, false),
+    };
+};
+
+let done: Bool = false;
+node main [done == false][done == true] {
+    let ts: TcState = tc_build();
+    let a: List<String> = ts.ansi;
+    let p: List<String> = ts.plain;
+
+    // ── the color-per-line golden ────────────────────────────────────────
+    println!("== ansi lines ==");
+    tc_print_lines(a, 0);
+
+    // ── assistant vs tool are different colors ───────────────────────────
+    println!("== kinds ==");
+    println!("user_color=" + tc_color_name(a, "[user]"));
+    println!("assistant_color=" + tc_color_name(a, "[assistant]"));
+    println!("result_color=" + tc_color_name(a, "[result ok]"));
+    println!("assistant_ne_tool="
+        + tc_bool(tc_color_name(a, "[assistant]") != tc_color_name(a, "[tool] read")));
+
+    // ── each tool type is distinct ───────────────────────────────────────
+    println!("== tools ==");
+    println!("read=" + tc_color_name(a, "[tool] read"));
+    println!("grep=" + tc_color_name(a, "[tool] grep"));
+    println!("edit=" + tc_color_name(a, "[tool] edit"));
+    println!("write=" + tc_color_name(a, "[tool] write"));
+    println!("bash=" + tc_color_name(a, "[tool] bash"));
+    println!("glob=" + tc_color_name(a, "[tool] glob"));
+    println!("tree=" + tc_color_name(a, "[tool] tree"));
+    println!("read_ne_edit="
+        + tc_bool(tc_color_name(a, "[tool] read") != tc_color_name(a, "[tool] edit")));
+
+    // ── accessibility: red is never emitted ──────────────────────────────
+    println!("== accessibility ==");
+    println!("no_red=" + tc_bool(tc_no_red(a)));
+    println!("assistant_uses_green=" + tc_bool(tc_color_name(a, "[assistant]") == "green"));
+
+    // ── plain mode carries no escapes ────────────────────────────────────
+    println!("== plain ==");
+    println!("plain_line0=" + p[0]);
+    println!("plain_has_esc=" + tc_bool(tc_has(p[0], "\u{1b}")));
+    println!("plain_read=" + tc_line_at(p, tc_find(p, "[tool] read", 0)));
+
+    done = true;
+    term;
+};

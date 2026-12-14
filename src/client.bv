@@ -94,6 +94,18 @@ defn default_model_id() [true][term::Length > 0] -> String {
     term "openrouter/deepseek/deepseek-v4.1-flash";
 };
 
+// effective_model_of — the id a front end should show and use when the user has
+// made no explicit `--model` choice: a saved ChatGPT subscription model when one
+// is set, otherwise the built-in default. `saved` is the caller's saved
+// selection ("" when none); a value that is not a selectable subscription id
+// falls through to the default, so a stale or corrupt record can never surface
+// as the active model. Pure, so the precedence is testable without a private
+// store. Callers pass `saved_subscription_model()`.
+defn effective_model_of(saved: String) [true][term::Length > 0] -> String {
+    when subscription_model_id(saved) { term saved; };
+    term default_model_id();
+};
+
 // live_port — the loopback relay port (CODEBENDER_RELAY_PORT, default 8443).
 defn live_port() [true][term >= 0] -> Int {
     term str_to_int(env_or("CODEBENDER_RELAY_PORT", "8443"));
@@ -149,9 +161,17 @@ defn default_client_defaults()
         && term.session_path::Length > 0]
     -> ClientDefaults
 {
+    term client_defaults_for_model("");
+};
+
+defn client_defaults_for_model(model: String)
+    [true][term.model_id::Length > 0 && (model == "" || term.model_id == model) && term.max_steps > 0 && term.session_path::Length > 0]
+    -> ClientDefaults {
+    let id = model;
+    when id == "" { id = default_model_id(); };
     term ClientDefaults {
         cwd: ".",
-        model_id: default_model_id(),
+        model_id: id,
         session_path: "default",
         wire_path: "",
         max_steps: default_max_steps(),
@@ -645,6 +665,9 @@ struct ServeTurn {
 defn emit_step(evs: List<Event>) -> Void {
     foreach i in 0..evs.Count#() {
         emit_event(evs[i]);
+        // Briev buffers stdout even across newlines. Publish each full record
+        // before the next model read or tool dispatch can block.
+        let _flushed = stdout_flush();
     };
     term;
 };
@@ -660,6 +683,8 @@ defn serve_output_step(st: TurnState)
         match pull {
             StreamStep.Delta(text) => {
                 emit_delta(text);
+                // Direct deltas bypass emit_step and may block inside this batch.
+                let _flushed = stdout_flush();
             },
             _ => { term apply_read(st, pull); },
         };

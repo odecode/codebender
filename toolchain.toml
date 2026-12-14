@@ -7,19 +7,21 @@
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
 # under active development and the harness intentionally tracks it.
 #
-# Memory-campaign toolchain. This revision combines Briev #232 (entry-loop
-# reclamation) with the compiler and stdlib changes from the previous pin.
+# Includes Briev #232 and preserves the original owner of borrowed return
+# values, including transcript lines inspected by the TUI. Includes the
+# ownership-analysis performance changes submitted in Briev PR #236.
+# Runnable tests use the native linker to resolve #Link libraries (Briev #237).
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "integration/codebender-briev-232"
-commit  = "dc1279c9eba7881cba6b514f28c55a74fc0114be"
+branch  = "fix/codebender-test-native-link"
+commit  = "5545bef97a072474c1d78f924e7a7c230d624776"
 version = "1.0.0"
 
 # sha256 of the local brievc binary used to verify this pin.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "ae9e7a879a07e6f9"
+binary_sha256_prefix = "c4d6c40c7a06dc5c"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
