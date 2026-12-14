@@ -79,7 +79,10 @@ keys to highlight an available subscription model, then press Enter to select it
 or Esc to cancel. The next message uses your selection in the same conversation.
 Codebender remembers the model for future TUI launches under this profile.
 An explicit `--model` takes precedence on startup. For `run`, `chat`, or
-`serve`, use `models` to list IDs and pass the desired ID via `--model`.
+`serve`, use `models` to list IDs and pass the desired ID via `--model`. The
+bare `model` command prints the effective model and `model <id>` saves one, so
+a front end (the mobile companion) and the TUI share the same per-profile
+selection.
 
 If you already run a custom relay, add the `[openai]` and `[openai-auth]` stanzas from
 `scripts/relay.conf.example` to its configuration and restart it. Sign-in

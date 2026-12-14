@@ -125,3 +125,20 @@ defn saved_subscription_model() [true][term::Length >= 0] -> String {
     when !subscription_model_id(id) { term ""; };
     term id;
 };
+
+// save_subscription_model — persist `id` as this profile's default ChatGPT
+// model, under the same private store, lock and file the TUI picker writes
+// (`model-<profile>`). Only a fully qualified subscription id is accepted, so
+// a value this returns true for is exactly one `saved_subscription_model`
+// will read back. Outside the lock only ever sees a fully written record.
+defn save_subscription_model(id: String)
+    [true]
+    [term == true || term == false]
+    -> Bool {
+    when !subscription_model_id(id) { term false; };
+    let fd = oauth_lock();
+    when fd < 0 { term false; };
+    let ok = oauth_save("model-" + oauth_profile(), id);
+    fs_close(fd);
+    term ok;
+};

@@ -1,0 +1,13 @@
+default_nonempty=true
+effective_none=openrouter/deepseek/deepseek-v4.1-flash
+effective_saved=chatgpt/gpt-4o
+effective_plain=openrouter/deepseek/deepseek-v4.1-flash
+effective_is_default=true
+home_seeded=true
+home_ok=true
+initial_effective=openrouter/deepseek/deepseek-v4.1-flash
+save_ok=true
+read_back=chatgpt/gpt-5.2-codex
+effective_after=chatgpt/gpt-5.2-codex
+refuse_bad=true
+kept_after_refuse=chatgpt/gpt-5.2-codex

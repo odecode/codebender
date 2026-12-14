@@ -23,14 +23,14 @@ public class MainActivity extends Activity {
     LinearLayout page, feed;
     ScrollView scroll;
     EditText input;
-    TextView send, state, title, plus, answer, working;
+    TextView send, state, title, plus, answer, working, model;
     View welcome;
     volatile Connection connection;
     volatile boolean active;
     volatile int generation;
     boolean online, busy, pending;
     int pos;
-    String chat="", code="";
+    String chat="", code="", activeModel="";
     SharedPreferences prefs;
 
     int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
@@ -138,7 +138,12 @@ public class MainActivity extends Activity {
         title=label("Codebender",17,FG); title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine(); title.setEllipsize(TextUtils.TruncateAt.END);
         state=label("Connecting…",12,MUTED);
-        name.addView(title); name.addView(state);
+        model=label("",11,MINT);
+        model.setSingleLine(); model.setEllipsize(TextUtils.TruncateAt.END);
+        model.setContentDescription("Active model. Tap to change.");
+        model.setVisibility(View.GONE);
+        model.setOnClickListener(v->pickModel());
+        name.addView(title); name.addView(state); name.addView(model);
         bar.addView(name,new LinearLayout.LayoutParams(0,WRAP,1));
         plus=button("＋","New chat",v->new AlertDialog.Builder(this).setTitle("Start a new chat?")
             .setMessage("This clears the conversation on the companion. Files stay as they are.")
@@ -165,11 +170,97 @@ public class MainActivity extends Activity {
     }
     void menu(View v) {
         PopupMenu m=new PopupMenu(this,v);
+        m.getMenu().add("Choose model").setOnMenuItemClickListener(i->{pickModel();return true;});
         m.getMenu().add("Pair computer").setOnMenuItemClickListener(i->{pair();return true;});
         m.getMenu().add("Forget connection").setOnMenuItemClickListener(i->{
             prefs.edit().clear().apply(); pair(); return true;
         });
         m.show();
+    }
+    // modelName — the short label for a model id: the part after the provider
+    // prefix ("chatgpt/gpt-5" -> "gpt-5"). Keeps the header chip to one line.
+    static String modelName(String id) {
+        if(id==null) return "";
+        int slash=id.lastIndexOf('/');
+        return slash>=0&&slash+1<id.length()?id.substring(slash+1):id;
+    }
+    // showModel — paint the active-model chip. Hidden until the companion has
+    // reported a model (so an offline start does not show a stale blank chip).
+    void showModel(String id) {
+        if(id==null||id.isEmpty()) return;
+        activeModel=id;
+        model.setText(modelName(id));
+        model.setVisibility(View.VISIBLE);
+    }
+    // pickModel — ask the companion for this profile's ChatGPT catalog, then let
+    // the user choose. The list and the active id both come from the companion;
+    // selecting one persists it (shared with the TUI's saved model) and updates
+    // the chip. A failure (no signed-in profile, relay down) is shown verbatim.
+    void pickModel() {
+        final Connection c=connection;
+        if(c==null||!online||pending) return;
+        pending=true; status();
+        actions.execute(()->{
+            try {
+                JSONObject result=c.post(request("models"));
+                JSONArray names=result.optJSONArray("models");
+                final String[] ids=new String[names==null?0:names.length()];
+                for(int i=0;i<ids.length;i++) ids[i]=names.optString(i);
+                final String active=result.optString("model",activeModel);
+                runOnUiThread(()->{
+                    if(c!=connection) return;
+                    pending=false; status();
+                    chooseFromList(c,active,ids);
+                });
+            } catch(Exception e) {
+                runOnUiThread(()->{
+                    if(c!=connection) return;
+                    pending=false; status();
+                    Toast.makeText(this,e.getMessage()==null?"Couldn’t load models":e.getMessage(),
+                        Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+    // chooseFromList — a single-choice dialog over the catalog. Selecting an id
+    // is confirmed by a second request; the chip updates only on success.
+    void chooseFromList(Connection c,String active,String[] ids) {
+        if(ids.length==0) { Toast.makeText(this,"No models available for this profile.",Toast.LENGTH_LONG).show(); return; }
+        String[] labels=new String[ids.length];
+        int checked=-1;
+        for(int i=0;i<ids.length;i++) {
+            labels[i]=modelName(ids[i]);
+            if(ids[i].equals(active)) checked=i;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Choose model")
+            .setSingleChoiceItems(labels,checked,(d,i)->{dismissModelDialog(d,c,ids[i]);})
+            .setNegativeButton("Cancel",null)
+            .show();
+    }
+    void dismissModelDialog(android.content.DialogInterface d,Connection c,String id) {
+        d.dismiss();
+        if(id.equals(activeModel)) return;
+        try {
+            JSONObject req=request("model").put("model",id);
+            pending=true; status();
+            actions.execute(()->{
+                try {
+                    c.post(req);
+                    runOnUiThread(()->{
+                        if(c!=connection) return;
+                        pending=false; showModel(id); status();
+                    });
+                } catch(Exception e) {
+                    runOnUiThread(()->{
+                        if(c!=connection) return;
+                        pending=false; status();
+                        Toast.makeText(this,e.getMessage()==null?"Couldn’t switch model":e.getMessage(),
+                            Toast.LENGTH_LONG).show();
+                    });
+                }
+            });
+        } catch(JSONException e) { pending=false; status(); }
     }
     void reset() {
         feed.removeAllViews(); tools.clear(); answer=null;
@@ -277,6 +368,8 @@ public class MainActivity extends Activity {
         send.setTextColor(BG); round(send,MINT,24);
         send.setEnabled(online&&!pending); send.setAlpha(send.isEnabled()?1f:.4f);
         plus.setEnabled(online&&!pending&&!busy); plus.setAlpha(plus.isEnabled()?1f:.4f);
+        boolean pick=online&&!pending;
+        model.setEnabled(pick); model.setAlpha(pick?1f:.5f);
     }
     JSONObject request(String op) {
         try { return new JSONObject().put("op",op).put("chat",chat).put("pos",pos).put("busy",busy); }
@@ -327,6 +420,9 @@ public class MainActivity extends Activity {
                     boolean follow=feed.getHeight()-scroll.getScrollY()-scroll.getHeight()<dp(90);
                     if(!current.equals(chat)) {reset(); chat=current; follow=true;}
                     title.setText(result.optString("root","Codebender"));
+                    // The companion owns the active model; mirror it every poll
+                    // so a switch made elsewhere (or a saved default) is visible.
+                    showModel(result.optString("model",""));
                     JSONArray events=result.optJSONArray("events");
                     for(int i=0;i<events.length();i++) event(events.optJSONObject(i));
                     pos=result.optInt("pos"); busy=result.optBoolean("busy");
