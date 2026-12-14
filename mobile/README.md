@@ -28,6 +28,19 @@ The companion speaks three extra operations for the model picker. `models` retur
 
 At a8a1c48, serve reads through EOF before processing and starts with empty history. The companion launches one serve process per message, using a single physical input line. It includes recent successful exchanges as quoted JSON in follow-ups, keeping roughly 48,000 characters, up to 12,000 characters from each response and up to 2,000 per tool event. This can omit earlier details. It never submits earlier prompts as separate turns. Multiline input is encoded inside the request. Each message is limited to 16,000 characters.
 
+## Get an update from your phone
+
+With both devices on Tailscale, ask Codebender to run this from the repository root and return the URL:
+
+```sh
+export ANDROID_HOME="$HOME/Android/Sdk"
+mobile/build.sh && scripts/share-apk.sh
+```
+
+Open the link in your phone browser within 15 minutes. Open the downloaded APK and confirm **Update**. Android may ask you to allow installs from that browser. Use the same signing key as before to keep your pairing. For a fresh link without rebuilding, run `scripts/share-apk.sh` alone.
+
+The script needs a running systemd user manager, BusyBox httpd, OpenSSL, curl and the Android build tools. It verifies and serves a snapshot of just the APK over HTTP on the host's Tailscale IPv4 address (Tailscale encrypts the connection). Keep the random link private: anyone who can reach that address and knows the link can download the APK until expiry. The phone must be allowed to reach the printed TCP port. No companion restart is needed.
+
 ## Build and verification
 
 From this `mobile/` directory, set `ANDROID_HOME` and run `./build.sh` on Linux with JDK 17, Android SDK platform 35, build tools 35.0.0, zip and Bash. This produces Codebender.apk and verifies the signature. Keep the generated debug key under ~/.android for your own upgrades. If you installed an APK signed with a different key, uninstall it before installing your locally signed build. For a custom signing key set KEYSTORE and KEY_PASS.
