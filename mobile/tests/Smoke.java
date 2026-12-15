@@ -38,6 +38,15 @@ public class Smoke {
             for(Object e : poll()) all.put(e);
         } while(cursor.getBoolean("busy"));
         assert all.length()==5 && all.getJSONObject(2).getBoolean("ok");
+        EventLog log=new EventLog();
+        for(Object event:all) log.add((JSONObject)event);
+        assert log.entries.size()==5 && log.entries.get(1).detail().contains("AGENTS.md");
+        assert log.entries.get(2).title.equals("Tool result · read");
+        assert log.entries.get(2).detail().contains("\n# Loop fixture rules\n");
+        log.clear();
+        log.add(new JSONObject().put("type","assistant_delta").put("text","Hello"));
+        log.add(new JSONObject().put("type","assistant_delta").put("text"," world"));
+        assert log.entries.size()==1 && log.entries.get(0).detail().equals("Hello world");
         // The active model rides every poll response.
         assert cursor.getString("model").equals("chatgpt/alpha");
         cursor = new JSONObject();
