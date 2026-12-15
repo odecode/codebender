@@ -174,6 +174,8 @@ public class MainActivity extends Activity {
     }
     void menu(View v) {
         PopupMenu m=new PopupMenu(this,v);
+        m.getMenu().add("Sessions").setEnabled(online&&!busy&&!pending)
+            .setOnMenuItemClickListener(i->{pickSessions();return true;});
         m.getMenu().add("Choose model").setOnMenuItemClickListener(i->{pickModel();return true;});
         m.getMenu().add("Collapse tool calls").setCheckable(true).setChecked(collapseTools)
             .setOnMenuItemClickListener(i->{
@@ -349,8 +351,10 @@ public class MainActivity extends Activity {
             group.append(card);
         }
         void finish(JSONObject e) {
-            boolean ok=e.optBoolean("ok");
-            header.setText((ok?"✓   ":"!   ")+name+"    ⌄"); header.setTextColor(ok?MUTED:RED);
+            // Stored transcripts contain output but no success flag.
+            boolean ok=e.optBoolean("ok",true);
+            String mark=!e.has("ok")?"":(ok?"✓   ":"!   ");
+            header.setText(mark+name+"    ⌄"); header.setTextColor(ok?MUTED:RED);
             body.append("\n\n"+e.optString("output"));
             if(!ok) {
                 body.setVisibility(View.VISIBLE);
@@ -432,9 +436,50 @@ public class MainActivity extends Activity {
         try { return new JSONObject().put("op",op).put("chat",chat).put("pos",pos).put("busy",busy); }
         catch(JSONException e) { throw new IllegalStateException(e); }
     }
-    void act(String op) {
+    void pickSessions() {
+        Connection c=connection;
+        if(c==null||pending||busy||!online) return;
+        JSONObject req=request("sessions");
+        pending=true; status();
+        actions.execute(()->{
+            try {
+                JSONObject result=c.post(req);
+                JSONArray rows=result.getJSONArray("sessions");
+                String[] ids=new String[rows.length()], labels=new String[rows.length()];
+                for(int i=0;i<ids.length;i++) {
+                    JSONObject row=rows.getJSONObject(i);
+                    ids[i]=row.getString("id");
+                    labels[i]=row.getString("title")+"\n"+ids[i];
+                }
+                runOnUiThread(()->{
+                    if(c!=connection) return;
+                    pending=false; status();
+                    if(!active||!chat.equals(req.optString("chat"))) return;
+                    int checked=java.util.Arrays.asList(ids).indexOf(result.optString("session"));
+                    new AlertDialog.Builder(this)
+                        .setTitle(ids.length==0?"No saved sessions":"Sessions")
+                        .setSingleChoiceItems(labels,checked,(d,i)->{
+                            d.dismiss();
+                            if(c==connection&&!busy&&chat.equals(req.optString("chat"))) act("resume",ids[i]);
+                        })
+                        .setNegativeButton("Cancel",null).show();
+                });
+            } catch(Exception e) {
+                runOnUiThread(()->{
+                    if(c!=connection) return;
+                    pending=false; status();
+                    Toast.makeText(this,"Couldn’t load sessions",Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+    void act(String op) { act(op,null); }
+    void act(String op,String session) {
         if(pending||!online) return;
         JSONObject req=request(op);
+        if(session!=null) {
+            try { req.put("session",session); } catch(JSONException e) { return; }
+        }
         String draft=input.getText().toString();
         if(op.equals("send")) {
             if(draft.trim().isEmpty()) return;

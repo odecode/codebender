@@ -1,0 +1,118 @@
+// Shared discovery for the interactive picker and the mobile companion.
+import "./session.bv";
+import { entries } from "std/os/dir.bv";
+import { ends_with, starts_with } from "std/string.bv";
+import { buf_new, buf_free, buf_received } from "std/net/bytes.bv";
+import { buf_slice_string } from "std/net/http.bv";
+import { to_c_string } from "std/string_c.bv";
+
+struct SessionEntry {
+    id: String;
+    title: String;
+    modified: Int;
+};
+
+// Only bare IDs. In particular never interpret a sidecar as a conversation.
+defn catalog_id(id: String) [true][term || !term] -> Bool {
+    when id == "" || ends_with(id, ".jsonl") || ends_with(id, ".jsonl.audit") || ends_with(id, ".jsonl.wire") { term false; };
+    foreach i in 0..id::Length {
+        let b = byte_at(id, i);
+        when b < 32 || b == 47 || b == 127 { term false; };
+    };
+    term true;
+};
+
+defn session_title(text: String) [true][term::Length >= 0] -> String {
+    let title = "";
+    let gap = false;
+    foreach i in 0..text::Length {
+        let b = byte_at(text, i);
+        when b <= 32 || b == 127 { gap = title != ""; };
+        when b > 32 && b != 127 {
+            when title::Length >= 56 && (b < 128 || b >= 192) { term title + "…"; };
+            when gap { title = title + " "; gap = false; };
+            title = title + text[i:i+1];
+        };
+    };
+    term title;
+};
+
+// Read only the prefix, not every tool result in every conversation. Full
+// validation still happens on selection, before changing the active session.
+defn session_preview(path: String) [true][term::Length >= 0] -> String {
+    let p = to_c_string(path);
+    let fd = fs_open(p, 131072 + 2048, 0); // O_NOFOLLOW | O_NONBLOCK
+    Free#(p as Ptr);
+    when fd < 0 { term ""; };
+    let buf = buf_new(131072);
+    let n = fs_read(fd, buf.ptr, buf.cap);
+    fs_close(fd);
+    when n <= 0 || n > buf.cap { buf_free(buf); term ""; };
+    let data = buf_slice_string(buf_received(buf, n), 0, n);
+    buf_free(buf);
+    let rows = split_lines(data);
+    foreach i in 0..rows.Count#() {
+        let row = rows[i];
+        when starts_with(row, "{\"role\":\"user\"") {
+            let parsed = sess_parse_message(row);
+            when is_ok(parsed) {
+                let m = unwrap(parsed);
+                when sess_role_wire(m.role) == "user" { term session_title(m.text); };
+            };
+        };
+    };
+    term "";
+};
+
+// Linux statx, AT_SYMLINK_NOFOLLOW. Only nonempty regular files qualify.
+defn session_modified(path: String) [true][term >= -1] -> Int {
+    let p = to_c_string(path);
+    let buf = buf_new(256);
+    let rc = SysCall#("Statx", -100, p, 256, 705, buf.ptr);
+    Free#(p as Ptr);
+    let stamp = -1;
+    when rc == 0 && (Load#(buf.ptr + 28, 2) & 61440) == 32768 && Load#(buf.ptr + 40, 8) > 0 {
+        stamp = Load#(buf.ptr + 112, 8) * 1000000000 + Load#(buf.ptr + 120, 4);
+    };
+    buf_free(buf);
+    when stamp < 0 { term -1; };
+    term stamp;
+};
+
+defn catalog_insert(xs: List<SessionEntry>, item: SessionEntry)
+    [true][term.Count#() == xs.Count#() + 1] -> List<SessionEntry> {
+    let ordered: List<SessionEntry> = [];
+    let placed = false;
+    foreach i in 0..xs.Count#() {
+        when !placed && item.modified > xs[i].modified { ordered <- item; placed = true; };
+        ordered <- xs[i];
+    };
+    when !placed { ordered <- item; };
+    term ordered;
+};
+
+defn session_catalog(dir: String) [dir != ""][is_ok(term) || is_err(term)] -> Result<List<SessionEntry>,String> {
+    let names = entries(dir);
+    let result: List<SessionEntry> = [];
+    when is_err(names) {
+        when unwrap_err(names) == -2 { term Ok(result); };
+        term Err("Cannot read sessions directory");
+    };
+    let files = unwrap(names);
+    foreach i in 0..files.Count#() {
+        let name = files[i];
+        when name::Length > 6 && ends_with(name, ".jsonl") {
+            let id = name[0:name::Length - 6];
+            when catalog_id(id) {
+                let path = dir + "/" + name;
+                let stamp = session_modified(path);
+                when stamp >= 0 {
+                    let title = session_preview(path);
+                    when title == "" { title = id; };
+                    result = catalog_insert(result, SessionEntry { id: id, title: title, modified: stamp });
+                };
+            };
+        };
+    };
+    term Ok(result);
+};

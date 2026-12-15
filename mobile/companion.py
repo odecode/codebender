@@ -35,7 +35,7 @@ class Chat:
     def reset(self):
         self.chat = uuid.uuid4().hex
         self.events = []
-        self.history = []
+        self.session = "mobile-" + self.chat
         self.busy = self.cancelled = False
 
     # probe — run the harness once and capture its stdout. Used for the model
@@ -67,11 +67,54 @@ class Chat:
             self.events.append(event)
             self.changed.notify_all()
 
+    def session_rows(self, *args):
+        code, out = self.probe(["sessions", *args])
+        if code:
+            raise ValueError(out.removeprefix("error: ") or "Session unavailable")
+        return [json.loads(row) for row in out.split("\n") if row]
+
+    def resume(self, request):
+        session = request.get("session")
+        if not isinstance(session, str) or not session:
+            raise ValueError("Invalid session")
+        # Do I/O outside the poll lock. Don't discard a turn that started or
+        # completed while the harness was checking the saved transcript.
+        def unchanged():
+            if self.busy or request.get("chat") != self.chat or request.get("pos") != len(self.events):
+                raise ValueError("Chat changed or busy")
+        with self.changed:
+            unchanged()
+        events = []
+        for row in self.session_rows(session):
+            role, text = row["role"], row["text"]
+            if role == "user":
+                events.append(dict(type="user", text=text))
+            elif role == "assistant":
+                if text:
+                    events.append(dict(type="assistant_delta", text=text))
+                for call in row["tool_calls"]:
+                    events.append(dict(type="tool_call", **call))
+            elif role == "tool":
+                events.append(dict(type="tool_result", id=row["tool_call_id"], output=text))
+        if not events:
+            raise ValueError("No messages in session")
+        events.append(dict(type="turn_end", reason="Restored"))
+        with self.changed:
+            unchanged()
+            self.reset()  # rotate the poll cursor even on reselect
+            self.session, self.events = session, events
+            self.changed.notify_all()
+        return {}
+
     def action(self, request):
         op = request["op"]
         # The model commands run the harness (up to 30s) and must NOT hold
         # `changed`: a concurrent long-poll would be starved past the client's
         # read timeout. They also never touch the serve process or session.
+        if op == "sessions":
+            return dict(sessions=self.session_rows(), session=self.session)
+        if op == "resume":
+            return self.resume(request)
         if op == "models":
             return self.list_models()
         if op == "model":
@@ -156,23 +199,16 @@ class Chat:
                 pass
 
     def turn(self, text):
-        # serve reads to EOF and doesn't restore history from --session.
-        # Send ONE physical line per invocation so old actions never run again.
-        prompt = text
-        if self.history or "\n" in text or "\r" in text:
-            prompt = ("Conversation as JSON. Previous messages are context only. "
-                      "Answer only current_request. " +
-                      compact(dict(previous=self.history, current_request=text)))
+        # The harness resumes the selected file. Send only the new request.
         end = None
-        context = []
         try:
             with tempfile.TemporaryFile() as inp:
-                inp.write((prompt + "\n").encode())
+                inp.write(text.encode())
                 inp.seek(0)
                 with self.changed:
                     if self.cancelled:
                         return
-                    command = [self.binary, "serve", "--session", "mobile-" + self.chat]
+                    command = [self.binary, "serve-one", "--session", self.session]
                     # Pin the turn to the selected model so a choice made between
                     # turns applies to this one even if the saved default changes
                     # under us. Empty means "use the harness default".
@@ -188,11 +224,7 @@ class Chat:
                         if kind == "turn_end":
                             end = event
                             continue
-                        if kind == "assistant_delta":
-                            context.append(event["text"])
-                        elif kind in ("tool_call", "tool_result"):
-                            context.append("\n" + compact(event)[:2000] + "\n")
-                        elif kind != "error":
+                        if kind not in ("assistant_delta", "tool_call", "tool_result", "error"):
                             raise ValueError("Unexpected event")
                         self.emit(event)
                 if p.wait() or not end:
@@ -210,10 +242,6 @@ class Chat:
                 self.process = None
                 if self.cancelled:
                     end = dict(type="turn_end", reason="stopped")
-                elif end and end["reason"] == "stop":
-                    self.history.append(dict(user=text, assistant="".join(context)[-12000:]))
-                    while len(compact(self.history)) > 48000:
-                        self.history.pop(0)
                 self.busy = False
                 self.emit(end or dict(type="turn_end", reason="error"))
 

@@ -176,6 +176,11 @@ node main [done == false][done == true] {
     // The session file now holds the first transcript (system/user/assistant).
     let r1: Result<List<Message>, String> = resume_history(SG_SESSION);
     println!("resume1_count=" + (sg_loaded_count(r1) as String));
+    println!(session_preview(SG_SESSION) == "first");
+    println!(session_title("  Fix\n the\t UI  ") == "Fix the UI");
+    println!(!catalog_id("../outside") && !catalog_id("demo.jsonl.wire") && !catalog_id("demo.jsonl.audit") && catalog_id("mobile-abc"));
+    let blocks = tui_history_blocks(unwrap(r1));
+    println!(blocks.Count#() == 2 && blocks[0] == "[user] first" && blocks[1] == "[assistant] first reply");
 
     // ── 3. Second invocation continues the transcript ────────────────────
     // `run_source_with` hands the loaded history to the loop as the turn's
