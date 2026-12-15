@@ -1,209 +1,77 @@
-# codebender
+# Codebender
 
-A coding agent harness, written entirely in [Briev](https://github.com/Randozart/briev-lang).
+Codebender is a native coding agent written in [Briev](https://github.com/Randozart/briev-lang). Run it in the directory you want to work on: it can search and read files, write and edit them, and run shell commands. Use the terminal UI for an interactive session, JSONL over stdio for a front end, or the [Android app](mobile/README.md) to work from your phone.
 
-No Rust, no TypeScript, no Python in the harness. Bash is build plumbing only.
-The harness is a native binary compiled by `brievc`.
+The harness under `src/` is entirely Briev, including the model client and tool loop. HTTP and SSE come from the pinned Briev standard library; a local stunnel relay handles TLS for live model calls. The optional Android client and its Linux companion are separate from the harness.
 
-This is a deliberate stress test of the Briev language and a vehicle for
-learning agentic software engineering: every layer — JSON, HTTP/1.1, SSE, the
-model client, the tool loop — is ours, in Briev. The one exception is TLS, which
-an external local relay terminates ([docs/tls-relay.md](docs/tls-relay.md)).
+## Build on Linux
 
-## Status
-
-**Phases 0–5 are complete** on Briev. The current compiler revision is recorded in `toolchain.toml`.
-
-- **0 — scaffold.** Toolchain pin, the `version`/`help`/`argv` CLI, and the test harness.
-- **1 — network core.** The HTTP/1.1 client and SSE framing, added upstream and consumed through the pin.
-- **2 — TLS relay.** `scripts/relay.sh` supervises an external relay; the harness speaks plain HTTP to loopback.
-- **3 — model client and event protocol.** `src/model/openai.bv` (non-streaming chat), `src/model/stream.bv` (SSE delta assembly), `src/model/stream_live.bv` (incremental SSE over a socket, pull API), and the JSONL event contract `src/agent/protocol.bv`.
-- **4 — agent loop and minimal client.** `src/agent/loop.bv` (the turn loop, with a pull/step API), the six tools, prompt assembly, session persistence, and the `run` / `chat` client (`src/client.bv`, `src/agent/render.bv`). Events render as readable text; `--json` emits the raw JSONL.
-- **5 — interactive TUI.** `src/agent/tui.bv` — a full-screen streaming transcript with inline tool activity, over the pull/step API, with a pure frame builder (golden-testable headlessly) and a thin raw-mode key loop over `src/agent/term.bv`. `codebender tui`; a pipe degrades to plain frames. See [docs/phase5-tui.md](docs/phase5-tui.md).
-
-Next is **Phase 6** — hardening, performance, evaluation. See
-[ROADMAP.md](ROADMAP.md) for the plan and [DESIGN.md](DESIGN.md) for the
-architecture.
-
-## Prerequisites
-
-- **Rust / cargo** and a C toolchain (`clang`/LLVM) to build the Briev compiler.
-- The **pinned Briev checkout** — repo, branch, and commit in
-  [`toolchain.toml`](toolchain.toml). The build scripts resolve it at
-  `../briev-synced-main` by default.
-- **System OpenSSL libcrypto** for PKCE and identity verification (Ubuntu/Debian build package `libssl-dev`).
-- Live model calls use **stunnel** and either a provider API key or a ChatGPT account that permits plan sharing.
-
-## Build
+You'll need Git, Rust/Cargo (to build the compiler), clang, lld, LLVM, a C build toolchain, Z3 and OpenSSL development headers (`libssl-dev` on Debian/Ubuntu). From the repository root, fetch the exact compiler revision in [`toolchain.toml`](toolchain.toml) into a dedicated sibling directory:
 
 ```bash
-# 1. Fetch the pinned Briev checkout (the repo/branch/commit from toolchain.toml)
-#    and build the compiler. Do this once per pin.
 repo=$(sed -n 's/^repo[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' toolchain.toml)
 commit=$(sed -n 's/^commit[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' toolchain.toml)
 git init ../briev-synced-main
 git -C ../briev-synced-main fetch --depth 1 "$repo" "$commit"
 git -C ../briev-synced-main checkout --detach FETCH_HEAD
 (cd ../briev-synced-main && cargo build --release --bin brievc)
-
-# 2. Confirm the checkout matches the pin, then build the harness.
 scripts/pin-check.sh
-scripts/build.sh            # -> build/codebender
-
-./build/codebender version  # smoke
+scripts/build.sh
+./build/codebender version
 ```
 
-Toolchain paths are overridable: `BRIEVC`, `BRIEV_STDLIB_PATH`, `BRIEV_ROOT`.
+Using another checkout? Set `BRIEV_ROOT` for `pin-check.sh`, and `BRIEVC` and `BRIEV_STDLIB_PATH` for the build and test scripts. The pin check warns on a different commit and fails on a different compiler version.
 
-## Run
+## Try one turn offline
+
+This example replays a canned model response. It needs no account, key or relay, and keeps the demo separate from your saved chats:
 
 ```bash
-./build/codebender help
+./build/codebender run --prompt hi --scripted tests/fixtures/serve/text.jsonl \
+  --session "$(mktemp -d)/demo.jsonl"
 ```
 
-### Continue with ChatGPT
+Look for `Hello from serve.` in the output. Add `--json` (alias `--raw`) to see the events instead of rendered text.
 
-Start the relay with the checked-in configuration, then open the link printed by
-`login` in a browser on the same machine. OpenAI will ask you to authorize
-Codebender and share access to your plan. Account and workspace settings
-determine which models you can use. [OpenAI sign-in guide](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+## Connect a live model
+
+Install stunnel (`stunnel4` on Debian/Ubuntu), then run `scripts/relay.sh start`. On first use it installs the [example configuration](scripts/relay.conf.example) at `~/.config/codebender/relay.conf`. If you already have a custom configuration, check that it contains the stanzas for your provider. See [TLS relay setup](docs/tls-relay.md) for ports and troubleshooting.
+
+**ChatGPT subscription:** Run the following, opening the login link in a browser on the same machine. Your account must permit plan sharing.
 
 ```bash
-CODEBENDER_RELAY_CONF="$PWD/scripts/relay.conf.example" scripts/relay.sh start
 ./build/codebender login
-./build/codebender tui
+./build/codebender models                 # list the models available to your profile
+./build/codebender tui                    # press Ctrl-P and select one before sending
 ```
 
-In the TUI, press **Ctrl-P** or type **/model** and press Enter. Use the arrow
-keys to highlight an available subscription model, then press Enter to select it
-or Esc to cancel. The next message uses your selection in the same conversation.
-Codebender remembers the model for future TUI launches under this profile.
-An explicit `--model` takes precedence on startup. For `run`, `chat`, or
-`serve`, use `models` to list IDs and pass the desired ID via `--model`. The
-bare `model` command prints the effective model and `model <id>` saves one, so
-a front end (the mobile companion) and the TUI share the same per-profile
-selection.
+The TUI and mobile companion share the model saved for your profile. Use `model` to inspect the effective default or `model <id>` to save a catalog choice. For `run` and `chat`, pass the desired `chatgpt/…` ID with `--model`. See [ChatGPT sign-in](docs/chatgpt-sign-in.md) for authentication details. `login-status` inspects the profile; `logout` disconnects it. Set `CODEBENDER_CHATGPT_PROFILE` to use a separate profile.
 
-If you already run a custom relay, add the `[openai]` and `[openai-auth]` stanzas from
-`scripts/relay.conf.example` to its configuration and restart it. Sign-in
-receives the browser callback on `127.0.0.1:1455`. The verified TLS relay
-connects port 8445 to `auth.openai.com` and port 8444 to `api.openai.com`.
+**OpenRouter API key:** Set `CODEBENDER_API_KEY` in your environment, then run `./build/codebender run --prompt "Explain this repository"`. To override a saved ChatGPT choice in the TUI, pass `--model openrouter/<provider>/<model>` with your chosen model ID.
 
-Use `login-status` to inspect the selected local profile and `logout` to
-revoke its renewable session and clear its tokens. To use a second account
-or workspace, set `CODEBENDER_CHATGPT_PROFILE` to a distinct name before
-signing in and before running commands for that account. The default profile
-is `default`. Codebender stores profiles under `~/.codebender-chatgpt/` with
-owner-only permissions. Each profile retains its client registration after
-logout. You can also disconnect Codebender in ChatGPT Settings.
+## Work with a session
 
-### Live model (needs the relay and a key)
+| To… | Use |
+| --- | --- |
+| Work interactively | `tui`. **Ctrl-T** toggles compact/full tool output; **Ctrl-P** or `/model` opens the model picker. |
+| Continue a saved chat in the TUI | **Ctrl-R** or `/sessions`, then arrows and Enter. Use `/new` to start fresh. |
+| Inspect saved chats outside the TUI | `sessions` lists them; `sessions <id>` prints the saved messages as JSONL. |
+| Send prompts from a script | `run --prompt <text>` for one turn; `chat` for one turn per stdin line. Both support `--json`. |
+| Consume streamed events | `serve` emits JSONL for one prompt per stdin line; `serve-one` treats all of stdin as one multiline prompt. |
+
+Use `--session <id>` to continue the same conversation across invocations. A bare ID names `~/.codebender/sessions/<id>.jsonl` (default ID: `default`); an explicit path is used as given. The transcript, `.wire.jsonl` and `.audit.jsonl` sidecars can contain prompts, model traffic and tool output. Treat them as private. Tools run with your account's permissions; the working directory is not a sandbox.
+
+**On Android:** Pair the app with the Linux companion over trusted Wi-Fi or Tailscale. The agent runs on the computer, not the phone. Use **⋮ → Sessions** to resume a chat and **⋮ → Session event log** to inspect messages, calls and results. The [mobile guide](mobile/README.md) covers pairing, building and transferring the APK.
+
+## Test and contribute
 
 ```bash
-scripts/relay.sh start                    # stunnel: loopback 8443 -> openrouter.ai
-export CODEBENDER_API_KEY=sk-or-...       # bearer token; keep it out of logs
-
-./build/codebender run --prompt "explain src/agent/loop.bv"   # one turn
-./build/codebender chat                    # one turn per stdin line
-./build/codebender serve                   # JSONL events over stdio (for scripts / front ends)
-./build/codebender tui                     # full-screen TUI
+scripts/test.sh tests/tier1/smoke.bv   # one offline test
+scripts/test.sh -j                     # full Briev suite; defaults to nproc workers
+scripts/test.sh -j 2                   # cap parallel builds on a smaller machine
+scripts/eval.sh --scripted             # evaluate task outcomes without a live model
 ```
 
-The relay config is `~/.config/codebender/relay.conf` (see
-`scripts/relay.conf.example`). Endpoint overrides: `CODEBENDER_RELAY_PORT`,
-`CODEBENDER_CONNECT_HOST`, `CODEBENDER_HOST`, `CODEBENDER_PATH`.
+When the agent works on Codebender itself, `test_run` runs the smoke test and `test_lookup` checks for reusable evidence. Both take `{"suite":"smoke"}`. Reuse applies only to optional repeats, not the full suite or required checks.
 
-### The TUI
-
-```bash
-./build/codebender tui
-```
-
-- **On a terminal:** full-screen; raw mode; the transcript streams assistant
-  text as it arrives, with tool calls/results inline; a status line shows the
-  model, session, step and token counts. Use Up/Down to scroll, Ctrl-T to toggle compact/full
-  view, and Ctrl-C or Ctrl-D to quit. The terminal is restored on every exit path.
-- **Through a pipe / in tests:** degrades to plain, deterministic frames (no raw
-  mode, fixed size).
-- Rendering is a **pure function of state**, so frames are golden-testable
-  headlessly. Details: [docs/phase5-tui.md](docs/phase5-tui.md).
-
-### Offline (no network, no key)
-
-Use `--scripted <path>` to drive a turn from a canned SSE body:
-
-```bash
-./build/codebender run  --prompt hi --scripted tests/fixtures/serve/text.jsonl
-./build/codebender tui  --scripted tests/fixtures/serve/text.jsonl
-```
-
-### Output modes
-
-- default — readable text (`[assistant] …`, `[turn_end] …`);
-- `--json` (alias `--raw`) — the raw JSONL event stream, one object per line.
-
-### Sessions
-
-`--session <id>`: a bare id resolves to `~/.codebender/sessions/<id>.jsonl`
-(created on first use); a path is used verbatim. The verbatim wire log sits
-beside it as `<session>.wire.jsonl`.
-
-## Tests
-
-```bash
-scripts/test.sh                       # all tests (serial)
-scripts/test.sh -j                    # parallel (bounded by min(nproc, 4))
-scripts/test.sh tests/tier1/tui.bv    # one test
-```
-
-A test path compiles **only that file and its imports**, so the fast inner loop
-is `brievc check <file>` (~7 s) or a single-file test; run the full suite once,
-before committing.
-
-### Optional smoke repeats
-
-At the Codebender root, `test_run` with `{"suite":"smoke"}` executes
-`scripts/test.sh tests/tier1/smoke.bv` and reports the observed exit code,
-output and `recorded` flag. `test_lookup` takes the same arguments and never
-runs tests. Only `decision: reuse` allows skipping an **optional** repeat;
-cite the previous run ID rather than claiming a new run. `wait` means another
-operation holds the checkout lock. Neither tool covers the full suite, replaces
-required checks, or observes commands run separately through `bash`.
-
-This Linux pilot assumes a quiet, trusted checkout, stable host libraries and
-the default sibling Briev checkout. It runs with a fixed system PATH, C locale
-and HOME. It uses GNU find/tar, Bash and sha256sum to fingerprint the checkout
-(except root `.git` and generated `target/`), compiler, stdlib and system tool
-binaries. Symlinks, nested repositories, incomplete discovery, more than 20,000
-entries or over 256 MiB disable reuse. The private disposable record lives at
-`$HOME/.codebender-smoke-<checkout digest>`; deleting it forces a miss.
-Only runs with matching before/after snapshots can be recorded. Edits reverted
-mid-run or external changes outside these inputs cannot be detected.
-
-## Android client
-
-See [Codebender for Android](mobile/README.md) to build the app and pair it with the Linux companion.
-
-## Layout
-
-```
-src/
-  codebender.bv     entry point / CLI dispatch (run / chat / serve / tui)
-  agent/            turn loop, event protocol, session, TUI, terminal, audit, bounded execution
-  model/            OpenAI-compatible client, streaming (SSE) assembly, live socket client
-  tools/            read, write, edit (str_replace), glob, grep, bash
-mobile/             standalone Android client and Linux HTTPS companion
-tests/tier1/        *.bv tests with .golden stdout pins
-scripts/            build / test / pin-check / relay (bash plumbing)
-docs/               design notes, stdlib gaps, the upstream-bug process
-toolchain.toml      pinned Briev compiler revision
-```
-
-Transport — the HTTP/1.1 client and SSE framing — is Briev **stdlib**, consumed
-through the pin, not vendored under `src/` (see Principle).
-
-## Principle
-
-The harness never carries a private copy of a Briev stdlib module. Gaps are
-fixed upstream and consumed through the pin. See
-[docs/stdlib-gaps.md](docs/stdlib-gaps.md).
+See the [evaluation guide](eval/README.md) for how tasks are scored, [DESIGN.md](DESIGN.md) for the architecture, and the [contributor workflow](docs/workflow.md) for tickets and verification. Briev stdlib gaps are [tracked upstream](docs/stdlib-gaps.md) rather than vendored in the harness.
