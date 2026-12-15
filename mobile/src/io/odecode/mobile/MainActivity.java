@@ -449,16 +449,25 @@ public class MainActivity extends Activity {
                 for(int i=0;i<ids.length;i++) {
                     JSONObject row=rows.getJSONObject(i);
                     ids[i]=row.getString("id");
-                    labels[i]=row.getString("title")+"\n"+ids[i];
+                    labels[i]=row.getString("title")+" — "+ids[i];
                 }
                 runOnUiThread(()->{
                     if(c!=connection) return;
                     pending=false; status();
                     if(!active||!chat.equals(req.optString("chat"))) return;
                     int checked=java.util.Arrays.asList(ids).indexOf(result.optString("session"));
+                    ArrayAdapter<String> sessions=new ArrayAdapter<String>(this,
+                            android.R.layout.select_dialog_singlechoice,labels) {
+                        @Override public View getView(int position,View convertView,ViewGroup parent) {
+                            TextView row=(TextView)super.getView(position,convertView,parent);
+                            row.setSingleLine(true);
+                            row.setEllipsize(TextUtils.TruncateAt.END);
+                            return row;
+                        }
+                    };
                     new AlertDialog.Builder(this)
                         .setTitle(ids.length==0?"No saved sessions":"Sessions")
-                        .setSingleChoiceItems(labels,checked,(d,i)->{
+                        .setSingleChoiceItems(sessions,checked,(d,i)->{
                             d.dismiss();
                             if(c==connection&&!busy&&chat.equals(req.optString("chat"))) act("resume",ids[i]);
                         })
