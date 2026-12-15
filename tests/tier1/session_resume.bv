@@ -126,6 +126,14 @@ defn sg_req(sub: String, prompt: String, scripted: String, session: String, wire
     [term.max_steps > 0 && term.session_path == session && term.wire_path == wire]
     -> ClientRequest
 {
+    term sg_model_req(sub, prompt, scripted, session, wire, SG_MODEL);
+};
+
+defn sg_model_req(sub: String, prompt: String, scripted: String, session: String, wire: String, model: String)
+    [session::Length > 0 && wire::Length > 0]
+    [term.max_steps > 0 && term.session_path == session && term.wire_path == wire && term.model_id == model]
+    -> ClientRequest
+{
     term ClientRequest {
         cwd: SG_CWD,
         subcommand: sub,
@@ -133,7 +141,7 @@ defn sg_req(sub: String, prompt: String, scripted: String, session: String, wire
         raw: false,
         session_path: session,
         wire_path: wire,
-        model_id: SG_MODEL,
+        model_id: model,
         scripted_path: scripted,
         max_steps: 8,
     };
@@ -248,14 +256,23 @@ node main [done == false][done == true] {
     println!("== serve ==");
     println!("serve_seed ok=" + sg_bool(sr1.ok) + " count=" + (sg_loaded_count(sseed) as String));
 
-    let sreq2: ClientRequest = sg_req("serve", "", "in-memory", SG_SERVE_SESSION, SG_SERVE_WIRE);
+    // Like the mobile companion, resume the same file with an explicit new model.
+    let sreq2 = sg_model_req("serve-one", "", "in-memory", SG_SERVE_SESSION, SG_SERVE_WIRE, "openrouter/vendor/beta");
     let sbodies2: List<String> = [sg_text_body("serve more", 4, 2)];
     let sr2: ChatResult = serve_session_with(sreq2, ModelSource.Scripted(sbodies2), sbodies2,
         ["more"], unwrap(sseed), false);
     let swire2: List<String> = unwrap(read_lines(SG_SERVE_WIRE));
     println!("serve_resumed ok=" + sg_bool(sr2.ok) + " messages="
         + (sr2.messages.Count#() as String));
-    println!("serve_wire_has_seed=" + sg_bool(sg_any_line_contains(swire2, "serve seed", 0)));
+    let request = unwrap(json_parse(unwrap(json_get(unwrap(json_parse(swire2[1])), "request"))));
+    let messages = unwrap(json_get_value(request, "messages"));
+    let first = unwrap(json_get_by_index(messages, 0));
+    let prompt = unwrap(json_get(first, "content"));
+    println!("serve_wire_has_seed=" + sg_bool(json_length(messages) == 4
+        && unwrap(json_get(unwrap(json_get_by_index(messages, 2)), "content")) == "serve seed"));
+    println!("serve_switch=" + sg_bool(unwrap(json_get(request, "model")) == "vendor/beta"
+        && unwrap(json_get(first, "role")) == "system"
+        && sg_contains(prompt, "model: openrouter/vendor/beta\n") && !sg_contains(prompt, SG_MODEL)));
 
     // ── 7. tui (non-tty plain path) threads the same loaded history ─────
     remove_file(SG_TUI_SESSION);

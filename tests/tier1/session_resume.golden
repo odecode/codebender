@@ -27,6 +27,7 @@ serve_seed ok=true count=3
 {"type":"turn_end","reason":"stop","tokens":{"in":4,"out":2}}
 serve_resumed ok=true messages=5
 serve_wire_has_seed=true
+serve_switch=true
 [user] seed
 
 
