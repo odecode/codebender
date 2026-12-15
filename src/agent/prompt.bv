@@ -43,7 +43,7 @@ struct ToolDoc {
     args: String;
 };
 
-// registered_tools — the six tools the harness ships (DESIGN.md §4 L5;
+// registered_tools — the tools the harness ships (DESIGN.md §4 L5;
 // design-priorities.md §6.6: a minimal surface first). The argument names and
 // types mirror the request structs in src/tools/*.bv exactly.
 let registered_tools: List<ToolDoc> = [
@@ -76,6 +76,16 @@ let registered_tools: List<ToolDoc> = [
         name: "grep",
         summary: "Search file contents; hits are path:line: text (substring, case-sensitive).",
         args: "{\"pattern\": string, \"root\": string, \"max_matches\": int}"
+    },
+    ToolDoc {
+        name: "test_lookup",
+        summary: "Check prior Codebender smoke evidence at repo root. Only reuse skips an optional repeat; cite the run, never skip required checks.",
+        args: "{\"suite\": \"smoke\"}"
+    },
+    ToolDoc {
+        name: "test_run",
+        summary: "Always run scripts/test.sh tests/tier1/smoke.bv at Codebender repo root and record evidence. Not the full suite.",
+        args: "{\"suite\": \"smoke\"}"
     }
 ];
 

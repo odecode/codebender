@@ -15,6 +15,10 @@ Call one tool by name with JSON arguments matching its shape.
   args: {"pattern": string, "root": string, "max_matches": int}
 - `grep` — Search file contents; hits are path:line: text (substring, case-sensitive).
   args: {"pattern": string, "root": string, "max_matches": int}
+- `test_lookup` — Check prior Codebender smoke evidence at repo root. Only reuse skips an optional repeat; cite the run, never skip required checks.
+  args: {"suite": "smoke"}
+- `test_run` — Always run scripts/test.sh tests/tier1/smoke.bv at Codebender repo root and record evidence. Not the full suite.
+  args: {"suite": "smoke"}
 
 all_tools=true
 == prompt (repo) ==
@@ -48,6 +52,10 @@ Call one tool by name with JSON arguments matching its shape.
   args: {"pattern": string, "root": string, "max_matches": int}
 - `grep` — Search file contents; hits are path:line: text (substring, case-sensitive).
   args: {"pattern": string, "root": string, "max_matches": int}
+- `test_lookup` — Check prior Codebender smoke evidence at repo root. Only reuse skips an optional repeat; cite the run, never skip required checks.
+  args: {"suite": "smoke"}
+- `test_run` — Always run scripts/test.sh tests/tier1/smoke.bv at Codebender repo root and record evidence. Not the full suite.
+  args: {"suite": "smoke"}
 
 ## Repository context
 
@@ -98,6 +106,10 @@ Call one tool by name with JSON arguments matching its shape.
   args: {"pattern": string, "root": string, "max_matches": int}
 - `grep` — Search file contents; hits are path:line: text (substring, case-sensitive).
   args: {"pattern": string, "root": string, "max_matches": int}
+- `test_lookup` — Check prior Codebender smoke evidence at repo root. Only reuse skips an optional repeat; cite the run, never skip required checks.
+  args: {"suite": "smoke"}
+- `test_run` — Always run scripts/test.sh tests/tier1/smoke.bv at Codebender repo root and record evidence. Not the full suite.
+  args: {"suite": "smoke"}
 
 ## Model conditioning
 

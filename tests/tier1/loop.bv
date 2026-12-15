@@ -387,6 +387,14 @@ node main [done == false][done == true] {
         + " reason=" + failed.reason
         + " idle=" + lb_bool(call_is_idle(failed.state.call)));
 
+    // Unknown suites cannot become commands. This fixture has no sibling
+    // compiler, so a valid lookup must not authorize skipping the test.
+    let bad_suite = dispatch_tool(LB_CWD, "test_run", "{\"suite\":\"full\"}");
+    let missing_suite = dispatch_tool(LB_CWD, "test_lookup", "{}");
+    let lookup = dispatch_tool(LB_CWD, "test_lookup", "{\"suite\":\"smoke\"}");
+    println!("evidence_dispatch=" + lb_bool(!bad_suite.ok && !missing_suite.ok && lookup.ok
+        && lb_contains(lookup.text, "incomplete_snapshot")));
+
     // Cleanup: the fixed /tmp artifacts do not accumulate.
     remove_file(LB_TARGET);
     remove_file(LB_SESSION);

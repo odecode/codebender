@@ -160,6 +160,26 @@ A test path compiles **only that file and its imports**, so the fast inner loop
 is `brievc check <file>` (~7 s) or a single-file test; run the full suite once,
 before committing.
 
+### Optional smoke repeats
+
+At the Codebender root, `test_run` with `{"suite":"smoke"}` executes
+`scripts/test.sh tests/tier1/smoke.bv` and reports the observed exit code,
+output and `recorded` flag. `test_lookup` takes the same arguments and never
+runs tests. Only `decision: reuse` allows skipping an **optional** repeat;
+cite the previous run ID rather than claiming a new run. `wait` means another
+operation holds the checkout lock. Neither tool covers the full suite, replaces
+required checks, or observes commands run separately through `bash`.
+
+This Linux pilot assumes a quiet, trusted checkout, stable host libraries and
+the default sibling Briev checkout. It runs with a fixed system PATH, C locale
+and HOME. It uses GNU find/tar, Bash and sha256sum to fingerprint the checkout
+(except root `.git` and generated `target/`), compiler, stdlib and system tool
+binaries. Symlinks, nested repositories, incomplete discovery, more than 20,000
+entries or over 256 MiB disable reuse. The private disposable record lives at
+`$HOME/.codebender-smoke-<checkout digest>`; deleting it forces a miss.
+Only runs with matching before/after snapshots can be recorded. Edits reverted
+mid-run or external changes outside these inputs cannot be detected.
+
 ## Android client
 
 See [Codebender for Android](mobile/README.md) to build the app and pair it with the Linux companion.

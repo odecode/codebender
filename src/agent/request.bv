@@ -230,6 +230,10 @@ defn tool_parameters(name: String) [true][term::Length >= 2] -> String {
             + ",\"timeout_ms\":{\"type\":\"integer\"},\"max_output\":{\"type\":\"integer\"}}"
             + ",\"required\":[\"command\"]}";
     };
+    when name == "test_lookup" || name == "test_run" {
+        term "{\"type\":\"object\",\"properties\":{\"suite\":{\"type\":\"string\",\"enum\":[\"smoke\"]}}"
+            + ",\"required\":[\"suite\"],\"additionalProperties\":false}";
+    };
     when name == "glob" {
         term "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}"
             + ",\"root\":{\"type\":\"string\"},\"max_matches\":{\"type\":\"integer\"}}"
