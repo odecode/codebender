@@ -1,3 +1,5 @@
+import { starts_with } from "std/string.bv";
+
 // model_table — per-model conditioning metadata (D4, D8).
 //
 // One maintained table selects per-model behavior instead of scattering
@@ -112,8 +114,8 @@ defn lookup_in(table: List<ModelRow>, id: String)
 // safe defaults when the id is not present (D4, D8). The returned `api_id` is
 // the provider's WIRE id: a row may set it explicitly (the internal `id` and
 // the wire slug differ, e.g. `openrouter/deepseek/deepseek-v4.1-flash` ->
-// `deepseek/deepseek-v4.1-flash`); when it is "" the queried `id` is used
-// as-is, so a caller that passes a bare provider slug gets it sent verbatim.
+// `deepseek/deepseek-v4.1-flash`). Without an override, strip only the
+// OpenRouter routing prefix; bare provider slugs are already wire IDs.
 defn model_meta(id: String)
     [true]
     [term.dialect != ""]
@@ -121,13 +123,15 @@ defn model_meta(id: String)
 {
     let m: ModelMeta = lookup_in(model_table, id);
     when m.api_id::Length == 0 {
+        let wire = id;
+        when starts_with(id, "openrouter/") && id::Length > 11 { wire = id[11:id::Length]; };
         term ModelMeta {
             dialect: m.dialect,
             edit_cascade: m.edit_cascade,
             window: m.window,
             cache_breakpoints: m.cache_breakpoints,
             thinking_budget: m.thinking_budget,
-            api_id: id
+            api_id: wire
         };
     };
     term m;

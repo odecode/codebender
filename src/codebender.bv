@@ -61,7 +61,7 @@ defn print_help() -> Void {
     println!("  models     list ChatGPT models; press Ctrl-P in the TUI to choose one");
     println!("  sessions [id]  list saved chats or read one as JSONL; Ctrl-R or /sessions in TUI, /new for a new chat");
     println!("  serve-one  like serve but take all of stdin as one prompt");
-    println!("  model      print the saved ChatGPT model (or `model <id>` to select one)");
+    println!("  model      print the saved profile model (or `model <id>` to select one)");
     println!("  version    print the version");
     println!("  help       print this help");
     println!("  argv       echo raw argv (debug)");
@@ -283,7 +283,7 @@ defn serve_command() -> Void {
     // Match `tui`: when the user has saved a ChatGPT model for this profile and
     // passes no `--model`, that saved model is the default. This is what makes
     // a model chosen in one front end apply to the next `serve` turn.
-    let defaults = client_defaults_for_model(saved_subscription_model());
+    let defaults = client_defaults_for_model(saved_profile_model());
     let pr: Result<ClientRequest, String> = parse_args(args, defaults);
     when is_err(pr) {
         serve_error(unwrap_err(pr));
@@ -357,7 +357,7 @@ defn serve_command() -> Void {
 // size, one deterministic frame per step.
 defn tui_command() -> Void {
     let args: List<String> = collect_args();
-    let defaults = client_defaults_for_model(saved_subscription_model());
+    let defaults = client_defaults_for_model(saved_profile_model());
     let pr: Result<ClientRequest, String> = parse_args(args, defaults);
     when is_err(pr) {
         println!("error: " + unwrap_err(pr));
@@ -461,13 +461,13 @@ defn provider_source(model: String) [true][model_source_live(term)] -> ModelSour
 };
 
 // effective_model_id — the model this profile uses with no explicit `--model`:
-// its saved ChatGPT model, or the built-in default. `effective_model_of` is the
+// its saved profile model, or the built-in default. `effective_model_of` is the
 // pure precedence (src/client.bv); this binds it to the private store.
 defn effective_model_id() [true][term::Length > 0] -> String {
-    term effective_model_of(saved_subscription_model());
+    term effective_model_of(saved_profile_model());
 };
 
-// model_command — the `model` subcommand: read or set the saved ChatGPT model
+// model_command — the `model` subcommand: read or set the saved profile model
 // for the active profile.
 //
 //   codebender model            print the effective model id
@@ -491,8 +491,8 @@ defn model_command() -> Void {
         term;
     };
     let id: String = args[1];
-    when !save_subscription_model(id) {
-        println!("error: not a selectable ChatGPT model: " + id);
+    when !save_profile_model(id) {
+        println!("error: not a selectable model: " + id);
         let _flushed = stdout_flush();
         let _exit = SysCall#("ExitGroup", 1);
         term;

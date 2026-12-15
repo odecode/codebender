@@ -180,7 +180,7 @@ public class MainActivity extends Activity {
         m.getMenu().add("Sessions").setEnabled(online&&!busy&&!pending)
             .setOnMenuItemClickListener(i->{pickSessions();return true;});
         m.getMenu().add("Session event log").setOnMenuItemClickListener(i->{showLog();return true;});
-        m.getMenu().add("Choose model").setOnMenuItemClickListener(i->{pickModel();return true;});
+        m.getMenu().add("Choose model").setEnabled(online&&!busy&&!pending).setOnMenuItemClickListener(i->{pickModel();return true;});
         m.getMenu().add("Collapse tool calls").setCheckable(true).setChecked(collapseTools)
             .setOnMenuItemClickListener(i->{
                 collapseTools=!collapseTools;
@@ -212,13 +212,13 @@ public class MainActivity extends Activity {
         model.setText(modelName(id));
         model.setVisibility(View.VISIBLE);
     }
-    // pickModel — ask the companion for this profile's ChatGPT catalog, then let
+    // pickModel — ask the companion for the available provider catalogs, then let
     // the user choose. The list and the active id both come from the companion;
     // selecting one persists it (shared with the TUI's saved model) and updates
     // the chip. A failure (no signed-in profile, relay down) is shown verbatim.
     void pickModel() {
         final Connection c=connection;
-        if(c==null||!online||pending) return;
+        if(c==null||!online||pending||busy) return;
         pending=true; status();
         actions.execute(()->{
             try {
@@ -246,17 +246,46 @@ public class MainActivity extends Activity {
     // is confirmed by a second request; the chip updates only on success.
     void chooseFromList(Connection c,String active,String[] ids) {
         if(ids.length==0) { Toast.makeText(this,"No models available for this profile.",Toast.LENGTH_LONG).show(); return; }
-        String[] labels=new String[ids.length];
-        int checked=-1;
-        for(int i=0;i<ids.length;i++) {
-            labels[i]=modelName(ids[i]);
-            if(ids[i].equals(active)) checked=i;
-        }
-        new AlertDialog.Builder(this)
-            .setTitle("Choose model")
-            .setSingleChoiceItems(labels,checked,(d,i)->{dismissModelDialog(d,c,ids[i]);})
-            .setNegativeButton("Cancel",null)
-            .show();
+        ModelMenu menu=new ModelMenu(ids);
+        LinearLayout panel=new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setFocusableInTouchMode(true);
+        EditText search=new EditText(this);
+        search.setSingleLine(); search.setHint("Search models");
+        panel.addView(search);
+        ListView list=new ListView(this);
+        panel.addView(list);
+        TextView empty=new TextView(this);
+        empty.setText("No matching models"); pad(empty,16,12);
+        panel.addView(empty); list.setEmptyView(empty);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Choose model")
+            .setView(panel).setNegativeButton("Cancel",null).create();
+        ArrayList<String> rows=new ArrayList<>();
+        ArrayAdapter<String> labels=new ArrayAdapter<>(this,android.R.layout.simple_list_item_1);
+        list.setAdapter(labels);
+        Runnable refresh=()->{
+            rows.clear(); rows.addAll(menu.rows());
+            labels.setNotifyOnChange(false); labels.clear();
+            for(String row:rows) {
+                int slash=row.indexOf('/');
+                labels.add(slash<0?(menu.open(row)?"▾ ":"▸ ")+row:
+                    (row.equals(active)?"✓  ":"     ")+row.substring(slash+1));
+            }
+            labels.notifyDataSetChanged();
+        };
+        search.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {
+                menu.filter(s.toString()); refresh.run(); list.setSelection(0);
+            }
+            public void afterTextChanged(Editable s) {}
+        });
+        list.setOnItemClickListener((parent,view,pos,item)->{
+            String row=rows.get(pos);
+            if(row.indexOf('/')<0) { menu.toggle(row); refresh.run(); }
+            else dismissModelDialog(dialog,c,row);
+        });
+        refresh.run(); dialog.show();
     }
     void dismissModelDialog(android.content.DialogInterface d,Connection c,String id) {
         d.dismiss();
@@ -472,7 +501,7 @@ public class MainActivity extends Activity {
         send.setTextColor(BG); round(send,MINT,24);
         send.setEnabled(online&&!pending); send.setAlpha(send.isEnabled()?1f:.4f);
         plus.setEnabled(online&&!pending&&!busy); plus.setAlpha(plus.isEnabled()?1f:.4f);
-        boolean pick=online&&!pending;
+        boolean pick=online&&!pending&&!busy;
         model.setEnabled(pick); model.setAlpha(pick?1f:.5f);
     }
     JSONObject request(String op) {

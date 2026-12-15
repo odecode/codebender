@@ -6,13 +6,13 @@
 // (`model-<profile>`, src/auth/store.bv), and reads back the effective model
 // with `codebender model` (no argument). This fixture pins:
 //
-//   1. `effective_model_of` — the pure precedence: a valid saved ChatGPT model
+//   1. `effective_model_of` — the pure precedence: a valid saved profile model
 //      wins, otherwise the built-in default. Total for any input, including
 //      values that are not selectable ids.
-//   2. `save_subscription_model` / `saved_subscription_model` round-trip through
+//   2. `save_profile_model` / `saved_profile_model` round-trip through
 //      the private store under a synthetic HOME, so the write the companion does
 //      is exactly the read the TUI does.
-//   3. `save_subscription_model` rejects a non-subscription id (leaving the
+//   3. `save_profile_model` rejects an unsupported provider (leaving the
 //      previous selection intact), which is what makes the companion's
 //      validation honest.
 //
@@ -72,8 +72,8 @@ node main [done == false][done == true] {
     println!("effective_none=" + effective_model_of(""));
     println!("effective_saved=" + effective_model_of("chatgpt/gpt-4o"));
     // Not a selectable id -> still a non-empty effective model (the default).
-    println!("effective_plain=" + effective_model_of("openrouter/other"));
-    println!("effective_is_default=" + mc_bstr(effective_model_of("openrouter/other") == def));
+    println!("effective_plain=" + effective_model_of("openrouter/"));
+    println!("effective_is_default=" + mc_bstr(effective_model_of("openrouter/") == def));
 
     // ── 2. store round-trip under a synthetic HOME ────────────────────────
     // The private store lives at `$HOME/.codebender-chatgpt` (src/auth/store.bv).
@@ -86,18 +86,21 @@ node main [done == false][done == true] {
     println!("home_ok=" + mc_bstr(oauth_home() == MC_HOME + "/.codebender-chatgpt"));
 
     // Before any selection, the effective model is the built-in default.
-    println!("initial_effective=" + effective_model_of(saved_subscription_model()));
+    println!("initial_effective=" + effective_model_of(saved_profile_model()));
 
     // A valid selection persists and reads back verbatim.
-    let saved: Bool = save_subscription_model("chatgpt/gpt-5.2-codex");
+    let saved: Bool = save_profile_model("chatgpt/gpt-5.2-codex");
     println!("save_ok=" + mc_bstr(saved));
-    println!("read_back=" + saved_subscription_model());
-    println!("effective_after=" + effective_model_of(saved_subscription_model()));
+    println!("read_back=" + saved_profile_model());
+    println!("effective_after=" + effective_model_of(saved_profile_model()));
 
-    // A non-subscription id is refused and does not clobber the selection.
-    let refused: Bool = save_subscription_model("openrouter/not-chatgpt");
+    // An unsupported provider is refused and does not clobber the selection.
+    let refused: Bool = save_profile_model("unknown/model");
     println!("refuse_bad=" + mc_bstr(!refused));
-    println!("kept_after_refuse=" + saved_subscription_model());
+    println!("kept_after_refuse=" + saved_profile_model());
+
+    let router = "openrouter/openai/example:free";
+    println!("router_roundtrip=" + mc_bstr(save_profile_model(router) && effective_model_of(saved_profile_model()) == router));
 
     // Cleanup the private record so repeated runs start from "no selection".
     let _rm2 = remove_file(MC_HOME + "/.codebender-chatgpt/model-default");

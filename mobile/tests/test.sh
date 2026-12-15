@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+unset CODEBENDER_API_KEY
+python3 tests/catalog.py
 work=$(mktemp -d)
 pid=
 stop_companion() {
@@ -31,7 +33,7 @@ if [[ -n ${ECJ:-} ]]; then
 else
     compiler=(javac)
 fi
-"${compiler[@]}" -cp "${JSON_JAR:?set JSON_JAR to org.json jar}" -d "$work" src/io/odecode/mobile/Connection.java src/io/odecode/mobile/ToolRun.java src/io/odecode/mobile/EventLog.java tests/Smoke.java
+"${compiler[@]}" -cp "${JSON_JAR:?set JSON_JAR to org.json jar}" -d "$work" src/io/odecode/mobile/Connection.java src/io/odecode/mobile/ToolRun.java src/io/odecode/mobile/EventLog.java src/io/odecode/mobile/ModelMenu.java tests/Smoke.java
 start_companion
 timeout 15 java -ea -cp "$work:$JSON_JAR" io.odecode.mobile.Smoke "$code"
 initial_pin_and_token=${code#*/}

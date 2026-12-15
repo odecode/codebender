@@ -11,7 +11,7 @@ exact
 200000
 0
 0
-openrouter/does-not-exist/model
+does-not-exist/model
 added
 apply_patch
 full
@@ -20,4 +20,4 @@ full
 8192
 test/extra-model-wire
 wire_known=deepseek/deepseek-v4.1-flash
-wire_unknown=openrouter/does-not-exist/model
+wire_unknown=does-not-exist/model
