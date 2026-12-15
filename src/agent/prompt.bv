@@ -28,6 +28,7 @@ import { is_ok, unwrap } from "std/result.bv";
 import { StringBuilder, new_builder, append_str_in_place, builder_string: builder_to_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
 import "./model_table.bv";
+import { split, starts_with } from "std/string.bv";
 
 // The walk from cwd to the filesystem root is bounded so a pathological path
 // depth can never spin the assembly. Any real checkout is far below this.
@@ -247,13 +248,27 @@ defn assemble_system_prompt(tools: List<ToolDoc>, model_id: String, agents_md: S
     sb = append_str_in_place(sb, tool_catalogue(tools));
     sb = append_str_in_place(sb, "\n");
     sb = append_repo_section(sb, agents_md);
-    sb = append_str_in_place(sb, "## Model conditioning\n");
-    sb = append_str_in_place(sb, "\n");
-    let meta: ModelMeta = model_meta(model_id);
-    sb = append_str_in_place(sb, "model: " + model_id + "\n");
-    sb = append_str_in_place(sb, "edit dialect: " + meta.dialect + "\n");
-    sb = append_str_in_place(sb, "edit cascade: " + meta.edit_cascade + "\n");
-    term prompt_finish(sb);
+    term prompt_finish(append_str_in_place(sb, model_conditioning(model_id)));
+};
+
+const MODEL_HEADER: String = "## Model conditioning\n\n";
+
+defn model_conditioning(model_id: String) [true][term::Length > 0] -> String {
+    let meta = model_meta(model_id);
+    term MODEL_HEADER + "model: " + model_id + "\nedit dialect: " + meta.dialect
+        + "\nedit cascade: " + meta.edit_cascade + "\n";
+};
+
+// Only replace the generated footer. Repository instructions may themselves
+// mention the heading, and the saved repository context must stay intact.
+defn refresh_conditioning(saved: String, model_id: String) [true][term::Length >= 0] -> String {
+    when !starts_with(saved, "# codebender\n") { term saved; };
+    let parts = split(saved, MODEL_HEADER);
+    when parts.Count#() < 2 { term saved; };
+    let footer = parts[parts.Count#() - 1];
+    when !starts_with(footer, "model: ") { term saved; };
+    let prefix = CharCount#(saved) - CharCount#(footer) - CharCount#(MODEL_HEADER);
+    term saved[0:prefix] + model_conditioning(model_id);
 };
 
 // build_system_prompt — the loop's entry point: assemble the system prompt

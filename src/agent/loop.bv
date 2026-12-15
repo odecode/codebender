@@ -1016,6 +1016,14 @@ defn turn_begin_with_event_history(cfg: TurnConfig, history: List<Message>, user
         persisted0 = append_message(cfg.session_path, sm);
         msgs0 = push_message(history, sm);
     };
+    // A resumed session may have been created with a different model. Keep
+    // the on-disk transcript append-only and refresh the request in memory.
+    when history.Count#() > 0 && comp_is_system(history[0]) && history[0].text != cfg.system_prompt {
+        let prompt = refresh_conditioning(history[0].text, cfg.model_id);
+        when prompt != history[0].text {
+            msgs0 = comp_append_at([system_msg(prompt)], history, 1);
+        };
+    };
     let um: Message = user_msg(user_text);
     let persisted1: Bool = persisted0 && append_message(cfg.session_path, um);
     let msgs1: List<Message> = push_message(msgs0, um);
