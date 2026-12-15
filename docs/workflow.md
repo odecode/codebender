@@ -69,6 +69,9 @@ A ticket that cannot state its acceptance as commands is not ready.
 
 ## Test economy
 
+[Proposed test evidence tools](test-evidence.md) cover optional repeats only;
+the checks below remain required.
+
 The compiler is slow, so the cost is **how often** you compile. Follow
 `AGENTS.md` §"Test economy":
 
