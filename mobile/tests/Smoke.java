@@ -13,6 +13,17 @@ public class Smoke {
         return (JSONArray)cursor.remove("events");
     }
     public static void main(String[] args) throws Exception {
+        ToolRun run=new ToolRun();
+        run.calls++;
+        assert run.summary().equals("1 tool call");
+        run.expanded=true;
+        run.calls++;
+        run.failures++;
+        assert run.summary().equals("2 tool calls · 1 failed");
+        assert run.expanded && !new ToolRun().expanded;
+        assert !ToolRun.endsRun("tool_result") && !ToolRun.endsRun("tool_call");
+        for(String boundary:new String[]{"assistant_delta","user","error","turn_end"})
+            assert ToolRun.endsRun(boundary);
         String code = args[0];
         for(String invalid : new String[]{code.replaceFirst("/[0-9a-f]{64}/","/"+ "0".repeat(64)+"/"),
                 code.replaceFirst("/[^/]+$","/"+"a".repeat(32))}) {

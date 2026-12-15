@@ -31,7 +31,7 @@ if [[ -n ${ECJ:-} ]]; then
 else
     compiler=(javac)
 fi
-"${compiler[@]}" -cp "${JSON_JAR:?set JSON_JAR to org.json jar}" -d "$work" src/io/odecode/mobile/Connection.java tests/Smoke.java
+"${compiler[@]}" -cp "${JSON_JAR:?set JSON_JAR to org.json jar}" -d "$work" src/io/odecode/mobile/Connection.java src/io/odecode/mobile/ToolRun.java tests/Smoke.java
 start_companion
 timeout 15 java -ea -cp "$work:$JSON_JAR" io.odecode.mobile.Smoke "$code"
 initial_pin_and_token=${code#*/}

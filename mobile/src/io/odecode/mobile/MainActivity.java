@@ -20,6 +20,9 @@ public class MainActivity extends Activity {
     final ExecutorService poller=Executors.newFixedThreadPool(2);
     final ExecutorService actions=Executors.newSingleThreadExecutor();
     final Map<String,Tool> tools=new HashMap<>();
+    final List<ToolGroup> groups=new ArrayList<>();
+    ToolGroup currentGroup;
+    boolean collapseTools;
     LinearLayout page, feed;
     ScrollView scroll;
     EditText input;
@@ -76,6 +79,7 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
         prefs=getSharedPreferences("private",MODE_PRIVATE);
+        collapseTools=prefs.getBoolean("collapseTools",false);
         page=box(false);
         page.setBackgroundColor(BG);
         if (Build.VERSION.SDK_INT>=30) {
@@ -171,9 +175,19 @@ public class MainActivity extends Activity {
     void menu(View v) {
         PopupMenu m=new PopupMenu(this,v);
         m.getMenu().add("Choose model").setOnMenuItemClickListener(i->{pickModel();return true;});
+        m.getMenu().add("Collapse tool calls").setCheckable(true).setChecked(collapseTools)
+            .setOnMenuItemClickListener(i->{
+                collapseTools=!collapseTools;
+                prefs.edit().putBoolean("collapseTools",collapseTools).apply();
+                for(ToolGroup group:groups) {
+                    group.expanded=false;
+                    group.render();
+                }
+                return true;
+            });
         m.getMenu().add("Pair computer").setOnMenuItemClickListener(i->{pair();return true;});
         m.getMenu().add("Forget connection").setOnMenuItemClickListener(i->{
-            prefs.edit().clear().apply(); pair(); return true;
+            prefs.edit().remove("code").apply(); pair(); return true;
         });
         m.show();
     }
@@ -264,6 +278,7 @@ public class MainActivity extends Activity {
     }
     void reset() {
         feed.removeAllViews(); tools.clear(); answer=null;
+        groups.clear(); currentGroup=null;
         LinearLayout intro=box(false);
         intro.setGravity(Gravity.CENTER); intro.addView(logo(46));
         TextView h=label("What are we building?",22,FG);
@@ -284,7 +299,37 @@ public class MainActivity extends Activity {
         if (right) lp.leftMargin=dp(36);
         feed.addView(row,feed.getChildCount()-1,lp);
     }
+    class ToolGroup extends ToolRun {
+        final TextView toggle=label("",14,MUTED);
+        final LinearLayout cards=box(false);
+        ToolGroup() {
+            LinearLayout row=box(false);
+            pad(toggle,14,15);
+            toggle.setFocusable(true);
+            toggle.setOnClickListener(v->{ expanded=!expanded; render(); });
+            row.addView(toggle,FULL,WRAP);
+            row.addView(cards,FULL,WRAP);
+            add(row,false);
+            groups.add(this);
+        }
+        void append(View card) {
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(FULL,WRAP);
+            if(calls>0) lp.topMargin=dp(10);
+            cards.addView(card,lp);
+            calls++;
+            render();
+        }
+        void render() {
+            toggle.setVisibility(collapseTools?View.VISIBLE:View.GONE);
+            cards.setVisibility(!collapseTools||expanded?View.VISIBLE:View.GONE);
+            String count=summary();
+            toggle.setText((expanded?"⌄   ":"›   ")+count);
+            toggle.setContentDescription((expanded?"Collapse ":"Expand ")+count);
+            toggle.setTextColor(failures>0?RED:MUTED);
+        }
+    }
     class Tool {
+        final ToolGroup group;
         TextView header, body;
         String name;
         Tool(JSONObject e) {
@@ -298,13 +343,20 @@ public class MainActivity extends Activity {
             body.setTypeface(Typeface.MONOSPACE); body.setTextIsSelectable(true);
             body.setVisibility(View.GONE);
             header.setOnClickListener(v->body.setVisibility(body.getVisibility()==View.GONE?View.VISIBLE:View.GONE));
-            card.addView(header,FULL,WRAP); card.addView(body,FULL,WRAP); add(card,false);
+            card.addView(header,FULL,WRAP); card.addView(body,FULL,WRAP);
+            if(currentGroup==null) currentGroup=new ToolGroup();
+            group=currentGroup;
+            group.append(card);
         }
         void finish(JSONObject e) {
             boolean ok=e.optBoolean("ok");
             header.setText((ok?"✓   ":"!   ")+name+"    ⌄"); header.setTextColor(ok?MUTED:RED);
             body.append("\n\n"+e.optString("output"));
-            if(!ok) body.setVisibility(View.VISIBLE);
+            if(!ok) {
+                body.setVisibility(View.VISIBLE);
+                group.failures++;
+                group.render();
+            }
         }
     }
     // Keep deltas cheap. Format only once when the text block is complete.
@@ -333,6 +385,7 @@ public class MainActivity extends Activity {
     void event(JSONObject e) {
         welcome.setVisibility(View.GONE);
         String kind=e.optString("type"), id=e.optString("id");
+        if(currentGroup!=null && ToolRun.endsRun(kind)) currentGroup=null;
         if(kind.equals("assistant_delta")) {
             if(answer==null) {
                 answer=label("",16,FG); answer.setTextIsSelectable(true); pad(answer,0,6); add(answer,false);
@@ -348,7 +401,11 @@ public class MainActivity extends Activity {
             case "tool_call": tools.put(id,new Tool(e)); break;
             case "tool_result":
                 Tool tool=tools.remove(id);
-                if(tool!=null) tool.finish(e); else add(label(e.optString("output"),14,MUTED),false);
+                if(tool!=null) tool.finish(e);
+                else {
+                    currentGroup=null;
+                    add(label(e.optString("output"),14,MUTED),false);
+                }
                 break;
             case "error": add(label(e.optString("message"),15,RED),false); break;
             case "turn_end":
