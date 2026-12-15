@@ -53,6 +53,60 @@ import "./session.bv";
 import "./model_source.bv";
 import "./term.bv";
 import "./tui_models.bv";
+import "./session_catalog.bv";
+import { home_dir, session_dir, resolve_session_path, wire_path_for, ensure_session_dir } from "../client.bv";
+import { clock_ns_res } from "std/os/time.bv";
+
+// The stored system instructions are model context, not a chat bubble.
+defn tui_history_blocks(history: List<Message>) [true][term.Count#() >= 0] -> List<String> {
+    let blocks: List<String> = [];
+    foreach i in 0..history.Count#() {
+        let msg = history[i];
+        let role = sess_role_wire(msg.role);
+        when role == "user" { blocks <- "[user] " + msg.text; };
+        when role == "assistant" {
+            when msg.text != "" { blocks <- TUI_ASSISTANT_PREFIX + msg.text; };
+            let calls = msg.tool_calls;
+            foreach j in 0..calls.Count#() { blocks <- "[tool] " + calls[j].name + " " + calls[j].args; };
+        };
+        when role == "tool" { blocks <- "[result] " + msg.text; };
+    };
+    term blocks;
+};
+
+defn tui_pick_session(current: String, fresh: Bool, cols: Int, rows: Int)
+    [cols > 0 && rows > 0][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let home = home_dir();
+    when !fresh {
+        let dir = session_dir(home);
+        when dir == "" { term Err("No sessions directory"); };
+        let catalog = session_catalog(dir);
+        when is_err(catalog) { term Err(unwrap_err(catalog)); };
+        let items = unwrap(catalog);
+        let labels: List<String> = ["+ New chat"];
+        let pos = 0;
+        foreach i in 0..items.Count#() {
+            let item = items[i];
+            let mark = "";
+            when session_dir(home) + "/" + item.id + ".jsonl" == current { mark = "* "; pos = i + 1; };
+            labels <- mark + item.title + "  (" + item.id + ")";
+        };
+        when pos < 0 || pos >= labels.Count#() { term Err("Invalid session selection"); };
+        let selected = tui_choose("Sessions", labels, pos, cols, rows);
+        when selected < 0 { term Ok(""); };
+        when selected > 0 && selected <= items.Count#() {
+            term Ok(session_dir(home) + "/" + items[selected - 1].id + ".jsonl");
+        };
+    };
+    when is_err(ensure_session_dir(home)) { term Err("Cannot create sessions directory"); };
+    let stamp = clock_ns_res(0);
+    when is_err(stamp) { term Err("Cannot create session ID"); };
+    let id = "chat-" + (unwrap(stamp) as String);
+    when id::Length == 0 { term Err("Invalid session ID"); };
+    let path = resolve_session_path(id, home);
+    when file_exists(path) { term Err("Session already exists"); };
+    term Ok(path);
+};
 
 // ── the I/O driver (the thin half) ───────────────────────────────────────
 
@@ -269,7 +323,37 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
     let k: Int = read_key();
     when k < 0 { term st; };
     when k == TUI_KEY_CTRL_C || k == TUI_KEY_CTRL_D { term st; };
-    let model_command = (k == TUI_KEY_CR || k == TUI_KEY_LF) && st.input == "/model";
+    let enter = k == TUI_KEY_CR || k == TUI_KEY_LF;
+    when k == 18 || (enter && (st.input == "/sessions" || st.input == "/new")) {
+        let fresh = enter && st.input == "/new";
+        when enter { st.set_input(""); };
+        let picked = tui_pick_session(base.session_path, fresh, cols, rows);
+        when is_err(picked) {
+            tui_on_error(st, unwrap_err(picked));
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let path = unwrap(picked);
+        when path == "" || path::Length == 0 { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
+        let prior = load_session_or_empty(path);
+        when is_err(prior) {
+            tui_on_error(st, unwrap_err(prior));
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let wire = wire_path_for(path);
+        when wire == "" { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
+        let cfg = make_turn_config(base.cwd, st.model, base.tools, source, path, wire, base.max_steps);
+        when cfg.session_path == "" || cfg.wire_path == "" || cfg.max_steps <= 0 {
+            tui_on_error(st, "Invalid session configuration");
+            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        };
+        let next = tui_new(st.model, path);
+        next.set_mode(st.mode);
+        next.set_input(st.input);
+        let messages = unwrap(prior);
+        next.set_blocks(tui_push_str(tui_history_blocks(messages), "Ctrl-R  Sessions    /new  New chat"));
+        term tui_key_loop(cfg, source, bodies, scripted, next, cols, rows, consumed, messages);
+    };
+    let model_command = enter && st.input == "/model";
     when k == TUI_KEY_CTRL_P || model_command {
         when model_command { st.set_input(""); };
         when scripted {
@@ -349,6 +433,7 @@ defn tui_interactive_with(base: TurnConfig, source: ModelSource, bodies: List<St
     [term.steps >= 0]
     -> TuiState
 {
+    st.set_blocks(tui_push_str(tui_history_blocks(history), "Ctrl-R  Sessions    /new  New chat"));
     when !scripted { st.set_blocks(tui_push_str(st.blocks, "Ctrl-P  Choose a ChatGPT model")); };
     let saved: Int = enter_raw();
     defer {

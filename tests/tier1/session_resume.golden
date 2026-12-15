@@ -3,6 +3,10 @@ absent_ok=true absent_count=0
 == first ==
 first ok=true steps=1 messages=3
 resume1_count=3
+true
+true
+true
+true
 == second ==
 second ok=true steps=1 messages=5
 wire2_has_first_reply=true

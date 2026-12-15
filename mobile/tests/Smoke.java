@@ -42,6 +42,17 @@ public class Smoke {
         assert cursor.getString("model").equals("chatgpt/alpha");
         cursor = new JSONObject();
         assert poll().length()==5;
+        JSONObject saved=call("sessions","").getJSONArray("sessions").getJSONObject(0);
+        assert saved.getString("title").equals("Fix the picker");
+        String old=cursor.getString("chat");
+        cursor.put("session","../outside");
+        try { call("resume",""); throw new AssertionError(); } catch(Connection.Rejected expected) {}
+        cursor.put("session",saved.getString("id"));
+        call("resume","");
+        JSONArray restored=poll();
+        assert !cursor.getString("chat").equals(old) && restored.length()==3;
+        assert restored.getJSONObject(0).getString("text").equals("Fix the picker");
+        assert restored.getJSONObject(1).getString("text").equals("Done");
         call("send","follow\nup");
         boolean seen=false;
         while(!seen) {

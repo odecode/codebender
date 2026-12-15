@@ -46,7 +46,7 @@ defn is_known(cmd: String) [true][term == true || term == false] -> Bool {
     when cmd == "argv" { term true; };
     when cmd == "run" { term true; };
     when cmd == "chat" { term true; };
-    when cmd == "serve" { term true; };
+    when cmd == "serve" || cmd == "serve-one" || cmd == "sessions" { term true; };
     when cmd == "tui" { term true; };
     when cmd == "model" { term true; };
     term false;
@@ -59,6 +59,8 @@ defn print_help() -> Void {
     println!("  login      Continue with ChatGPT in your browser");
     println!("  login-status, logout   inspect or disconnect this ChatGPT profile");
     println!("  models     list ChatGPT models; press Ctrl-P in the TUI to choose one");
+    println!("  sessions [id]  list saved chats or read one as JSONL; Ctrl-R or /sessions in TUI, /new for a new chat");
+    println!("  serve-one  like serve but take all of stdin as one prompt");
     println!("  model      print the saved ChatGPT model (or `model <id>` to select one)");
     println!("  version    print the version");
     println!("  help       print this help");
@@ -328,9 +330,7 @@ defn serve_command() -> Void {
         source = ModelSource.Scripted(bodies);
     };
 
-    // `/dev/stdin` is the stdlib's whole-stdin read: each line is one user turn
-    // (a blank line is skipped). A read failure is itself an error event.
-    let linesr: Result<List<String>, Int> = read_lines("/dev/stdin");
+    let linesr = serve_input(req.subcommand);
     when is_err(linesr) {
         serve_error("cannot read stdin (errno " + (unwrap_err(linesr) as String) + ")");
         term;
@@ -512,6 +512,42 @@ defn show_login_result(r: Result<String,String>) [true] -> Void {
     term;
 };
 
+// Preserve multiline mobile prompts without putting them in argv or replaying turns.
+defn serve_input(cmd: String) [true][is_ok(term) || is_err(term)] -> Result<List<String>,Int> {
+    when cmd != "serve-one" { term read_lines("/dev/stdin"); };
+    let input = read_file("/dev/stdin");
+    when is_err(input) { term Err(unwrap_err(input)); };
+    let prompts: List<String> = [unwrap(input)];
+    term Ok(prompts);
+};
+
+// Only expose regular catalog files, never caller-supplied paths or system instructions.
+defn sessions_command(args: List<String>) [true][is_ok(term) || is_err(term)] -> Result<String,String> {
+    let home = home_dir();
+    when home::Length == 0 { term Err("No home directory"); };
+    let dir = session_dir(home);
+    when args.Count#() == 1 {
+        when dir == "" { term Err("No sessions directory"); };
+        let catalog = session_catalog(dir);
+        when is_err(catalog) { term Err(unwrap_err(catalog)); };
+        let items = unwrap(catalog);
+        foreach i in 0..items.Count#() {
+            println!("{\"id\":" + json_quote(items[i].id) + ",\"title\":" + json_quote(items[i].title) + "}");
+        };
+        term Ok("");
+    };
+    when args.Count#() != 2 || !catalog_id(args[1]) { term Err("Invalid session ID"); };
+    let path = dir + "/" + args[1] + ".jsonl";
+    when session_modified(path) < 0 { term Err("Session unavailable"); };
+    let loaded = load_session(path);
+    when is_err(loaded) { term Err(unwrap_err(loaded)); };
+    let history = unwrap(loaded);
+    foreach i in 0..history.Count#() {
+        when sess_role_wire(history[i].role) != "system" { println!(message_line(history[i])); };
+    };
+    term Ok("");
+};
+
 node main [done == false][done == true] {
     let cmd: String = entry_cmd();
     when cmd == "login" || cmd == "logout" || cmd == "login-status" { show_login_result(oauth_cli(cmd)); };
@@ -531,7 +567,11 @@ node main [done == false][done == true] {
     when cmd == "chat" {
         chat_command();
     };
-    when cmd == "serve" {
+    when cmd == "sessions" {
+        let result = sessions_command(collect_args());
+        when is_err(result) { show_login_result(result); };
+    };
+    when cmd == "serve" || cmd == "serve-one" {
         serve_command();
     };
     when cmd == "tui" {
