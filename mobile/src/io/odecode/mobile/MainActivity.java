@@ -22,6 +22,9 @@ public class MainActivity extends Activity {
     final Map<String,Tool> tools=new HashMap<>();
     final List<ToolGroup> groups=new ArrayList<>();
     ToolGroup currentGroup;
+    final EventLog log=new EventLog();
+    AlertDialog logDialog, detailDialog;
+    BaseAdapter logRows;
     boolean collapseTools;
     LinearLayout page, feed;
     ScrollView scroll;
@@ -176,6 +179,7 @@ public class MainActivity extends Activity {
         PopupMenu m=new PopupMenu(this,v);
         m.getMenu().add("Sessions").setEnabled(online&&!busy&&!pending)
             .setOnMenuItemClickListener(i->{pickSessions();return true;});
+        m.getMenu().add("Session event log").setOnMenuItemClickListener(i->{showLog();return true;});
         m.getMenu().add("Choose model").setOnMenuItemClickListener(i->{pickModel();return true;});
         m.getMenu().add("Collapse tool calls").setCheckable(true).setChecked(collapseTools)
             .setOnMenuItemClickListener(i->{
@@ -278,7 +282,45 @@ public class MainActivity extends Activity {
             });
         } catch(JSONException e) { pending=false; status(); }
     }
+    void showLog() {
+        LinearLayout body=box(false);
+        ListView list=new ListView(this);
+        TextView empty=label("No events yet. Send a message to start the log.",16,MUTED);
+        pad(empty,20,16); body.addView(empty); body.addView(list,FULL,WRAP);
+        list.setEmptyView(empty);
+        logRows=new BaseAdapter() {
+            public int getCount() { return log.entries.size(); }
+            public EventLog.Entry getItem(int i) { return log.entries.get(i); }
+            public long getItemId(int i) { return i; }
+            public View getView(int i,View recycled,ViewGroup parent) {
+                LinearLayout row=(LinearLayout)recycled;
+                if(row==null) {
+                    row=box(false); pad(row,20,10);
+                    row.addView(label("",16,FG));
+                    TextView sub=label("",14,MUTED); sub.setMaxLines(2); sub.setEllipsize(TextUtils.TruncateAt.END); row.addView(sub);
+                }
+                EventLog.Entry e=getItem(i);
+                ((TextView)row.getChildAt(0)).setText((i+1)+".  "+e.title);
+                TextView sub=(TextView)row.getChildAt(1);
+                String preview=e.preview(); sub.setText(preview); sub.setVisibility(preview.isEmpty()?View.GONE:View.VISIBLE);
+                return row;
+            }
+        };
+        list.setAdapter(logRows);
+        list.setOnItemClickListener((p,v,i,id)->{
+            EventLog.Entry e=log.entries.get(i);
+            TextView detail=label(e.detail(),16,FG); pad(detail,20,14); detail.setTextIsSelectable(true);
+            ScrollView pane=new ScrollView(this); pane.addView(detail);
+            detailDialog=new AlertDialog.Builder(this).setTitle(e.title).setView(pane).setPositiveButton("Back",null).show();
+            detailDialog.setOnDismissListener(d->detailDialog=null);
+        });
+        logDialog=new AlertDialog.Builder(this).setTitle("Session event log").setView(body).setPositiveButton("Close",null).show();
+        logDialog.setOnDismissListener(d->{logRows=null; logDialog=null;});
+    }
     void reset() {
+        if(detailDialog!=null) detailDialog.dismiss();
+        if(logDialog!=null) logDialog.dismiss();
+        log.clear();
         feed.removeAllViews(); tools.clear(); answer=null;
         groups.clear(); currentGroup=null;
         LinearLayout intro=box(false);
@@ -387,6 +429,7 @@ public class MainActivity extends Activity {
         if(last>0) answer.setText(out.append(text,last,text.length()));
     }
     void event(JSONObject e) {
+        log.add(e);
         welcome.setVisibility(View.GONE);
         String kind=e.optString("type"), id=e.optString("id");
         if(currentGroup!=null && ToolRun.endsRun(kind)) currentGroup=null;
@@ -536,6 +579,7 @@ public class MainActivity extends Activity {
                     showModel(result.optString("model",""));
                     JSONArray events=result.optJSONArray("events");
                     for(int i=0;i<events.length();i++) event(events.optJSONObject(i));
+                    if(events.length()>0 && logRows!=null) logRows.notifyDataSetChanged();
                     pos=result.optInt("pos"); busy=result.optBoolean("busy");
                     status(); if(follow) bottom(); poll(35);
                 });
