@@ -107,7 +107,7 @@ defn oauth_host_id() [true][term::Length >= 0] -> String {
 };
 
 // This preference is independent of the rotating OAuth credential record.
-// Only a fully qualified subscription model may change the default provider.
+// Validate ChatGPT catalog IDs before exposing them as subscription choices.
 defn subscription_model_id(id: String) [true][term || !term] -> Bool {
     when !starts_with(id, "chatgpt/") || id::Length <= 8 { term false; };
     foreach i in 8..id::Length {
@@ -117,25 +117,32 @@ defn subscription_model_id(id: String) [true][term || !term] -> Bool {
     term true;
 };
 
-defn saved_subscription_model() [true][term::Length >= 0] -> String {
+// Keep subscription catalog validation separate from the shared preference.
+defn profile_model_id(id: String) [true][term || !term] -> Bool {
+    when subscription_model_id(id) { term true; };
+    when !starts_with(id, "openrouter/") || id::Length <= 11 { term false; };
+    foreach i in 11..id::Length {
+        let c = byte_at(id, i);
+        when c <= 32 || c >= 127 { term false; };
+    };
+    term true;
+};
+
+defn saved_profile_model() [true][term::Length >= 0] -> String {
     when oauth_home() == "" { term ""; };
     let saved = oauth_read("model-" + oauth_profile());
     when is_err(saved) { term ""; };
     let id = unwrap(saved);
-    when !subscription_model_id(id) { term ""; };
+    when !profile_model_id(id) { term ""; };
     term id;
 };
 
-// save_subscription_model — persist `id` as this profile's default ChatGPT
-// model, under the same private store, lock and file the TUI picker writes
-// (`model-<profile>`). Only a fully qualified subscription id is accepted, so
-// a value this returns true for is exactly one `saved_subscription_model`
-// will read back. Outside the lock only ever sees a fully written record.
-defn save_subscription_model(id: String)
+// Save the shared per-profile preference under the credential store lock.
+defn save_profile_model(id: String)
     [true]
     [term == true || term == false]
     -> Bool {
-    when !subscription_model_id(id) { term false; };
+    when !profile_model_id(id) { term false; };
     let fd = oauth_lock();
     when fd < 0 { term false; };
     let ok = oauth_save("model-" + oauth_profile(), id);

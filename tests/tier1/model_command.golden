@@ -11,3 +11,4 @@ read_back=chatgpt/gpt-5.2-codex
 effective_after=chatgpt/gpt-5.2-codex
 refuse_bad=true
 kept_after_refuse=chatgpt/gpt-5.2-codex
+router_roundtrip=true

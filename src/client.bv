@@ -95,14 +95,14 @@ defn default_model_id() [true][term::Length > 0] -> String {
 };
 
 // effective_model_of — the id a front end should show and use when the user has
-// made no explicit `--model` choice: a saved ChatGPT subscription model when one
+// made no explicit `--model` choice: a saved profile model when one
 // is set, otherwise the built-in default. `saved` is the caller's saved
-// selection ("" when none); a value that is not a selectable subscription id
+// selection ("" when none); a value that is not a selectable profile model id
 // falls through to the default, so a stale or corrupt record can never surface
 // as the active model. Pure, so the precedence is testable without a private
-// store. Callers pass `saved_subscription_model()`.
+// store. Callers pass `saved_profile_model()`.
 defn effective_model_of(saved: String) [true][term::Length > 0] -> String {
-    when subscription_model_id(saved) { term saved; };
+    when profile_model_id(saved) { term saved; };
     term default_model_id();
 };
 

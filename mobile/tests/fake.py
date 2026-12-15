@@ -18,7 +18,7 @@ elif sys.argv[1:2] == ["models"]:
 elif sys.argv[1:2] == ["model"]:
     if len(sys.argv) == 2:
         print("chatgpt/alpha", flush=True)
-    elif sys.argv[2] in KNOWN:
+    elif sys.argv[2] in KNOWN + ["openrouter/vendor/model:free"]:
         print(sys.argv[2], flush=True)
     else:
         print("error: not a selectable ChatGPT model", flush=True)

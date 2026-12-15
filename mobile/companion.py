@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from urllib.request import urlopen
 
 
 def compact(data):
@@ -46,7 +47,7 @@ class Chat:
         try:
             done = subprocess.run(
                 [self.binary, *args], cwd=self.root, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=30)
+                stderr=subprocess.DEVNULL, timeout=8 if args == ["models"] else 30)
         except Exception as exc:
             return 1, str(exc)
         return done.returncode, done.stdout.decode("utf-8", "replace").strip()
@@ -56,7 +57,7 @@ class Chat:
         return out[7:] if out.startswith("error: ") else (out or "the model command failed")
 
     # active_model — the model this profile uses with no explicit `--model`:
-    # its saved ChatGPT model, or the built-in default. Empty only if the
+    # its saved profile model, or the built-in default. Empty only if the
     # harness cannot be run at all.
     def active_model(self):
         code, out = self.probe(["model"])
@@ -153,25 +154,37 @@ class Chat:
             self.changed.notify_all()
             return {}
 
-    # list_models — the catalog of ChatGPT models the phone can select, plus the
-    # active one. Raises ValueError (-> HTTP 409) when the harness reports a
-    # failure (for example, no signed-in profile or the relay down).
+    def provider_models(self, provider):
+        if provider == "chatgpt":
+            code, out = self.probe(["models"])
+            ids = [row for row in out.splitlines() if row.startswith("chatgpt/")]
+            if code or not ids:
+                raise ValueError(self.clean_error(out) or "No OpenAI models")
+            return ids
+        if not os.environ.get("CODEBENDER_API_KEY") or os.environ.get("CODEBENDER_HOST", "openrouter.ai") != "openrouter.ai":
+            return []
+        # Public catalog: neither the phone nor this request needs the API key.
+        try:
+            with urlopen("https://openrouter.ai/api/v1/models", timeout=6) as response:
+                rows = json.load(response)["data"]
+            return sorted({"openrouter/" + row["id"] for row in rows
+                           if isinstance(row, dict) and isinstance(row.get("id"), str)
+                           and row["id"] and row["id"].isascii() and row["id"].isprintable()
+                           and " " not in row["id"]})
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ValueError("OpenRouter catalog unavailable") from exc
+
     def list_models(self):
-        code, out = self.probe(["models"])
-        if code != 0 or not out:
-            raise ValueError(self.clean_error(out))
-        names = [n for n in out.split("\n") if n]
+        names, errors = [], []
+        for provider in ("chatgpt", "openrouter"):
+            try:
+                names.extend(self.provider_models(provider))
+            except ValueError as exc:
+                errors.append(str(exc))
         if not names:
-            raise ValueError("no available ChatGPT models")
+            raise ValueError("; ".join(errors) or "No models available")
         return dict(models=names, model=self.model)
 
-    # choose_model — persist a new selection through the harness (`model <id>`),
-    # which validates the id shape and shares the TUI's per-profile preference.
-    # The companion is stricter than the TUI: it also requires the id to be in
-    # this profile's current catalog, so a client bug or a stale id can never
-    # pin a turn to a model the profile cannot use. An empty/missing id just
-    # reports the active model. The harness probes run outside the lock; only
-    # the `busy` guard and the final assignment are inside.
     def choose_model(self, name):
         name = (name or "").strip()
         if not name:
@@ -179,8 +192,9 @@ class Chat:
         with self.changed:
             if self.busy:
                 raise ValueError("a turn is in progress")
-        if name not in self.list_models()["models"]:
-            raise ValueError("not a selectable ChatGPT model: " + name)
+        provider = name.partition("/")[0]
+        if provider not in ("chatgpt", "openrouter") or name not in self.provider_models(provider):
+            raise ValueError("not a selectable model: " + name)
         code, out = self.probe(["model", name])
         if code != 0 or out != name:
             raise ValueError(self.clean_error(out))

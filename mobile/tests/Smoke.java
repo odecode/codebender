@@ -76,6 +76,14 @@ public class Smoke {
         // Model picker: the catalog, the active model, and switching. The
         // companion runs the harness `model`/`models` commands; the fake binary
         // stands in for them.
+        ModelMenu menu = new ModelMenu(new String[]{"chatgpt/alpha", "openrouter/openai/alpha:free", "openrouter/vendor/beta"});
+        assert menu.rows().equals(java.util.Arrays.asList("OpenAI", "OpenRouter"));
+        menu.toggle("OpenRouter");
+        assert menu.rows().size()==4;
+        menu.filter("ALPHA");
+        assert menu.rows().equals(java.util.Arrays.asList("OpenAI", "chatgpt/alpha", "OpenRouter", "openrouter/openai/alpha:free"));
+        menu.filter("absent"); assert menu.rows().isEmpty();
+        menu.filter(""); assert menu.rows().size()==4;
         JSONObject catalog = client.post(new JSONObject().put("op","models"));
         JSONArray models = catalog.getJSONArray("models");
         assert models.length()==2 && models.getString(0).equals("chatgpt/alpha");
@@ -83,6 +91,7 @@ public class Smoke {
         // Selecting a model persists it and reports it; the next poll agrees.
         JSONObject picked = client.post(new JSONObject().put("op","model").put("model","chatgpt/beta"));
         assert picked.getString("model").equals("chatgpt/beta");
+        cursor = new JSONObject();  // Reconnect, rather than waiting for the idle long-poll timeout.
         assert poll().length()==0 && cursor.getString("model").equals("chatgpt/beta");
         // An unknown id is refused (409) and does not change the selection.
         try {
