@@ -1,0 +1,58 @@
+import "../../src/tools/test_evidence.bv";
+import { contains } from "std/string.bv";
+import { get_env } from "std/env.bv";
+import { shell_single_quote } from "../../src/tools/bash.bv";
+
+let done: Bool = false;
+
+defn expect_evidence(label: String, actual: String, expected: String)
+    [true][term || !term] -> Bool {
+    when contains(actual, expected) { println!(label); term true; };
+    println!(label + " unexpected: " + actual);
+    term false;
+};
+
+node main [done == false][done == true] {
+    let tmp = evidence_probe("", "mktemp -d", 256);
+    when tmp::Length <= 6 { trap; };
+    let base = tmp[0:tmp::Length - 1];
+    let cwd = base + "/repo";
+    let setup = "set -e; d=" + shell_single_quote(base) + "; b=$d/briev-synced-main; mkdir -p $d/repo/scripts $d/repo/tests/tier1 $b/lib/std $b/target/release; cp scripts/test.sh $d/repo/scripts/; cp tests/tier1/smoke.* $d/repo/tests/tier1/; cp scripts/test-evidence-fixture.sh $b/target/release/brievc; chmod +x $b/target/release/brievc; echo pass > $d/mode; printf ready";
+    when evidence_probe("", setup, 16) != "ready" { trap; };
+    let slot = get_env("HOME") + "/.codebender-smoke-" + evidence_hash(cwd, "pwd -P");
+    expect_evidence("miss", smoke_evidence(cwd, false, 5000), "no_record");
+    expect_evidence("pass", smoke_evidence(cwd, true, 5000), "\"recorded\":true");
+    evidence_probe(cwd, "touch tests/tier1/smoke.bv", 8);
+    expect_evidence("reuse", smoke_evidence(cwd, false, 5000), "reuse");
+    expect_evidence("one execution", evidence_probe(cwd, "cat ../calls", 64), "run\n");
+    when evidence_probe(cwd, "cat ../calls", 64) != "run\n" { trap; };
+    evidence_probe(cwd, "printf 'no\\n' > tests/tier1/smoke.golden; touch -r tests/tier1/smoke.bv tests/tier1/smoke.golden", 8);
+    expect_evidence("same size", smoke_evidence(cwd, false, 5000), "inputs_changed");
+    evidence_probe(cwd, "printf 'ok\\n' > tests/tier1/smoke.golden; chmod +x tests/tier1/smoke.bv", 8);
+    expect_evidence("mode", smoke_evidence(cwd, false, 5000), "inputs_changed");
+    evidence_probe(cwd, "chmod -x tests/tier1/smoke.bv; truncate -s 268435457 oversized", 8);
+    expect_evidence("over budget", smoke_evidence(cwd, false, 5000), "incomplete_snapshot");
+    evidence_probe(cwd, "rm oversized; touch .hidden", 8);
+    expect_evidence("hidden", smoke_evidence(cwd, false, 5000), "inputs_changed");
+    evidence_probe(cwd, "rm .hidden; touch ../briev-synced-main/lib/input", 8);
+    expect_evidence("stdlib", smoke_evidence(cwd, false, 5000), "inputs_changed");
+    evidence_probe(cwd, "rm ../briev-synced-main/lib/input; ln -s scripts link", 8);
+    expect_evidence("link", smoke_evidence(cwd, false, 5000), "incomplete_snapshot");
+    evidence_probe(cwd, "rm link; echo fail > ../mode", 8);
+    expect_evidence("forced failure", smoke_evidence(cwd, true, 5000), "\"exit_code\":1");
+    expect_evidence("no stale green", smoke_evidence(cwd, false, 5000), "previous_failure");
+    evidence_probe(cwd, "echo pass > ../mode", 8);
+    expect_evidence("recover", smoke_evidence(cwd, true, 5000), "\"recorded\":true");
+    evidence_probe(cwd, "echo timeout > ../mode", 8);
+    expect_evidence("timeout", smoke_evidence(cwd, true, 100), "\"timed_out\":true");
+    expect_evidence("invalidated", smoke_evidence(cwd, false, 5000), "no_record");
+    evidence_probe(cwd, "echo partial > ../mode", 8);
+    expect_evidence("partial", smoke_evidence(cwd, true, 5000), "\"recorded\":false");
+    evidence_probe(cwd, "echo edit > ../mode", 8);
+    expect_evidence("edited during run", smoke_evidence(cwd, true, 5000), "\"recorded\":false");
+    evidence_probe(cwd, "printf corrupt > " + shell_single_quote(slot), 8);
+    expect_evidence("corrupt", smoke_evidence(cwd, false, 5000), "no_record");
+    evidence_probe("", "rm -f -- " + shell_single_quote(slot) + "; rm -rf -- " + shell_single_quote(base), 8);
+    done = true;
+    term;
+};

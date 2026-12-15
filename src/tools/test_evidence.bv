@@ -1,0 +1,174 @@
+// Local evidence for one explicitly registered Codebender suite (#143).
+// Never run a checkout helper for lookup or take a command/result from the model.
+import "./bash.bv";
+import { syscall } from "std/posix/syscall.bv";
+import { fs_open, fs_close, remove_file } from "std/os/fs.bv";
+import { to_c_string } from "std/string_c.bv";
+import { is_err, unwrap_err } from "std/result.bv";
+import { get_env } from "std/env.bv";
+import { json_quote, bool_json } from "../agent/protocol.bv";
+
+const SMOKE_CMD: String = "scripts/test.sh tests/tier1/smoke.bv";
+const SMOKE_PASS: String = "== tests/tier1/smoke.bv\nPASS smoke\n1/1 passed\n";
+const SMOKE_FIELDS: String = "\"suite\":\"smoke\",\"command\":\"scripts/test.sh tests/tier1/smoke.bv\"";
+
+// Use the same fixed environment for probing and testing. The suite uses
+// the sibling compiler and stdlib defaults, not ambient build overrides.
+defn evidence_exec(cwd: String, cmd: String, ms: Int, cap: Int)
+    [true][term.exit_code >= -1] -> BashOutcome {
+    let fixed = "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=\"$HOME\" /bin/sh -c ";
+    term bash_run(make_bash_request(fixed + shell_single_quote(cmd), ms, cap), cwd);
+};
+
+defn evidence_probe(cwd: String, cmd: String, cap: Int)
+    [true][term::Length >= 0] -> String {
+    let r = evidence_exec(cwd, cmd, 10000, cap);
+    when !r.ok || r.exit_code != 0 || r.truncated { term ""; };
+    term r.captured;
+};
+
+// Only accept sha256sum's exact stdin record. pipefail is mandatory: a
+// digest of an incomplete upstream stream must never count as a snapshot.
+defn evidence_hash(cwd: String, producer: String)
+    [true][term::Length == 0 || term::Length == 64] -> String {
+    let pipeline = "( " + producer + " ) | sha256sum";
+    let raw = evidence_probe(cwd, "exec /bin/bash -eo pipefail -c " + shell_single_quote(pipeline), 128);
+    when raw::Length != 68 { term ""; };
+    when raw[64:68] != "  -\n" { term ""; };
+    foreach i in 0..64 {
+        let c = byte_at(raw, i);
+        when (c < 48 || c > 57) && (c < 97 || c > 102) { term ""; };
+    };
+    term raw[0:64];
+};
+
+// find emits only type and size, never user-controlled filenames. Reject
+// nested .git entries, links, special files and oversized trees before tar.
+defn evidence_budget(s: String) [true][term || !term] -> Bool {
+    let count = 0;
+    let total = 0;
+    let size = 0;
+    let start = true;
+    foreach i in 0..s::Length {
+        let c = byte_at(s, i);
+        when start && c != 100 && c != 102 { term false; };
+        when !start && c != 10 {
+            when c < 48 || c > 57 { term false; };
+            size = size * 10 + c - 48;
+            when size > 268435456 { term false; };
+        };
+        when c == 10 {
+            count = count + 1;
+            total = total + size;
+            when count > 20000 || total > 268435456 { term false; };
+            size = 0;
+        };
+        start = c == 10;
+    };
+    term count > 0 && start;
+};
+
+defn smoke_snapshot(cwd: String) [true][term::Length == 0 || term::Length == 64] -> String {
+    let roots = ". ../briev-synced-main/lib ../briev-synced-main/target/release/brievc";
+    let scan = "test -f tests/tier1/smoke.bv && test -f tests/tier1/smoke.golden && test -x scripts/test.sh"
+        + " && test -d ../briev-synced-main/lib && test -x ../briev-synced-main/target/release/brievc"
+        + " && find " + roots + " -path ./.git -prune -o -path ./target -type d -prune -o -name .git -printf X -o -printf '%y%s\\n'";
+    when !evidence_budget(evidence_probe(cwd, scan, 262144)) { term ""; };
+    // GNU tar provides binary-safe path/length framing, modes and sorted
+    // recursion. target/ contains brievc's generated test executables.
+    term evidence_hash(cwd, "printf '%s\\0' smoke-v1 '" + SMOKE_CMD + "' \"$HOME\"; pwd -P; uname -smr; "
+        + "sha256sum /bin/sh /bin/bash /usr/bin/env /usr/bin/clang /usr/bin/ld /usr/bin/cc; "
+        + "tar -P --sort=name --format=gnu --mtime=@0 --numeric-owner --anchored --exclude=./.git --exclude=./target -cf - " + roots);
+};
+
+// One disposable slot per checkout. Remove it under the exclusive lock
+// BEFORE running. Crashes leave a miss, never an older pass. Publish only
+// complete records by renaming a private sibling under the same lock.
+defn evidence_publish(path: String, data: String) [true][term || !term] -> Bool {
+    let tmp = path + ".new";
+    let cmd = "umask 077; rm -f -- " + shell_single_quote(tmp) + " && printf %s " + shell_single_quote(data)
+        + " > " + shell_single_quote(tmp) + " && mv -fT -- " + shell_single_quote(tmp) + " " + shell_single_quote(path) + " && printf ok";
+    term evidence_probe("", cmd, 8) == "ok";
+};
+
+defn evidence_miss(reason: String) [true][term::Length > 0] -> String {
+    term "{\"decision\":\"run\",\"reason\":" + json_quote(reason) + "}";
+};
+
+defn evidence_fields(code: Int, stamp: String) [true][term::Length > 0] -> String {
+    term SMOKE_FIELDS + ",\"exit_code\":" + (code as String) + ",\"finished_at_ns\":" + stamp + ",\"run_id\":\"smoke-" + stamp + "\"";
+};
+
+// Canonical record: digest, 19-digit Unix nanosecond timestamp, exit code,
+// checksum. Rebuild the entire body before trusting any of its fields.
+defn evidence_lookup(cwd: String, path: String, key: String) [true][term::Length > 0] -> String {
+    when key == "" { term evidence_miss("incomplete_snapshot"); };
+    let raw = evidence_probe("", "head -c 151 -- " + shell_single_quote(path), 150);
+    let n = raw::Length;
+    when n < 148 || n > 150 { term evidence_miss("no_record"); };
+    when raw[0:64] != key { term evidence_miss("inputs_changed"); };
+    foreach i in 64..(n - 64) {
+        let c = byte_at(raw, i);
+        when c < 48 || c > 57 { term evidence_miss("invalid_record"); };
+    };
+    let stamp = raw[64:83];
+    let code = raw[83:n - 64] as Int;
+    let body = key + stamp + (code as String);
+    when code < 0 || code > 255 || raw != body + evidence_hash(cwd, "printf %s " + body) {
+        term evidence_miss("invalid_record");
+    };
+    let fields = evidence_fields(code, stamp);
+    when code == 0 { term "{\"decision\":\"reuse\"," + fields + "}"; };
+    term "{\"decision\":\"run\",\"reason\":\"previous_failure\"," + fields + "}";
+};
+
+defn evidence_run(cwd: String, path: String, key: String, ms: Int) [true][term::Length > 0] -> String {
+    let old = remove_file(path);
+    when is_err(old) && unwrap_err(old) != -2 { term "error: cannot invalidate smoke evidence"; };
+    let r = evidence_exec(cwd, SMOKE_CMD, ms, 32768);
+    let stamp = evidence_probe("", "date +%s%N", 20);
+    let recorded = false;
+    let fields = SMOKE_FIELDS + ",\"exit_code\":" + (r.exit_code as String);
+    let complete = r.ok && !r.truncated && r.exit_code >= 0 && (r.exit_code != 0 || r.captured == SMOKE_PASS);
+    when complete && key != "" && stamp::Length == 20 && smoke_snapshot(cwd) == key {
+        let time = stamp[0:19];
+        let body = key + time + (r.exit_code as String);
+        let digest = evidence_hash(cwd, "printf %s " + shell_single_quote(body));
+        when digest != "" {
+            recorded = evidence_publish(path, body + digest);
+            fields = evidence_fields(r.exit_code, time);
+        };
+    };
+    term "{" + fields + ",\"recorded\":" + bool_json(recorded) + ",\"timed_out\":" + bool_json(r.timed_out)
+        + ",\"truncated\":" + bool_json(r.truncated) + ",\"output\":" + json_quote(r.captured) + "}";
+};
+
+// Linux flock on the checkout directory: shared for lookup (no files
+// created), exclusive for runs. O_DIRECTORY | O_CLOEXEC. Process exit
+// releases the lock, so stale pending markers cannot wedge the checkout.
+defn smoke_evidence(cwd: String, run: Bool, ms: Int) [true][term::Length > 0] -> String {
+    let home = get_env("HOME");
+    when home::Length == 0 || byte_at(home, 0) != 47 { term "error: absolute HOME required"; };
+    // Do not write evidence into a checkout containing HOME.
+    let root = evidence_hash(cwd, "root=$(pwd -P); test \"$root\" != /; h=$(realpath -e -- \"$HOME\"); case \"$h/\" in \"$root/\"*) exit 1;; esac; pwd -P");
+    when root == "" { term "error: cannot resolve checkout"; };
+    let path = home + "/.codebender-smoke-" + root;
+    let p = to_c_string(cwd);
+    let fd = fs_open(p, 65536 + 524288, 0);
+    Free#(p as Ptr);
+    when fd < 0 { term "error: cannot open checkout"; };
+    let mode = 5;
+    when run { mode = 6; };
+    let locked = syscall(73, fd, mode);
+    when locked != 0 {
+        fs_close(fd);
+        when locked == -11 { term "{\"decision\":\"wait\",\"reason\":\"in_progress\"}"; };
+        term "error: cannot lock checkout";
+    };
+    let key = smoke_snapshot(cwd);
+    let result = "";
+    when run { result = evidence_run(cwd, path, key, ms); };
+    when !run { result = evidence_lookup(cwd, path, key); };
+    fs_close(fd);
+    term result;
+};

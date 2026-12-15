@@ -57,7 +57,9 @@ node main [done == false][done == true] {
         && contains(tool_catalogue(tools), "- `edit`")
         && contains(tool_catalogue(tools), "- `bash`")
         && contains(tool_catalogue(tools), "- `glob`")
-        && contains(tool_catalogue(tools), "- `grep`")));
+        && contains(tool_catalogue(tools), "- `grep`")
+        && contains(tool_catalogue(tools), "- `test_lookup`")
+        && contains(tool_catalogue(tools), "- `test_run`")));
 
     // 2. Full prompt with a committed AGENTS.md at cwd.
     println!("== prompt (repo) ==");

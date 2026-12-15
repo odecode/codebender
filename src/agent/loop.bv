@@ -69,7 +69,7 @@
 //
 // Layering (DESIGN.md §4): L5 agent. Depends on the sibling agent modules
 // (session, prompt, protocol, request, model_source) and the pure tools
-// (read/write/edit/bash/glob/grep). It calls DOWN into the model layer only
+// (read/write/edit/bash/glob/grep/test_lookup/test_run). It calls DOWN into the model layer only
 // through model_source.
 //
 // Verified on the pinned toolchain: see tests/tier1/loop.bv (+ .golden) for the
@@ -93,6 +93,7 @@ import "../tools/read.bv";
 import "../tools/write.bv";
 import "../tools/edit.bv";
 import "../tools/bash.bv";
+import "../tools/test_evidence.bv";
 import "../tools/glob.bv";
 import "../tools/grep.bv";
 
@@ -381,6 +382,14 @@ defn dispatch_tool(cwd: String, name: String, args: String)
     when name == "write" { term run_write(args, cwd); };
     when name == "edit" { term run_edit(args, cwd); };
     when name == "bash" { term run_bash(args, cwd); };
+    when name == "test_lookup" || name == "test_run" {
+        let suite = arg_str(args, "suite");
+        when is_err(suite) { term tool_fail("error: " + unwrap_err(suite)); };
+        when unwrap(suite) != "smoke" { term tool_fail("error: only suite smoke is registered"); };
+        let report = smoke_evidence(cwd, name == "test_run", 600000);
+        when byte_at(report, 0) != 123 { term tool_fail(report); };
+        term tool_ok(report);
+    };
     when name == "glob" { term run_glob(args, cwd); };
     when name == "grep" { term run_grep(args, cwd); };
     term tool_fail("error: unknown tool \"" + name + "\"");

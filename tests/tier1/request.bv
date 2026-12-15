@@ -25,7 +25,7 @@ node main [done == false][done == true] {
     println!("== messages ==");
     println!(messages_to_openai_json(ms));
 
-    // The six registered tools, with the real request-struct argument names.
+    // The registered tools, with the real request-struct argument names.
     println!("== tools ==");
     println!(tools_to_openai_json(registered_tools));
 

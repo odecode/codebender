@@ -27,6 +27,7 @@ Status legend: ☐ not started · ◐ in progress · ☑ upstreamed · ✗ desco
 | 15 | Decode a complete recorded response with bounded stack use and release temporary JSON buffers | `std/json.bv` | ◐ | Pinned on the memory campaign branch. [Briev PR #229](https://github.com/Randozart/briev-lang/pull/229) |
 | 16 | Append through a single writer and frame an HTTP request from borrowed bytes | `std/string_builder.bv`, `std/net/http_client.bv` | ◐ | Pinned at `fa7ab8052`. [Briev PR #230](https://github.com/Randozart/briev-lang/pull/230) |
 | 17 | Validate and read selected fields of streamed JSON without retaining the parse tree | `std/json_view.bv` | ◐ | Pinned at `c7110c4f0`. [Briev PR #233](https://github.com/Randozart/briev-lang/pull/233) |
+| 18 | Streaming file/tree SHA-256 for local test evidence (#143) | `std/checksum.bv` | ☐ | Separate from TLS (#7). The Linux smoke pilot uses bounded system `sha256sum` on a normalized GNU tar stream, not a private implementation. Native hashing would remove this tool dependency. |
 
 When a gap is closed upstream, replace its row status and record the upstream
 commit here. When a gap is descoped, keep the row (with ✗) so the decision is
