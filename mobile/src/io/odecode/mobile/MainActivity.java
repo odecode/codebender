@@ -164,7 +164,7 @@ public class MainActivity extends Activity {
         page.addView(scroll,new LinearLayout.LayoutParams(FULL,0,1));
         LinearLayout bottom=box(true); pad(bottom,12,12);
         input=field("Message Codebender");
-        input.setMaxLines(6); input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(16000)});
+        input.setMaxLines(6); input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(LineSelection.LIMIT)});
         input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         bottom.addView(input,new LinearLayout.LayoutParams(0,WRAP,1));
         send=button("↑","Send",v->act(busy?"stop":"send"));
@@ -438,17 +438,16 @@ public class MainActivity extends Activity {
     }
     // Keep deltas cheap. Format only once when the text block is complete.
     static final Pattern MARKUP=Pattern.compile(
-        "```[^\\n]*\\n([\\s\\S]*?)```|`([^`\\n]+)`|\\*\\*(.+?)\\*\\*");
-    void formatAnswer() {
-        String text=answer.getText().toString();
+        "`([^`\\n]+)`|\\*\\*(.+?)\\*\\*");
+    void formatProse(TextView view,String text) {
         Matcher m=MARKUP.matcher(text);
         SpannableStringBuilder out=new SpannableStringBuilder();
         int last=0;
         while(m.find()) {
             out.append(text,last,m.start());
             int start=out.length();
-            boolean bold=m.group(3)!=null;
-            out.append(m.group(bold?3:m.group(1)!=null?1:2));
+            boolean bold=m.group(2)!=null;
+            out.append(m.group(bold?2:1));
             if(out.length()>start) {
                 out.setSpan(bold?new StyleSpan(Typeface.BOLD):new TypefaceSpan("monospace"),
                     start,out.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -457,7 +456,60 @@ public class MainActivity extends Activity {
             }
             last=m.end();
         }
-        if(last>0) answer.setText(out.append(text,last,text.length()));
+        if(last>0) view.setText(out.append(text,last,text.length()));
+    }
+    View codeCard(ChatBlock block) {
+        boolean briev=block.isBriev();
+        LinearLayout card=box(false);
+        round(card,PANEL,14); pad(card,12,10);
+        LinearLayout bar=box(true);
+        String title=briev?"Briev":block.language.isEmpty()?"Code":block.language;
+        TextView name=label(title,13,MINT);
+        name.setSingleLine(); name.setEllipsize(TextUtils.TruncateAt.END);
+        bar.addView(name,new LinearLayout.LayoutParams(0,WRAP,1));
+        TextView copy=button("Copy","Copy code",v->{
+            getSystemService(android.content.ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(title,block.text));
+            if(Build.VERSION.SDK_INT<33) Toast.makeText(this,"Code copied",Toast.LENGTH_SHORT).show();
+        });
+        copy.setTextSize(14); copy.setTextColor(MINT);
+        bar.addView(copy,dp(60),dp(44));
+        card.addView(bar,FULL,WRAP);
+        TextView code=label("",prefs.getInt("sourceSize",14),FG);
+        code.setTypeface(Typeface.MONOSPACE); code.setTextIsSelectable(true);
+        SpannableString styled=new SpannableString(block.text);
+        if(briev) Briev.highlight(block.text,(start,end,color)->styled.setSpan(
+            new ForegroundColorSpan(color),start,end,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE));
+        code.setText(styled);
+        HorizontalScrollView lines=new HorizontalScrollView(this);
+        lines.addView(code,WRAP,WRAP);
+        card.addView(lines,FULL,WRAP);
+        return card;
+    }
+    void finishMessage(TextView original,boolean user) {
+        String text=original.getText().toString();
+        List<ChatBlock> parts=ChatBlock.parse(text);
+        if(parts.size()==1 && parts.get(0).language==null) {
+            if(!user) formatProse(original,text);
+            return;
+        }
+        feed.removeView(original);
+        LinearLayout message=box(false);
+        if(user) { round(message,0xff293a35,20); pad(message,10,8); }
+        for(ChatBlock part:parts) {
+            View row;
+            if(part.language!=null) row=codeCard(part);
+            else {
+                String prose=part.text.replaceAll("^[\\r\\n]+|[\\r\\n]+$","");
+                if(prose.isEmpty()) continue;
+                TextView body=label(prose,16,FG); body.setTextIsSelectable(true);
+                if(!user) formatProse(body,prose);
+                row=body;
+            }
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(FULL,WRAP);
+            if(message.getChildCount()>0) lp.topMargin=dp(10);
+            message.addView(row,lp);
+        }
+        add(message,user);
     }
     void event(JSONObject e) {
         log.add(e);
@@ -470,12 +522,13 @@ public class MainActivity extends Activity {
             }
             answer.append(e.optString("text")); return;
         }
-        if(answer!=null) formatAnswer();
+        if(answer!=null) finishMessage(answer,false);
         answer=null;
         switch(kind) {
             case "user":
                 TextView bubble=label(e.optString("text"),16,FG); bubble.setTextIsSelectable(true);
-                round(bubble,0xff293a35,20); pad(bubble,16,12); add(bubble,true); break;
+                round(bubble,0xff293a35,20); pad(bubble,16,12); add(bubble,true);
+                finishMessage(bubble,true); break;
             case "tool_call": tools.put(id,new Tool(e)); break;
             case "tool_result":
                 Tool tool=tools.remove(id);
@@ -558,12 +611,14 @@ public class MainActivity extends Activity {
     }
     void act(String op) { act(op,null); }
     void act(String op,String session) {
+        act(op,session,input.getText().toString(),null);
+    }
+    void act(String op,String session,String draft,Runnable onSent) {
         if(pending||!online) return;
         JSONObject req=request(op);
         if(session!=null) {
             try { req.put("session",session); } catch(JSONException e) { return; }
         }
-        String draft=input.getText().toString();
         if(op.equals("send")) {
             if(draft.trim().isEmpty()) return;
             try { req.put("text",draft); } catch(JSONException e) { return; }
@@ -575,7 +630,8 @@ public class MainActivity extends Activity {
                 c.post(req);
                 runOnUiThread(()->{
                     if(c!=connection) return;
-                    if(op.equals("send")&&draft.equals(input.getText().toString())) input.setText("");
+                    if(onSent!=null) onSent.run();
+                    else if(op.equals("send")&&draft.equals(input.getText().toString())) input.setText("");
                     pending=false; status();
                 });
             } catch(Exception e) {

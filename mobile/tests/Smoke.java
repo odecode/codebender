@@ -86,11 +86,40 @@ public class Smoke {
         assert !cursor.getString("chat").equals(old) && restored.length()==3;
         assert restored.getJSONObject(0).getString("text").equals("Fix the picker");
         assert restored.getJSONObject(1).getString("text").equals("Done");
-        call("send","follow\nup");
+        LineSelection lines=new LineSelection();
+        lines.toggle(3);
+        lines.extend(2);
+        lines.toggle(0);
+        lines.toggle(1);
+        lines.toggle(1);
+        assert lines.count()==3 && !lines.contains(1);
+        String context=lines.context("tests/reader.bv",source.split("\n",-1));
+        assert context.equals("tests/reader.bv:L1\n\n    // Reader fixture\n\ntests/reader.bv:L3-L4\n\n        term value;\n    };");
+        java.util.List<ChatBlock> parts=ChatBlock.parse(LineSelection.message("Explain",context));
+        assert parts.size()==4 && parts.get(0).text.contains("tests/reader.bv:L1");
+        assert parts.get(1).isBriev() && parts.get(1).text.equals("// Reader fixture");
+        assert parts.get(3).isBriev() && parts.get(3).text.equals("    term value;\n};");
+        String snippet="let x: String = \"``` **literal**\";";
+        parts=ChatBlock.parse("**Before**\n```Briev\n"+snippet+"\n```\n`between`\n```java\nterm x;\n```\nAfter");
+        assert parts.size()==5 && parts.get(0).text.equals("**Before**\n");
+        assert parts.get(1).isBriev() && parts.get(1).text.equals(snippet);
+        assert parts.get(2).text.contains("`between`") && !parts.get(3).isBriev();
+        assert parts.get(4).text.trim().equals("After");
+        assert ChatBlock.parse("```bv\r\nlet x = 1;\r\n```").get(0).isBriev();
+        assert ChatBlock.parse("```\n"+source+"```").get(0).isBriev();
+        assert ChatBlock.parse("```briev\nunfinished").get(0).language==null;
+        lines.clear();
+        assert lines.count()==0;
+        for(String invalid:new String[]{"  ","x".repeat(16000)}) {
+            try { LineSelection.message(invalid,context); throw new AssertionError(); }
+            catch(IllegalArgumentException expected) {}
+        }
+        String resumed=cursor.getString("chat");
+        call("send",LineSelection.message("Explain these lines",context));
         boolean seen=false;
         while(!seen) {
             for(Object obj : poll()) if("Thinking…".equals(((JSONObject)obj).optString("text"))) seen=true;
-            assert cursor.getBoolean("busy");
+            assert cursor.getBoolean("busy") && resumed.equals(cursor.getString("chat"));
         }
         call("stop","");
         assert poll().getJSONObject(0).getString("reason").equals("stopped");
