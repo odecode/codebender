@@ -180,6 +180,8 @@ public class MainActivity extends Activity {
         m.getMenu().add("Sessions").setEnabled(online&&!busy&&!pending)
             .setOnMenuItemClickListener(i->{pickSessions();return true;});
         m.getMenu().add("Session event log").setOnMenuItemClickListener(i->{showLog();return true;});
+        m.getMenu().add("Briev files").setEnabled(online && connection!=null)
+            .setOnMenuItemClickListener(i->{new SourceReader(this).open();return true;});
         m.getMenu().add("Choose model").setEnabled(online&&!busy&&!pending).setOnMenuItemClickListener(i->{pickModel();return true;});
         m.getMenu().add("Collapse tool calls").setCheckable(true).setChecked(collapseTools)
             .setOnMenuItemClickListener(i->{

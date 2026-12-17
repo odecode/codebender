@@ -1,0 +1,4 @@
+// Reader fixture
+defn identity(value: Int) [true][term == value] -> Int {
+    term value;
+};

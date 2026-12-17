@@ -18,6 +18,16 @@ If `codebender` is on PATH you can omit `--binary`. If you normally use a launch
 5. The model chip under the title shows the active model; tap it (or use the top-right **⋮** menu → **Choose model**) to switch. Expand **OpenAI** for the host’s signed-in ChatGPT catalog or **OpenRouter** for its live catalog. For OpenRouter, export `CODEBENDER_API_KEY` in the companion’s environment and keep the OpenRouter relay running for turns. Type in **Search models** to see matching IDs across both providers without expanding them first. Selecting a model saves it as the host profile’s default for the next turn.
 6. Open **⋮ → Sessions** between turns to resume a saved chat, newest first. Each title comes from the first prompt, with the session ID underneath. The TUI shares this list: use **Ctrl-R** or `/sessions`, then arrows and Enter (Esc cancels). The plus button or `/new` in the TUI starts a fresh chat. Closing the app leaves work running. Reopen to catch up. Ctrl+C on the computer stops the companion. Each restart clears the in-memory chat and reuses the saved pairing credentials. If the address or port changes, paste the updated printed code. Tap the retry status or use the top-right menu to pair again.
 
+## Read Briev source
+
+Start the updated companion in the project root and open **⋮ → Briev files** on the paired phone. Filter by any part of the path, then tap a file. Try filtering for `src/agent` in Codebender. The reader shows the working copy as it was when opened, including uncommitted changes. Go back and reopen a file to refresh it. Reading works during a turn and sends no prompt to the model.
+
+Long lines wrap under the same line number. **A−** and **A+** adjust the saved text size. **Find in file** matches case-sensitive text. Use **↑** and **↓** to cycle through matching lines. Back returns to the filtered list, then to chat.
+
+The paired companion supports `briev_files` and `briev_source` (with a relative `path`). These read-only operations cover regular UTF-8 `.bv` files up to 256 KiB, including untracked and ignored files. Hidden paths and symlinks are excluded. The list is limited to 10,000 files.
+
+The native highlighter adapts common token rules from the [Briev TextMate grammar](https://github.com/odecode/briev-grammar/tree/e56be090fe22d21ba852380977b829781bd64982) under [Apache 2.0](res/raw/briev_license.txt). It handles comments, strings, contracts, keywords, types, numbers, calls and intrinsics. Embedded render markup has no separate highlighting.
+
 ## Read a session’s event log
 
 Open **⋮ → Session event log** to see messages, tool calls, results, errors and turn endings in chronological order. The list updates during a turn without jumping to the newest entry. Consecutive assistant fragments appear as one message. Tap a row for its full, selectable text; **Back** returns to the list.

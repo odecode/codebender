@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -22,6 +23,63 @@ from urllib.request import urlopen
 
 def compact(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+MAX_SOURCE = 256 * 1024
+
+
+def briev_files(root):
+    paths = []
+    for folder, dirs, names, fd in os.fwalk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in names:
+            if not name.endswith(".bv") or name.startswith("."):
+                continue
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                path = str((Path(folder) / name).relative_to(root))
+                path.encode("utf-8")
+            except (OSError, UnicodeError):
+                continue
+            if stat.S_ISREG(info.st_mode):
+                paths.append(path)
+                if len(paths) > 10000:
+                    raise ValueError("Too many Briev files. Start the companion in a smaller folder.")
+    return sorted(paths)
+
+
+def briev_source(root, path):
+    parts = path.split("/")
+    if not path.endswith(".bv") or any(not p or p.startswith(".") or "\0" in p for p in parts):
+        raise ValueError("Expected a project-relative Briev file")
+    # Open each component relative to its parent, even if a turn replaces
+    # a directory with a symlink between listing and opening the file.
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        folder = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            for part in parts[:-1]:
+                parent = folder
+                folder = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+                os.close(parent)
+            fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=folder)
+        finally:
+            os.close(folder)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Expected a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                data = source.read(MAX_SOURCE + 1)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ValueError("File unavailable. Reopen Briev files to refresh.") from None
+    if len(data) > MAX_SOURCE:
+        raise ValueError("File exceeds the 256 KiB reader limit")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Expected UTF-8 source") from None
 
 
 class Chat:
@@ -112,6 +170,10 @@ class Chat:
         # The model commands run the harness (up to 30s) and must NOT hold
         # `changed`: a concurrent long-poll would be starved past the client's
         # read timeout. They also never touch the serve process or session.
+        if op == "briev_files":
+            return dict(paths=briev_files(self.root))
+        if op == "briev_source":
+            return dict(source=briev_source(self.root, request["path"]))
         if op == "sessions":
             return dict(sessions=self.session_rows(), session=self.session)
         if op == "resume":

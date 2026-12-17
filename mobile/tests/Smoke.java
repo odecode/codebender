@@ -31,6 +31,30 @@ public class Smoke {
             try { poll(); throw new AssertionError(); } catch(IOException expected) {}
         }
         client = new Connection(code);
+        JSONArray files=client.post(new JSONObject().put("op","briev_files")).getJSONArray("paths");
+        assert files.toList().contains("tests/reader.bv");
+        JSONObject req=new JSONObject().put("op","briev_source").put("path","tests/reader.bv");
+        String source=client.post(req).getString("source");
+        assert source.equals(java.nio.file.Files.readString(java.nio.file.Paths.get("tests/reader.bv")));
+        try {
+            client.post(req.put("path","../src/codebender.bv"));
+            throw new AssertionError("Reader escaped project");
+        } catch(Connection.Rejected expected) {}
+        String sample=source+"#[ defn\nterm ]# #b\"// \\\"\" 0xFF Print# 'x' // end";
+        int[] colors=new int[sample.length()];
+        Briev.highlight(sample,(start,end,color)->java.util.Arrays.fill(colors,start,end,color));
+        assert colors[0]==Briev.COMMENT;
+        assert colors[sample.indexOf("defn")]==Briev.KEYWORD;
+        assert colors[sample.indexOf("identity")]==Briev.CALL;
+        assert colors[sample.indexOf("Int")]==Briev.TYPE;
+        assert colors[sample.indexOf("[true")]==Briev.SYMBOL;
+        assert colors[sample.indexOf("true")]==Briev.VALUE;
+        assert colors[sample.lastIndexOf("term")]==Briev.COMMENT;
+        assert colors[sample.indexOf("// \\")]==Briev.STRING;
+        assert colors[sample.indexOf("0xFF")]==Briev.VALUE;
+        assert colors[sample.indexOf("Print#")+5]==Briev.CALL;
+        assert colors[sample.indexOf("'x'")]==Briev.STRING;
+        assert colors[sample.length()-1]==Briev.COMMENT;
         assert poll().length()==0;
         call("send","hello");
         JSONArray all=new JSONArray();
