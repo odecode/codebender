@@ -34,6 +34,7 @@ else:
             time.sleep(.15)
     else:
         assert sys.argv[3] == "saved"
-        assert prompt == "follow\nup"
+        assert prompt == ("Explain these lines\n\ntests/reader.bv:L1\n\n    // Reader fixture\n\n"
+                          "tests/reader.bv:L3-L4\n\n        term value;\n    };")
         print('{"type":"assistant_delta","text":"Thinking…"}', flush=True)
         time.sleep(30)

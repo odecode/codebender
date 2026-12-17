@@ -13,6 +13,7 @@ import static io.odecode.mobile.MainActivity.*;
 final class SourceReader {
     private final MainActivity app;
     private final Connection connection;
+    private Dialog filesDialog;
 
     SourceReader(MainActivity app) {
         this.app=app;
@@ -64,6 +65,7 @@ final class SourceReader {
     void open() {
         LinearLayout body=app.box(false);
         Dialog dialog=screen("Briev files",body);
+        filesDialog=dialog;
         EditText filter=search("Filter by file or folder");
         body.addView(filter,FULL,WRAP);
         TextView status=app.label("Finding .bv files…",14,MUTED);
@@ -113,7 +115,7 @@ final class SourceReader {
                     if(!dialog.isShowing() || connection!=app.connection) return;
                     if(source.isEmpty()) { status.setText("Empty file"); return; }
                     body.removeView(status);
-                    lines.show(body);
+                    lines.show(body,path,dialog);
                 });
             } catch(Exception e) { failure(dialog,status,e); }
         });
@@ -123,6 +125,9 @@ final class SourceReader {
     // after lexing so multiline comments and strings keep their colors.
     private final class Lines extends BaseAdapter {
         final String[] text;
+        final LineSelection selection=new LineSelection();
+        TextView summary,clear,ask;
+        String prompt="";
         final SpannableStringBuilder[] styled;
         final List<Integer> hits=new ArrayList<>();
         int current, size=app.prefs.getInt("sourceSize",14);
@@ -159,21 +164,28 @@ final class SourceReader {
                 row.setGravity(Gravity.TOP);
                 TextView number=app.label("",12,MUTED);
                 number.setTypeface(Typeface.MONOSPACE);
-                number.setGravity(Gravity.END);
-                app.pad(number,6,0);
-                row.addView(number);
+                number.setGravity(Gravity.END|Gravity.TOP);
+                number.setMinHeight(app.dp(32));
+                app.pad(number,6,4);
+                row.addView(number,WRAP,FULL);
                 TextView code=app.label("",size,FG);
                 code.setTypeface(Typeface.MONOSPACE);
                 code.setTextIsSelectable(true);
                 code.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
                 code.setTextDirection(View.TEXT_DIRECTION_LTR);
-                code.setPadding(0,0,app.dp(8),0);
+                code.setPadding(0,app.dp(4),app.dp(8),app.dp(4));
                 row.addView(code,FULL,WRAP);
             }
             TextView number=(TextView)row.getChildAt(0), code=(TextView)row.getChildAt(1);
             number.setTextSize(size-2);
-            number.setWidth((int)Math.ceil(number.getPaint().measureText(""+getCount()))+app.dp(16));
+            number.setWidth(Math.max(app.dp(48),(int)Math.ceil(number.getPaint().measureText(""+getCount()))+app.dp(16)));
             number.setText(""+(i+1));
+            boolean selected=selection.contains(i);
+            number.setSelected(selected);
+            number.setTextColor(selected?MINT:MUTED);
+            number.setContentDescription((selected?"Deselect":"Select")+" line "+(i+1));
+            number.setOnClickListener(v->{ selection.toggle(i); updateSelection(); });
+            number.setOnLongClickListener(v->{ selection.extend(i); updateSelection(); return true; });
             code.setTextSize(size);
             if(!hits.isEmpty() && hits.get(current)==i) {
                 SpannableString marked=new SpannableString(styled[i]);
@@ -182,11 +194,67 @@ final class SourceReader {
                         Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 code.setText(marked);
             } else code.setText(styled[i]);
-            row.setBackgroundColor(!hits.isEmpty() && hits.get(current)==i ? EDGE : BG);
+            row.setBackgroundColor(selected ? 0xff20483e : !hits.isEmpty() && hits.get(current)==i ? EDGE : BG);
             return row;
         }
 
-        void show(LinearLayout body) {
+        void updateSelection() {
+            int n=selection.count();
+            summary.setText(n==0?"Tap a line number to select code":n+" selected · Hold another number for a range");
+            clear.setVisibility(n==0?View.GONE:View.VISIBLE);
+            ask.setTextColor(n==0?MUTED:MINT);
+            notifyDataSetChanged();
+        }
+
+        void compose(String path,Dialog reader) {
+            if(selection.count()==0) {
+                Toast.makeText(app,"Tap a line number to select code. Hold another to select a range.",Toast.LENGTH_LONG).show();
+                return;
+            }
+            String context=selection.context(path,text);
+            if(context.length()>LineSelection.LIMIT-3) {
+                Toast.makeText(app,"Select fewer lines to fit the 16,000 character limit",Toast.LENGTH_LONG).show();
+                return;
+            }
+            String chat=app.chat;
+            LinearLayout body=app.box(false);
+            app.pad(body,12,8);
+            EditText field=app.field("Explain or change this code…");
+            field.setMaxLines(5);
+            field.setText(prompt);
+            field.setSelection(prompt.length());
+            watch(field,()->prompt=field.getText().toString());
+            body.addView(field,FULL,WRAP);
+            ScrollView preview=new ScrollView(app);
+            TextView excerpt=app.label(context,13,FG);
+            excerpt.setTypeface(Typeface.MONOSPACE);
+            app.pad(excerpt,4,10);
+            preview.addView(excerpt);
+            body.addView(preview,FULL,app.dp(140));
+            android.app.AlertDialog dialog=new android.app.AlertDialog.Builder(app)
+                .setTitle("Ask in current chat").setView(body)
+                .setNegativeButton("Back",null).setPositiveButton("Send",null).show();
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                if(connection!=app.connection || !chat.equals(app.chat)) {
+                    field.setError("Chat changed. Go back and reopen this prompt.");
+                    return;
+                }
+                if(!app.online || app.busy || app.pending) {
+                    field.setError("Wait for the chat to be connected and idle, then retry.");
+                    return;
+                }
+                try {
+                    String message=LineSelection.message(prompt,context);
+                    app.act("send",null,message,()->{
+                        dialog.dismiss();
+                        reader.dismiss();
+                        filesDialog.dismiss();
+                    });
+                } catch(IllegalArgumentException e) { field.setError(e.getMessage()); }
+            });
+        }
+
+        void show(LinearLayout body,String path,Dialog reader) {
             ListView list=new ListView(app);
             list.setDivider(null);
             list.setAdapter(this);
@@ -225,6 +293,18 @@ final class SourceReader {
             });
             body.addView(controls,FULL,WRAP);
             body.addView(list,new LinearLayout.LayoutParams(FULL,0,1));
+            LinearLayout actions=app.box(true);
+            summary=app.label("",13,MUTED);
+            app.pad(summary,12,6);
+            actions.addView(summary,new LinearLayout.LayoutParams(0,WRAP,1));
+            clear=app.button("Clear","Clear selection",v->{ selection.clear(); updateSelection(); });
+            ask=app.button("Ask →","Ask Codebender in current chat",v->compose(path,reader));
+            for(TextView action:new TextView[]{clear,ask}) {
+                action.setTextSize(16);
+                actions.addView(action,app.dp(72),app.dp(48));
+            }
+            body.addView(actions,FULL,WRAP);
+            updateSelection();
         }
 
         void jump(ListView list,TextView count) {

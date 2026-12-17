@@ -18,11 +18,17 @@ If `codebender` is on PATH you can omit `--binary`. If you normally use a launch
 5. The model chip under the title shows the active model; tap it (or use the top-right **⋮** menu → **Choose model**) to switch. Expand **OpenAI** for the host’s signed-in ChatGPT catalog or **OpenRouter** for its live catalog. For OpenRouter, export `CODEBENDER_API_KEY` in the companion’s environment and keep the OpenRouter relay running for turns. Type in **Search models** to see matching IDs across both providers without expanding them first. Selecting a model saves it as the host profile’s default for the next turn.
 6. Open **⋮ → Sessions** between turns to resume a saved chat, newest first. Each title comes from the first prompt, with the session ID underneath. The TUI shares this list: use **Ctrl-R** or `/sessions`, then arrows and Enter (Esc cancels). The plus button or `/new` in the TUI starts a fresh chat. Closing the app leaves work running. Reopen to catch up. Ctrl+C on the computer stops the companion. Each restart clears the in-memory chat and reuses the saved pairing credentials. If the address or port changes, paste the updated printed code. Tap the retry status or use the top-right menu to pair again.
 
+## Code in chat
+
+Use triple backticks with `briev` or `bv` on the opening line and the closing backticks on their own line. Chat uses the file reader’s syntax colors and saved text size for these blocks and for excerpts sent with **Ask →**. Untagged blocks with recognizable Briev declarations or `term` statements also get highlighting. Swipe sideways inside a block to read long lines, or tap **Copy** to copy just the code. Replies are formatted when the assistant finishes a text block, not on each streaming update.
+
 ## Read Briev source
 
 Start the updated companion in the project root and open **⋮ → Briev files** on the paired phone. Filter by any part of the path, then tap a file. Try filtering for `src/agent` in Codebender. The reader shows the working copy as it was when opened, including uncommitted changes. Go back and reopen a file to refresh it. Reading works during a turn and sends no prompt to the model.
 
 Long lines wrap under the same line number. **A−** and **A+** adjust the saved text size. **Find in file** matches case-sensitive text. Use **↑** and **↓** to cycle through matching lines. Back returns to the filtered list, then to chat.
+
+To ask about code, tap a **line number** to highlight or deselect it. For a block, tap the first number and long-press the last. Repeat for separate blocks in the same file. **Clear** removes all highlights. Tap **Ask →** to preview the selected text with its path and line ranges, then enter a prompt. **Back** lets you adjust the selection without losing your prompt. **Send** posts one message to the current chat, including a resumed session, and leaves any draft in the chat composer alone. Wait for any running turn to finish before sending. The prompt and excerpts together must fit within 16,000 characters.
 
 The paired companion supports `briev_files` and `briev_source` (with a relative `path`). These read-only operations cover regular UTF-8 `.bv` files up to 256 KiB, including untracked and ignored files. Hidden paths and symlinks are excluded. The list is limited to 10,000 files.
 
