@@ -331,7 +331,7 @@ defn sess_find(hay: String, needle: String, from: Int)
 };
 
 // sess_is_ws — a JSON insignificant whitespace byte.
-defn sess_is_ws(b: Int) [true][term == true || term == false] -> Bool {
+defn sess_is_ws(b: Int) [true][term == (b == 32 || b == 9 || b == 10 || b == 13)] -> Bool {
     term b == 32 || b == 9 || b == 10 || b == 13;
 };
 

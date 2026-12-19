@@ -308,7 +308,8 @@ defn absorb(h: StreamHandle, evs: List<SseEvent>)
 
 // Recognize just a complete, single data line with LF framing. Any CR,
 // second field, or split line stays with the standard incremental SSE parser.
-defn model_frame_end(piece: String, start: Int) [start >= 0][term >= -1] -> Int {
+defn model_frame_end(piece: String, start: Int)
+    [start >= 0][term == -1 || (term >= start && term - start >= 6 && term < piece::Length - 1)] -> Int {
     when !delta_literal_at(piece, start, "data: ") { term -1; };
     foreach i in (start + 6)..piece::Length {
         let b: Int = byte_at(piece, i);

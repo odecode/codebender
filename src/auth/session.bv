@@ -37,7 +37,7 @@ defn oauth_auth_json(method: String, path: String, form: String)
     term parsed;
 };
 
-defn oauth_bearer(s: String) [true][term == true || term == false] -> Bool {
+defn oauth_bearer(s: String) [true][!term || s::Length > 0] -> Bool {
     when s::Length == 0 { term false; };
     foreach i in 0..s::Length {
         let b = byte_at(s, i);

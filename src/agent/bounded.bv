@@ -139,7 +139,7 @@ defn with_marker(raw: String, truncated: Bool) -> String [true][term::Length >= 
 
 // decode_status — WEXITSTATUS for a normal exit; -1 when the child terminated
 // on a signal (including our own SIGKILL).
-defn decode_status(status: Int) -> Int [true][term >= -1] {
+defn decode_status(status: Int) -> Int [true][term >= -1 && term <= 255 && ((term == -1) == ((status & 127) != 0))] {
     let sig: Int = status & 127;
     when sig == 0 {
         term (status >> 8) & 255;

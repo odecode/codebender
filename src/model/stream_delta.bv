@@ -6,10 +6,10 @@ import { json_view_ends_at } from "std/json_view.bv";
 import "std/result.bv";
 
 defn delta_literal_at(s: String, pos: Int, literal: String)
-    [true][term == true || term == false]
+    [true][!term || (pos >= 0 && pos <= s::Length && literal::Length <= s::Length - pos)]
     -> Bool
 {
-    when pos < 0 || pos + literal::Length > s::Length { term false; };
+    when pos < 0 || pos > s::Length || literal::Length > s::Length - pos { term false; };
     foreach i in 0..literal::Length {
         when byte_at(s, pos + i) != byte_at(literal, i) { term false; };
     };

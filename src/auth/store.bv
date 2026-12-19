@@ -9,7 +9,7 @@ frgn mkdir(path: Int, mode: Int) -> Int from #Link<c>;
 frgn rename(old: Int, dst: Int) -> Int from #Link<c>;
 frgn fsync(fd: Int) -> Int from #Link<c>;
 
-defn oauth_profile() [true][term::Length >= 0] -> String {
+defn oauth_profile() [true][term::Length >= 0 && term::Length <= 64] -> String {
     let name = get_env("CODEBENDER_CHATGPT_PROFILE");
     when name == "" { term "default"; };
     when name::Length > 64 { term ""; };
@@ -30,18 +30,43 @@ defn oauth_open(path: String, flags: Int, mode: Int) [true][term >= -4096] -> In
     term fd;
 };
 
-// statx gives a portable Linux layout for uid, file type and permissions.
-defn oauth_private(fd: Int, mode: Int) [true][term == true || term == false] -> Bool {
-    let buf = buf_new(256);
+// Linux statx ABI: request and require STATX_TYPE | STATX_MODE | STATX_UID.
+const OAUTH_STAT_FIELDS: Int = 11;
+const OAUTH_AT_EMPTY_PATH: Int = 4096;
+const OAUTH_STAT_SIZE: Int = 256;
+const OAUTH_UID_OFFSET: Int = 20;
+const OAUTH_MODE_OFFSET: Int = 28;
+const OAUTH_PRIVATE_DIR: Int = 16832;  // directory | 0700
+const OAUTH_PRIVATE_FILE: Int = 33152; // regular file | 0600
+
+// Decide from a single snapshot. Never repeat a syscall in a contract.
+defn oauth_metadata_private(mask: Int, actual: Int, owner: Int, uid: Int, mode: Int)
+    [true]
+    [term == ((mask & OAUTH_STAT_FIELDS) == OAUTH_STAT_FIELDS && owner == uid && actual == mode &&
+              (mode == OAUTH_PRIVATE_DIR || mode == OAUTH_PRIVATE_FILE))] -> Bool {
+    when (mask & OAUTH_STAT_FIELDS) != OAUTH_STAT_FIELDS || owner != uid { term false; };
+    when mode != OAUTH_PRIVATE_DIR && mode != OAUTH_PRIVATE_FILE { term false; };
+    term actual == mode;
+};
+
+defn oauth_private(fd: Int, mode: Int)
+    [true][!term || (fd >= 0 && (mode == OAUTH_PRIVATE_DIR || mode == OAUTH_PRIVATE_FILE))] -> Bool {
+    when fd < 0 { term false; };
+    let buf = buf_new(OAUTH_STAT_SIZE);
     let empty = to_c_string("");
-    let rc = SysCall#("Statx", fd, empty, 4096, 11, buf.ptr);
+    let rc = SysCall#("Statx", fd, empty, OAUTH_AT_EMPTY_PATH, OAUTH_STAT_FIELDS, buf.ptr);
     Free#(empty as Ptr);
-    let ok = rc == 0 && (Load#(buf.ptr + 28, 2) & 65535) == mode && Load#(buf.ptr + 20, 4) == SysCall#("GetUid");
+    when rc != 0 { buf_free(buf); term false; };
+    let mask = Load#(buf.ptr, 4);
+    when (mask & OAUTH_STAT_FIELDS) != OAUTH_STAT_FIELDS { buf_free(buf); term false; };
+    let actual = Load#(buf.ptr + OAUTH_MODE_OFFSET, 2) & 65535;
+    let owner = Load#(buf.ptr + OAUTH_UID_OFFSET, 4) & 4294967295;
+    let ok = oauth_metadata_private(mask, actual, owner, SysCall#("GetUid"), mode);
     buf_free(buf);
     term ok;
 };
 
-defn oauth_lock() [true][term >= -4096] -> Int {
+defn oauth_lock() [true][term == -1 || term >= 0] -> Int {
     let dir = oauth_home();
     when dir == "" { term -1; };
     let p = to_c_string(dir);
@@ -49,19 +74,19 @@ defn oauth_lock() [true][term >= -4096] -> Int {
     Free#(p as Ptr);
     let d = oauth_open(dir, 65536, 0);
     when d < 0 { term -1; };
-    let ok = oauth_private(d, 16384 + 448);
+    let ok = oauth_private(d, OAUTH_PRIVATE_DIR);
     fs_close(d);
     when !ok { term -1; };
     let fd = oauth_open(dir + "/lock", 66, 384);
     when fd < 0 { term -1; };
-    when !oauth_private(fd, 32768 + 384) || flock(fd, 2) != 0 { fs_close(fd); term -1; };
+    when !oauth_private(fd, OAUTH_PRIVATE_FILE) || flock(fd, 2) != 0 { fs_close(fd); term -1; };
     term fd;
 };
 
 defn oauth_read(name: String) [true][is_ok(term) || is_err(term)] -> Result<String,Int> {
     let fd = oauth_open(oauth_home() + "/" + name, 0, 0);
     when fd < 0 { term Err(fd); };
-    when !oauth_private(fd, 32768 + 384) { fs_close(fd); term Err(-13); };
+    when !oauth_private(fd, OAUTH_PRIVATE_FILE) { fs_close(fd); term Err(-13); };
     let buf = Alloc#(4104) as Int;
     let r = read_whole(fd, buf, 4096, 0);
     fs_close(fd);
@@ -108,7 +133,7 @@ defn oauth_host_id() [true][term::Length >= 0] -> String {
 
 // This preference is independent of the rotating OAuth credential record.
 // Validate ChatGPT catalog IDs before exposing them as subscription choices.
-defn subscription_model_id(id: String) [true][term || !term] -> Bool {
+defn subscription_model_id(id: String) [true][!term || (id::Length > 8 && starts_with(id, "chatgpt/"))] -> Bool {
     when !starts_with(id, "chatgpt/") || id::Length <= 8 { term false; };
     foreach i in 8..id::Length {
         let c = byte_at(id, i);
@@ -118,7 +143,9 @@ defn subscription_model_id(id: String) [true][term || !term] -> Bool {
 };
 
 // Keep subscription catalog validation separate from the shared preference.
-defn profile_model_id(id: String) [true][term || !term] -> Bool {
+defn profile_model_id(id: String)
+    [true][!term || (id::Length > 8 && starts_with(id, "chatgpt/")) ||
+                    (id::Length > 11 && starts_with(id, "openrouter/"))] -> Bool {
     when subscription_model_id(id) { term true; };
     when !starts_with(id, "openrouter/") || id::Length <= 11 { term false; };
     foreach i in 11..id::Length {
@@ -128,7 +155,7 @@ defn profile_model_id(id: String) [true][term || !term] -> Bool {
     term true;
 };
 
-defn saved_profile_model() [true][term::Length >= 0] -> String {
+defn saved_profile_model() [true][term == "" || profile_model_id(term)] -> String {
     when oauth_home() == "" { term ""; };
     let saved = oauth_read("model-" + oauth_profile());
     when is_err(saved) { term ""; };
@@ -140,7 +167,7 @@ defn saved_profile_model() [true][term::Length >= 0] -> String {
 // Save the shared per-profile preference under the credential store lock.
 defn save_profile_model(id: String)
     [true]
-    [term == true || term == false]
+    [!term || profile_model_id(id)]
     -> Bool {
     when !profile_model_id(id) { term false; };
     let fd = oauth_lock();

@@ -93,7 +93,7 @@ let registered_tools: List<ToolDoc> = [
 // ── path helpers (kept local; no dependency on the tool modules) ─────────
 
 // prompt_is_slash — is this byte '/'?
-defn prompt_is_slash(b: Int) [true][term == true || term == false] -> Bool {
+defn prompt_is_slash(b: Int) [true][term == (b == 47)] -> Bool {
     term b == 47;
 };
 
@@ -107,7 +107,7 @@ defn prompt_join(dir: String, name: String) [true][term::Length >= name::Length]
 
 // prompt_parent_dir — everything before the last '/'. Root ("/") is its own
 // parent; a bare name ("a") has no parent ("").
-defn prompt_parent_dir(path: String) [true][term::Length >= 0] -> String {
+defn prompt_parent_dir(path: String) [true][term::Length >= 0 && term::Length <= path::Length] -> String {
     term prompt_parent_dir_loop(path, path::Length - 1);
 };
 
@@ -121,7 +121,7 @@ defn prompt_parent_dir_loop(path: String, i: Int) [i >= -1][term::Length >= 0] -
 };
 
 // prompt_ends_with_nl — does `s` end in a line feed? (s must be non-empty.)
-defn prompt_ends_with_nl(s: String) [s::Length > 0][term == true || term == false] -> Bool {
+defn prompt_ends_with_nl(s: String) [s::Length > 0][term == (byte_at(s, s::Length - 1) == 10)] -> Bool {
     term byte_at(s, s::Length - 1) == 10;
 };
 

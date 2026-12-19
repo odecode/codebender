@@ -32,18 +32,19 @@ const TUI_ELLIPSIS: String = "…";
 // tui_mode_toggle — flip `compact` <-> `full`. Any value that is not
 // `TUI_MODE_COMPACT` toggles to compact, so the result is always one of the
 // two known modes.
-defn tui_mode_toggle(m: Int) [true][term == TUI_MODE_FULL || term == TUI_MODE_COMPACT] -> Int {
+defn tui_mode_toggle(m: Int) [true][(m == TUI_MODE_COMPACT && term == TUI_MODE_FULL) ||
+    (m != TUI_MODE_COMPACT && term == TUI_MODE_COMPACT)] -> Int {
     when m == TUI_MODE_COMPACT { term TUI_MODE_FULL; };
     term TUI_MODE_COMPACT;
 };
 
 // tui_is_compact — is `m` the compact view? True only for the compact mode.
-defn tui_is_compact(m: Int) [true][term == true || term == false] -> Bool {
+defn tui_is_compact(m: Int) [true][term == (m == TUI_MODE_COMPACT)] -> Bool {
     term m == TUI_MODE_COMPACT;
 };
 
 // tui_mode_label — the one-word name a status line shows for `m`.
-defn tui_mode_label(m: Int) [true][term::Length > 0] -> String {
+defn tui_mode_label(m: Int) [true][(m == TUI_MODE_COMPACT && term == "compact") || (m != TUI_MODE_COMPACT && term == "full")] -> String {
     when tui_is_compact(m) { term "compact"; };
     term "full";
 };
@@ -221,7 +222,7 @@ defn tui_pad_to(xs: List<String>, n: Int)
 };
 
 // tui_imax — the larger of a and b.
-defn tui_imax(a: Int, b: Int) [true][term >= a && term >= b] -> Int {
+defn tui_imax(a: Int, b: Int) [true][term >= a && term >= b && (term == a || term == b)] -> Int {
     when a >= b { term a; };
     term b;
 };
@@ -234,7 +235,8 @@ defn tui_pane_rows(rows: Int) [rows > 0][term >= rows] -> Int {
 
 // tui_clamp_scroll — `v` clamped to [0, max]. The post bounds the scroll
 // offset, which is what makes the window's slice arithmetic provable.
-defn tui_clamp_scroll(v: Int, max: Int) [max >= 0][term >= 0 && term <= max] -> Int {
+defn tui_clamp_scroll(v: Int, max: Int) [max >= 0][term >= 0 && term <= max &&
+    ((v < 0 && term == 0) || (v > max && term == max) || term == v)] -> Int {
     when v < 0 { term 0; };
     when v > max { term max; };
     term v;
@@ -242,13 +244,14 @@ defn tui_clamp_scroll(v: Int, max: Int) [max >= 0][term >= 0 && term <= max] -> 
 
 // tui_truncate — `s` capped to `cols` bytes. The only place a line is clipped;
 // wrapping keeps display lines within `cols`, the status line is capped here.
-defn tui_truncate(s: String, cols: Int) [cols >= 0][term::Length <= cols] -> String {
+defn tui_truncate(s: String, cols: Int) [cols >= 0][(s::Length <= cols && term == s) ||
+    (s::Length > cols && term::Length == cols)] -> String {
     when s::Length <= cols { term s; };
     term s[0:cols];
 };
 
 // tui_ok_word — the display word for a tool result's `ok`.
-defn tui_ok_word(ok: Bool) [true][term == "ok" || term == "error"] -> String {
+defn tui_ok_word(ok: Bool) [true][(ok && term == "ok") || (!ok && term == "error")] -> String {
     when ok { term "ok"; };
     term "error";
 };

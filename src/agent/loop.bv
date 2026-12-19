@@ -512,7 +512,7 @@ defn append_wire(path: String, request: String, response: String)
 // paths come from a validated `TurnConfig`, but the compiler cannot see that
 // through the state object, so the empty case is handled explicitly.
 defn safe_append_message(path: String, m: Message)
-    [true][term == true || term == false]
+    [true][!term || path != ""]
     -> Bool
 {
     when path == "" { term false; };
@@ -521,7 +521,7 @@ defn safe_append_message(path: String, m: Message)
 
 // safe_append_wire — `append_wire` with a total precondition (see above).
 defn safe_append_wire(path: String, request: String, response: String)
-    [true][term == true || term == false]
+    [true][!term || path != ""]
     -> Bool
 {
     when path == "" { term false; };
@@ -532,7 +532,7 @@ defn safe_append_wire(path: String, request: String, response: String)
 // audit path and model id come from a validated `TurnConfig`, but the compiler
 // cannot see that through the state object, so the empty cases are explicit.
 defn safe_record_model_call(path: String, model: String, request: String, response: String)
-    [true][term == true || term == false]
+    [true][!term || (path != "" && model != "")]
     -> Bool
 {
     when path == "" { term false; };
@@ -542,7 +542,7 @@ defn safe_record_model_call(path: String, model: String, request: String, respon
 
 // safe_record_tool_call — `record_tool_call` with a total precondition.
 defn safe_record_tool_call(path: String, tool: String, args: String)
-    [true][term == true || term == false]
+    [true][!term || (path != "" && tool != "")]
     -> Bool
 {
     when path == "" { term false; };
@@ -552,7 +552,7 @@ defn safe_record_tool_call(path: String, tool: String, args: String)
 
 // safe_record_tool_run — `record_tool_run` with a total precondition.
 defn safe_record_tool_run(path: String, tool: String, ok: Bool, text: String, max_bytes: Int)
-    [true][term == true || term == false]
+    [true][!term || (path != "" && tool != "" && max_bytes >= 0)]
     -> Bool
 {
     when path == "" { term false; };
@@ -873,7 +873,8 @@ const DIRECT_DELTA_BATCH: Int = 128;
 
 // A streaming front end can consume content directly while an existing call
 // is open. The ordinary step API still returns all events to its callers.
-defn can_stream_directly(st: TurnState) [true][term == true || term == false] -> Bool {
+defn can_stream_directly(st: TurnState)
+    [true][term == (!st.done && !st.retain_events && st.phase == PHASE_STREAM && !call_is_idle(st.call))] -> Bool {
     term !st.done && !st.retain_events && st.phase == PHASE_STREAM && !call_is_idle(st.call);
 };
 

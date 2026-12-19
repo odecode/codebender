@@ -24,6 +24,13 @@ node main [!done][done] {
     println!(oauth_audience(unwrap(multiple), "oaiapp_fixture"));
     let ambiguous = json_parse("{\"aud\":[\"another\",\"oaiapp_fixture\"]}");
     println!(!oauth_audience(unwrap(ambiguous), "oaiapp_fixture"));
+    // Synthetic statx snapshots: no credentials or special user privileges needed.
+    println!(oauth_metadata_private(15, 33152, 42, 42, 33152) && oauth_metadata_private(11, 16832, 0, 0, 16832));
+    println!(!oauth_metadata_private(3, 33152, 0, 0, 33152) && !oauth_metadata_private(9, 33152, 42, 42, 33152)
+        && !oauth_metadata_private(10, 33152, 42, 42, 33152));
+    println!(!oauth_metadata_private(11, 33152, 42, 43, 33152) && !oauth_metadata_private(11, 16832, 42, 42, 33152));
+    println!(!oauth_metadata_private(11, 33188, 42, 42, 33152) && !oauth_metadata_private(11, 33188, 42, 42, 33188));
+    println!(!oauth_private(-1, 33152) && !oauth_bearer("") && !oauth_code(""));
     done = true;
     term;
 };

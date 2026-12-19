@@ -7,7 +7,7 @@ struct OAuthCallback { client: String; encoded_code: String; };
 
 // Preserve the code's percent escapes for the form POST. Reserved delimiters
 // cannot introduce a second form parameter.
-defn oauth_code(s: String) [true][term == true || term == false] -> Bool {
+defn oauth_code(s: String) [true][!term || s::Length > 0] -> Bool {
     when s == "" { term false; };
     let i = 0;
     foreach step in 0..s::Length {

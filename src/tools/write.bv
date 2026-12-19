@@ -42,17 +42,17 @@ struct WriteOutcome {
 // ── path helpers ─────────────────────────────────────────────────────────
 
 // write_is_slash — is this byte '/'?
-defn write_is_slash(b: Int) [true][term == true || term == false] -> Bool {
+defn write_is_slash(b: Int) [true][term == (b == 47)] -> Bool {
     term b == 47;
 };
 
 // write_parent_dir — everything before the last '/'. The root ("/") is its
 // own parent; a bare name ("a") has parent "".
-defn write_parent_dir(path: String) [true][term::Length >= 0] -> String {
+defn write_parent_dir(path: String) [true][term::Length >= 0 && term::Length <= path::Length] -> String {
     term write_parent_dir_loop(path, path::Length - 1);
 };
 
-defn write_parent_dir_loop(path: String, i: Int) [true][term::Length >= 0] -> String {
+defn write_parent_dir_loop(path: String, i: Int) [true][term::Length >= 0 && term::Length <= path::Length] -> String {
     when i <= 0 {
         when path::Length > 0 && write_is_slash(byte_at(path, 0)) { term "/"; };
         term "";
@@ -103,7 +103,7 @@ defn write_ensure_dir_loop(dir: String, made: Int)
 
 // write_fail — an error result: nothing written, diagnostic message.
 defn write_fail(msg: String)
-    [true][term.ok == false && term.bytes_written == 0]
+    [true][term.ok == false && term.bytes_written == 0 && !term.created_parents && term.error == msg]
     -> WriteOutcome
 {
     term WriteOutcome { ok: false, bytes_written: 0, created_parents: false, error: msg };
@@ -123,7 +123,7 @@ defn make_write_request(path: String, content: String)
 // to cwd), creating missing parent directories. On success the file holds
 // exactly `content`.
 //
-// The postcondition states the real guarantee (a failure writes nothing; a
+// The postcondition states the real guarantee (a failure reports zero bytes; a
 // success writes exactly the content bytes). It is documentation:
 // `--verify-bodies` skips aggregate-returning bodies, and `write_file`'s own
 // postcondition carries no bound on the written count, so this is not
@@ -132,7 +132,7 @@ defn make_write_request(path: String, content: String)
 defn write_bytes(req: WriteRequest, cwd: String)
     [true]
     [ (term.ok == false && term.bytes_written == 0 && term.created_parents == false)
-      || (term.ok == true && term.bytes_written == req.content::Length) ]
+      || (term.ok == true && term.error == "" && term.bytes_written == req.content::Length) ]
     -> WriteOutcome
 {
     let full: String = write_resolve_path(req.path, cwd);
