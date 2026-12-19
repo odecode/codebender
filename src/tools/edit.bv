@@ -80,18 +80,18 @@ struct CanonText {
 
 // ── small numeric helpers ────────────────────────────────────────────────
 
-defn imin(a: Int, b: Int) [true][term == a || term == b] -> Int {
+defn imin(a: Int, b: Int) [true][(term == a || term == b) && term <= a && term <= b] -> Int {
     when a <= b { term a; };
     term b;
 };
 
-defn imax(a: Int, b: Int) [true][term == a || term == b] -> Int {
+defn imax(a: Int, b: Int) [true][(term == a || term == b) && term >= a && term >= b] -> Int {
     when a >= b { term a; };
     term b;
 };
 
 // is_nl — is this byte a line feed?
-defn is_nl(b: Int) [true][term == true || term == false] -> Bool {
+defn is_nl(b: Int) [true][term == (b == 10)] -> Bool {
     term b == 10;
 };
 
@@ -162,7 +162,7 @@ defn line_at(content: String, off: Int) [true][term::Length >= 0] -> String {
 // includes newline/form-feed/vertical-tab and is therefore a different
 // function. The loop imports both this module and the model client (whose
 // http_client import pulls std/string.bv), so the names must not collide.
-defn edit_is_ws_byte(b: Int) [true][term == true || term == false] -> Bool {
+defn edit_is_ws_byte(b: Int) [true][term == (b == 32 || b == 9 || b == 13)] -> Bool {
     term b == 32 || b == 9 || b == 13;
 };
 
@@ -204,7 +204,7 @@ defn truncate_visible(s: String, max_len: Int) [max_len >= 3][term::Length <= ma
 // ── similarity (used only for the missing-match hint) ────────────────────
 
 // common_prefix_len — matching leading bytes.
-defn common_prefix_len(a: String, b: String) [true][term >= 0] -> Int {
+defn common_prefix_len(a: String, b: String) [true][term >= 0 && term <= a::Length && term <= b::Length] -> Int {
     term common_prefix_loop(a, b, 0, imin(a::Length, b::Length));
 };
 
@@ -217,7 +217,7 @@ defn common_prefix_loop(a: String, b: String, i: Int, lim: Int)
 };
 
 // common_suffix_len — matching trailing bytes.
-defn common_suffix_len(a: String, b: String) [true][term >= 0] -> Int {
+defn common_suffix_len(a: String, b: String) [true][term >= 0 && term <= a::Length && term <= b::Length] -> Int {
     term common_suffix_loop(a, b, 0, imin(a::Length, b::Length));
 };
 
@@ -231,7 +231,7 @@ defn common_suffix_loop(a: String, b: String, i: Int, lim: Int)
     term common_suffix_loop(a, b, i + 1, lim);
 };
 
-// similarity — 0..(longest length); prefix + suffix agreement. Deterministic
+// similarity — prefix + suffix agreement (overlap counts twice). Deterministic
 // and cheap; a hint for the retry, not a matcher (fuzzy is a stub).
 defn similarity(a: String, b: String) [true][term >= 0] -> Int {
     term common_prefix_len(a, b) + common_suffix_len(a, b);
@@ -380,12 +380,13 @@ defn non_unique_loop(content: String, offs: List<Int>, n: Int, sb: StringBuilder
 
 // ── outcomes ─────────────────────────────────────────────────────────────
 
-defn ok_outcome(content: String, count: Int, stage: String) [count >= 0][term.count == count] -> EditOutcome {
+defn ok_outcome(content: String, count: Int, stage: String) [count >= 0]
+    [term.ok && term.count == count && term.content == content && term.stage == stage && term.error == ""] -> EditOutcome {
     term EditOutcome { ok: true, count: count, content: content, error: "", stage: stage };
 };
 
 defn fail_outcome(original: String, stage: String, msg: String)
-    [true][term.ok == false && term.count == 0]
+    [true][term.ok == false && term.count == 0 && term.content == original && term.stage == stage && term.error == msg]
     -> EditOutcome
 {
     term EditOutcome { ok: false, count: 0, content: original, error: msg, stage: stage };
@@ -524,7 +525,9 @@ defn canon_to_orig(content_len: Int, canon: CanonText, x: Int) [true][term >= 0]
 
 // stage_exact — stage 1: unique occurrence, or all when replace_all. Fail-fast
 // otherwise (no silent pick).
-defn stage_exact(content: String, req: EditRequest) [true][term.ok == true || term.ok == false] -> EditOutcome {
+defn stage_exact(content: String, req: EditRequest)
+    [true][(!term.ok && term.count == 0 && term.content == content) ||
+           (term.ok && term.count > 0 && (req.replace_all || term.count == 1) && term.error == "")] -> EditOutcome {
     when req.old_string::Length == 0 {
         term fail_outcome(content, "exact", "invalid: old_string is empty");
     };
@@ -541,7 +544,9 @@ defn stage_exact(content: String, req: EditRequest) [true][term.ok == true || te
 };
 
 // stage_canonical — stage 2: match in canonical space, apply to original bytes.
-defn stage_canonical(content: String, req: EditRequest) [true][term.ok == true || term.ok == false] -> EditOutcome {
+defn stage_canonical(content: String, req: EditRequest)
+    [true][(!term.ok && term.count == 0 && term.content == content) ||
+           (term.ok && term.count > 0 && (req.replace_all || term.count == 1) && term.error == "")] -> EditOutcome {
     when req.old_string::Length == 0 {
         term fail_outcome(content, "canonical", "invalid: old_string is empty");
     };
@@ -607,7 +612,7 @@ defn canon_ends_loop(canon: CanonText, content_len: Int, c_offs: List<Int>, old_
 // (docs/edit-contract.md §"What we build first"). Each returns a clean
 // "disabled" failure; none ever guesses.
 
-defn fuzzy_enabled() [true][term == true || term == false] -> Bool {
+defn fuzzy_enabled() [true][term == FUZZY_ENABLED] -> Bool {
     term FUZZY_ENABLED;
 };
 
@@ -630,7 +635,9 @@ defn stage_llm_fixer(content: String, req: EditRequest) [true][term.ok == false]
 
 // apply_cascade — run the ordered matcher pipeline to `depth`. Fail-fast:
 // only stages 1–2 run by default; 3–5 require FUZZY_ENABLED.
-defn apply_cascade(content: String, req: EditRequest, depth: Int) [true][term.ok == true || term.ok == false] -> EditOutcome {
+defn apply_cascade(content: String, req: EditRequest, depth: Int)
+    [true][(!term.ok && term.count == 0 && term.content == content) ||
+           (term.ok && term.count > 0 && (req.replace_all || term.count == 1) && term.error == "")] -> EditOutcome {
     let r1: EditOutcome = stage_exact(content, req);
     when r1.ok { term r1; };
     when depth < DEPTH_CANON { term r1; };
@@ -647,7 +654,9 @@ defn apply_cascade(content: String, req: EditRequest, depth: Int) [true][term.ok
 };
 
 // apply_default — the cloud default: exact + canonicalize, fail-fast.
-defn apply_default(content: String, req: EditRequest) [true][term.ok == true || term.ok == false] -> EditOutcome {
+defn apply_default(content: String, req: EditRequest)
+    [true][(!term.ok && term.count == 0 && term.content == content) ||
+           (term.ok && term.count > 0 && (req.replace_all || term.count == 1) && term.error == "")] -> EditOutcome {
     term apply_cascade(content, req, DEFAULT_DEPTH);
 };
 
@@ -655,7 +664,7 @@ defn apply_default(content: String, req: EditRequest) [true][term.ok == true || 
 
 // make_request — build a str_replace request (replace_all defaults to false).
 defn make_request(path: String, old_string: String, new_string: String, replace_all: Bool)
-    [true][term.path == path]
+    [true][term.path == path && term.old_string == old_string && term.new_string == new_string && term.replace_all == replace_all]
     -> EditRequest
 {
     term EditRequest { path: path, old_string: old_string, new_string: new_string, replace_all: replace_all };
@@ -669,7 +678,9 @@ defn resolve_path(path: String, cwd: String) [true][term::Length >= 0] -> String
 
 // str_replace — the tool entry: read `req.path` (relative to cwd), apply the
 // default cascade, and write the result back with byte fidelity.
-defn str_replace(req: EditRequest, cwd: String) [true][term.ok == true || term.ok == false] -> EditOutcome {
+defn str_replace(req: EditRequest, cwd: String)
+    [true][(!term.ok && term.count == 0) ||
+           (term.ok && term.count > 0 && (req.replace_all || term.count == 1) && term.error == "")] -> EditOutcome {
     let full: String = resolve_path(req.path, cwd);
     let rd: Result<String, Int> = read_file(full);
     when is_err(rd) {

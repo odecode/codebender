@@ -95,7 +95,7 @@ const SUMMARY_MARKER: String = "[compaction summary]";
 //    pin; expressions need plain defns) ───────────────────────────────────
 
 // comp_imax — the larger of a and b.
-defn comp_imax(a: Int, b: Int) [true][term >= a && term >= b] -> Int {
+defn comp_imax(a: Int, b: Int) [true][term >= a && term >= b && (term == a || term == b)] -> Int {
     when a >= b { term a; };
     term b;
 };
@@ -139,21 +139,30 @@ defn range_tokens(ms: List<Message>, from: Int) [from >= 0][term >= 0] -> Int {
 
 // window_for — the context window for `model_id`, from the per-model table; a
 // missing or nonsensical window falls back to UNKNOWN_WINDOW (never guess low).
-defn window_for(model_id: String) [true][term >= 0] -> Int {
+defn window_for(model_id: String) [true][term > 0] -> Int {
     let w: Int = model_meta(model_id).window;
     when w <= 0 { term UNKNOWN_WINDOW; };
     term w;
 };
 
+// Split off whole hundreds before multiplying so the product fits even
+// when the count is near the signed word limit. Round down only once.
+defn comp_percent(n: Int, pct: Int)
+    [n >= 0 && pct >= 0 && pct <= 100]
+    [term >= 0 && term <= n && term == (n / 100) * pct + (n % 100) * pct / 100] -> Int {
+    term (n / 100) * pct + (n % 100) * pct / 100;
+};
+
 // reserve_tokens — max(0.15·window, 16000): the space held free.
-defn reserve_tokens(window: Int) [window > 0][term >= RESERVE_MIN] -> Int {
-    term comp_imax(window * RESERVE_SHARE_PCT / 100, RESERVE_MIN);
+defn reserve_tokens(window: Int)
+    [window > 0][term >= RESERVE_MIN && term == comp_imax(comp_percent(window, RESERVE_SHARE_PCT), RESERVE_MIN)] -> Int {
+    term comp_imax(comp_percent(window, RESERVE_SHARE_PCT), RESERVE_MIN);
 };
 
 // threshold_tokens — the prompt size at which auto-compaction fires:
 // window − reserve(window). Used by a caller with a measured prompt count and
 // by `should_compact`.
-defn threshold_tokens(window: Int) [window >= RESERVE_MIN][term >= 0] -> Int {
+defn threshold_tokens(window: Int) [window >= RESERVE_MIN][term >= 0 && term == window - reserve_tokens(window)] -> Int {
     term window - reserve_tokens(window);
 };
 
@@ -162,7 +171,7 @@ defn threshold_tokens(window: Int) [window >= RESERVE_MIN][term >= 0] -> Int {
 // estimator is available via `transcript_tokens` when no count exists.
 defn should_compact(prompt_tokens: Int, window: Int)
     [prompt_tokens >= 0 && window >= RESERVE_MIN]
-    [term == true || term == false]
+    [term == (prompt_tokens > threshold_tokens(window))]
     -> Bool
 {
     term prompt_tokens > threshold_tokens(window);
@@ -497,17 +506,17 @@ defn shrink_share(step: Int)
 // rejected size (D8).
 defn shrink_keep(rejected_tokens: Int, step: Int)
     [rejected_tokens >= 0 && step >= 0 && step < SHRINK_STEP_COUNT]
-    [term >= 0]
+    [term >= 0 && term <= rejected_tokens && term == comp_percent(rejected_tokens, shrink_share(step))]
     -> Int
 {
-    term rejected_tokens * shrink_share(step) / 100;
+    term comp_percent(rejected_tokens, shrink_share(step));
 };
 
 // shrink_exhausted — has the shrink walk run past its last step? A caller stops
 // asking for a smaller plan and surfaces the overflow when this is true.
 defn shrink_exhausted(step: Int)
     [step >= 0]
-    [term == true || term == false]
+    [term == (step >= SHRINK_STEP_COUNT)]
     -> Bool
 {
     term step >= SHRINK_STEP_COUNT;

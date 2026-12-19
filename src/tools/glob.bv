@@ -130,21 +130,25 @@ export defn glob_match(pat: String, s: String) [true][term == true || term == fa
 
 // make_glob_request — a request with the default match cap.
 export defn make_glob_request(pattern: String, root: String)
-    [true][term.pattern == pattern && term.root == root] -> GlobRequest {
+    [true][term.pattern == pattern && term.root == root && term.max_matches == DEFAULT_MAX_MATCHES] -> GlobRequest {
     term GlobRequest { pattern: pattern, root: root, max_matches: DEFAULT_MAX_MATCHES };
 };
 
-defn glob_error(msg: String) [true][term.ok == false] -> GlobResult {
+defn glob_error(msg: String)
+    [true][!term.ok && term.error == msg && !term.truncated && term.matches.Count#() == 0] -> GlobResult {
     term GlobResult { ok: false, matches: [], error: msg, truncated: false };
 };
 
-defn glob_ok(matches: List<String>, truncated: Bool) [true][term.ok == true] -> GlobResult {
+defn glob_ok(matches: List<String>, truncated: Bool)
+    [true][term.ok && term.error == "" && term.truncated == truncated && term.matches.Count#() == matches.Count#()] -> GlobResult {
     term GlobResult { ok: true, matches: matches, error: "", truncated: truncated };
 };
 
 // glob — match `req.pattern` against every file under `req.root` (resolved
 // against `cwd`). Pure: it only reads the filesystem.
-export defn glob(req: GlobRequest, cwd: String) [true][term.ok == true || term.ok == false] -> GlobResult {
+export defn glob(req: GlobRequest, cwd: String)
+    [true][(!term.ok && term.matches.Count#() == 0 && !term.truncated) ||
+           (term.ok && req.pattern != "" && term.error == "" && term.matches.Count#() <= req.max_matches)] -> GlobResult {
     when req.pattern::Length == 0 {
         term glob_error("glob: invalid pattern (empty)");
     };
@@ -163,7 +167,7 @@ export defn glob(req: GlobRequest, cwd: String) [true][term.ok == true || term.o
 // glob_collect — append matching files in walk order (already sorted), stopping
 // at the cap and flagging truncation.
 defn glob_collect(files: List<String>, req: GlobRequest, acc: List<String>, i: Int)
-    [i >= 0][term.ok == true || term.ok == false] -> GlobResult {
+    [i >= 0][term.ok && term.error == "" && term.matches.Count#() >= acc.Count#()] -> GlobResult {
     when i >= files.Count#() { term glob_ok(acc, false); };
     when glob_match(req.pattern, files[i]) {
         when acc.Count#() >= req.max_matches { term glob_ok(acc, true); };
@@ -174,7 +178,9 @@ defn glob_collect(files: List<String>, req: GlobRequest, acc: List<String>, i: I
 
 // glob_cap_bytes — cap the assembled output at GLOB_MAX_BYTES, appending the
 // count marker when it was cut so a reader can tell it was bounded (issue #39).
-export defn glob_cap_bytes(s: String) [true][term::Length >= 0] -> String {
+export defn glob_cap_bytes(s: String)
+    [true][(s::Length <= GLOB_MAX_BYTES && term == s) ||
+           (s::Length > GLOB_MAX_BYTES && term::Length == GLOB_MAX_BYTES + GLOB_TRUNCATION_MARKER::Length)] -> String {
     when s::Length <= GLOB_MAX_BYTES { term s; };
     term s[0:GLOB_MAX_BYTES] + GLOB_TRUNCATION_MARKER;
 };

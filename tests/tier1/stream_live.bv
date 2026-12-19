@@ -528,6 +528,9 @@ test model_frame_requires_a_complete_single_lf_data_line {
 // ── Pinned stdout (stream_live.golden) ───────────────────────────────────
 
 node main [beginprogram][true] {
+    println!("frames=" + (model_frame_end("data: x\n\n", 0) as String) + ","
+        + (model_frame_end("data: x\n", 0) as String) + ","
+        + (model_frame_end("data: x\n\n", 9223372036854775807) as String));
     // Canned event lists built BEFORE the fork so the child inherits them. The
     // good text body is also the reference `assemble` settles.
     let text_events: List<String> = [

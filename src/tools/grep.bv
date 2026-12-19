@@ -104,7 +104,9 @@ export defn has_nul(s: String, i: Int) [i >= 0][term == true || term == false] -
 // GREP_MAX_LINE_BYTES; otherwise the first GREP_MAX_LINE_BYTES bytes followed
 // by the explicit line marker. This is the per-hit byte bound (issue #39): a
 // single pathological line can no longer be returned whole.
-export defn grep_cap_line(text: String) [true][term::Length >= 0] -> String {
+export defn grep_cap_line(text: String)
+    [true][(text::Length <= GREP_MAX_LINE_BYTES && term == text) ||
+           (text::Length > GREP_MAX_LINE_BYTES && term::Length == GREP_MAX_LINE_BYTES + GREP_LINE_MARKER::Length)] -> String {
     when text::Length <= GREP_MAX_LINE_BYTES { term text; };
     term text[0:GREP_MAX_LINE_BYTES] + GREP_LINE_MARKER;
 };
@@ -174,21 +176,25 @@ defn grep_files(files: List<String>, root_abs: String, pattern: String, hits: Li
 
 // make_grep_request — a request with the default match cap.
 export defn make_grep_request(pattern: String, root: String)
-    [true][term.pattern == pattern && term.root == root] -> GrepRequest {
+    [true][term.pattern == pattern && term.root == root && term.max_matches == DEFAULT_MAX_MATCHES] -> GrepRequest {
     term GrepRequest { pattern: pattern, root: root, max_matches: DEFAULT_MAX_MATCHES };
 };
 
-defn grep_error(msg: String) [true][term.ok == false] -> GrepResult {
+defn grep_error(msg: String)
+    [true][!term.ok && term.error == msg && !term.truncated && term.hits.Count#() == 0] -> GrepResult {
     term GrepResult { ok: false, hits: [], error: msg, truncated: false };
 };
 
-defn grep_ok(hits: List<GrepHit>, truncated: Bool) [true][term.ok == true] -> GrepResult {
+defn grep_ok(hits: List<GrepHit>, truncated: Bool)
+    [true][term.ok && term.error == "" && term.truncated == truncated && term.hits.Count#() == hits.Count#()] -> GrepResult {
     term GrepResult { ok: true, hits: hits, error: "", truncated: truncated };
 };
 
 // grep — search every file under `req.root` (resolved against `cwd`) for
 // `req.pattern`. Pure: it only reads the filesystem.
-export defn grep(req: GrepRequest, cwd: String) [true][term.ok == true || term.ok == false] -> GrepResult {
+export defn grep(req: GrepRequest, cwd: String)
+    [true][(!term.ok && term.hits.Count#() == 0 && !term.truncated) ||
+           (term.ok && req.pattern != "" && term.error == "" && term.hits.Count#() <= req.max_matches)] -> GrepResult {
     when req.pattern::Length == 0 {
         term grep_error("grep: invalid pattern (empty)");
     };
@@ -210,7 +216,9 @@ export defn grep(req: GrepRequest, cwd: String) [true][term.ok == true || term.o
 // count marker when it was cut so a reader can tell it was bounded (issue #39).
 // The output is then bounded by `GREP_MAX_BYTES + marker` regardless of how
 // many matches or how long each line was.
-export defn grep_cap_bytes(s: String) [true][term::Length >= 0] -> String {
+export defn grep_cap_bytes(s: String)
+    [true][(s::Length <= GREP_MAX_BYTES && term == s) ||
+           (s::Length > GREP_MAX_BYTES && term::Length == GREP_MAX_BYTES + GREP_TRUNCATION_MARKER::Length)] -> String {
     when s::Length <= GREP_MAX_BYTES { term s; };
     term s[0:GREP_MAX_BYTES] + GREP_TRUNCATION_MARKER;
 };

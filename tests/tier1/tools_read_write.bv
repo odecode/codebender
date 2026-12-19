@@ -39,6 +39,9 @@ defn rw_dup(acc: String, n: Int)
 let done: Bool = false;
 
 node main [done == false][done == true] {
+    // start + cap would overflow a signed word; the remaining span is two.
+    println!("window=" + (read_window_len(9223372036854775807, 9223372036854775805, 4) as String)
+        + "," + (read_window_len(7, 7, 1) as String) + "," + (read_window_len(7, 2, 5) as String));
     // 1. Byte fidelity: CRLF, multi-byte UTF-8, and no trailing newline.
     let p1: String = "/tmp/codebender-rw-fidelity.txt";
     let w1: WriteOutcome = write_bytes(make_write_request(p1, "alpha\r\ncafé\nbeta"), "");

@@ -25,6 +25,7 @@ let done: Bool = false;
 
 node main [done == false][done == true] {
     // ── thresholds (D8: threshold = window − max(0.15·window, 16000)) ─────
+    println!("large=" + (reserve_tokens(9223372036854775807) as String) + "," + (shrink_keep(9223372036854775807, 0) as String));
     println!("reserve200k=" + (reserve_tokens(200000) as String));
     println!("threshold200k=" + (threshold_tokens(200000) as String));
     println!("reserve100k=" + (reserve_tokens(100000) as String));

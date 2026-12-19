@@ -59,14 +59,19 @@ struct ReadOutcome {
 // ── small numeric helpers ────────────────────────────────────────────────
 
 // read_clamp_offset — a negative offset becomes 0.
-defn read_clamp_offset(off: Int) [true][term >= 0] -> Int {
+defn read_clamp_offset(off: Int) [true][term >= 0 && term >= off && (term == 0 || term == off)] -> Int {
     when off < 0 { term 0; };
     term off;
 };
 
 // read_effective_cap — the byte cap actually used: the default when <= 0, a
 // request clamped to READ_MAX_BYTES, so the window is always bounded (D5).
-defn read_effective_cap(max_bytes: Int) [true][term > 0] -> Int {
+defn read_effective_cap(max_bytes: Int)
+    [true]
+    [term > 0 && term <= READ_MAX_BYTES &&
+     ((max_bytes <= 0 && term == READ_DEFAULT_MAX_BYTES) ||
+      (max_bytes > READ_MAX_BYTES && term == READ_MAX_BYTES) ||
+      (max_bytes > 0 && term == max_bytes))] -> Int {
     when max_bytes <= 0 { term READ_DEFAULT_MAX_BYTES; };
     when max_bytes > READ_MAX_BYTES { term READ_MAX_BYTES; };
     term max_bytes;
@@ -79,13 +84,14 @@ defn read_effective_cap(max_bytes: Int) [true][term > 0] -> Int {
 // proven helper.
 defn read_window_len(total: Int, start: Int, cap: Int)
     [total >= 0 && start >= 0 && start <= total && cap > 0]
-    [term >= 0 && term <= total && term <= cap]
+    [term >= 0 && term <= total && term <= cap && term <= total - start &&
+     (term == cap || term == total - start)]
     -> Int
 {
-    let e: Int = total;
-    when start + cap < total { e = start + cap; };
-    when start >= e { term 0; };
-    term e - start;
+    // Subtract before comparing: start + cap can overflow even for valid inputs.
+    let remaining = total - start;
+    when remaining < cap { term remaining; };
+    term cap;
 };
 
 // ── outcomes ─────────────────────────────────────────────────────────────
@@ -93,14 +99,16 @@ defn read_window_len(total: Int, start: Int, cap: Int)
 // read_ok — a successful read. `total_bytes` is the file size, `truncated`
 // whether bytes remain beyond the returned window.
 defn read_ok(content: String, total_bytes: Int, truncated: Bool)
-    [total_bytes >= 0][term.ok == true && term.total_bytes == total_bytes && term.truncated == truncated]
+    [total_bytes >= 0][term.ok == true && term.total_bytes == total_bytes && term.truncated == truncated &&
+                       term.content == content && term.error == ""]
     -> ReadOutcome
 {
     term ReadOutcome { ok: true, content: content, total_bytes: total_bytes, truncated: truncated, error: "" };
 };
 
 // read_fail — an error result: empty content, diagnostic message.
-defn read_fail(msg: String) [true][term.ok == false && term.content == ""] -> ReadOutcome {
+defn read_fail(msg: String) [true][term.ok == false && term.content == "" &&
+    term.total_bytes == 0 && !term.truncated && term.error == msg] -> ReadOutcome {
     term ReadOutcome { ok: false, content: "", total_bytes: 0, truncated: false, error: msg };
 };
 
@@ -158,6 +166,7 @@ defn read_bytes(req: ReadRequest, cwd: String)
     check len >= 0;
     check len <= total;
     check len <= cap;
+    check len <= total - start;
     term read_ok(data[start:start + len], total, start + len < total);
 };
 
