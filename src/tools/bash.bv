@@ -16,13 +16,7 @@
 //   * supplies defaults when the request's timeout/cap are absent (<= 0) and
 //     clamps them to safe maxima.
 //
-// cwd: `run_with_timeout` runs `/bin/sh -c <cmd>` in the *current process*
-// cwd. To honor the tool's `cwd` argument without mutating process state, the
-// command is prefixed with `cd -- <quoted cwd> && `. The cwd is spliced as a
-// single-quoted shell word (embedded `'` escaped as `'\''`), so spaces, quotes
-// and shell metacharacters in the path cannot break out of the word; `cd --`
-// stops a leading `-` being read as a cd option. This keeps the tool pure: no
-// chdir, no global state.
+// Directory and descriptor setup happen before exec in the child.
 //
 // Layer: L5 agent (src/tools/*). Depends only on src/agent/bounded.bv.
 //
@@ -68,7 +62,7 @@ struct BashOutcome {
 // clamp_timeout — a positive request is capped at MAX_TIMEOUT_MS; <= 0 takes
 // the default. The result is always positive (a precondition of
 // run_with_timeout).
-export defn clamp_timeout(ms: Int) [true][term > 0] -> Int {
+export defn clamp_timeout(ms: Int) [true][term > 0 && term <= MAX_TIMEOUT_MS] -> Int {
     when ms <= 0 { term DEFAULT_TIMEOUT_MS; };
     when ms > MAX_TIMEOUT_MS { term MAX_TIMEOUT_MS; };
     term ms;
@@ -76,7 +70,7 @@ export defn clamp_timeout(ms: Int) [true][term > 0] -> Int {
 
 // clamp_max_output — a positive request is capped at MAX_MAX_OUTPUT; <= 0
 // takes the default. The result is always positive.
-export defn clamp_max_output(n: Int) [true][term > 0] -> Int {
+export defn clamp_max_output(n: Int) [true][term > 0 && term <= MAX_MAX_OUTPUT] -> Int {
     when n <= 0 { term DEFAULT_MAX_OUTPUT; };
     when n > MAX_MAX_OUTPUT { term MAX_MAX_OUTPUT; };
     term n;
@@ -102,20 +96,13 @@ defn quote_loop(s: String, i: Int, acc: String)
     term quote_loop(s, i + 1, acc + s[i:i + 1]);
 };
 
-// with_cwd — prefix `cmd` with a cwd change. An empty `cwd` leaves the command
-// in the process cwd (no prefix); otherwise `cd -- <quoted cwd> && cmd`, so
-// the command runs in the requested directory without a chdir.
-defn with_cwd(cmd: String, cwd: String) [true][term::Length >= cmd::Length] -> String {
-    when cwd::Length == 0 { term cmd; };
-    term "cd -- " + shell_single_quote(cwd) + " && " + cmd;
-};
 
 // ── outcomes ─────────────────────────────────────────────────────────────
 
-// error_outcome — a request-level failure (nothing ran). Empty capture, exit
+// error_outcome — a setup or abnormal termination failure. Empty capture, exit
 // code -1, not timed out, `ok == false`.
 defn error_outcome(msg: String)
-    [msg::Length >= 0][term.ok == false && term.error == msg]
+    [true][!term.ok && term.error == msg && term.exit_code == -1 && term.captured == "" && !term.timed_out && !term.truncated]
     -> BashOutcome
 {
     term BashOutcome {
@@ -133,7 +120,7 @@ defn error_outcome(msg: String)
 // make_bash_request — build a request; the bound fields carry through as
 // given (0 or negative means "use the default").
 defn make_bash_request(command: String, timeout_ms: Int, max_output: Int)
-    [true][term.command == command]
+    [true][term.command == command && term.timeout_ms == timeout_ms && term.max_output == max_output]
     -> BashRequest
 {
     term BashRequest { command: command, timeout_ms: timeout_ms, max_output: max_output };
@@ -141,36 +128,20 @@ defn make_bash_request(command: String, timeout_ms: Int, max_output: Int)
 
 // bash_run — run `req.command` under `/bin/sh -c` in `cwd`, bounded by
 // `req.timeout_ms` and `req.max_output` (defaulted and clamped). Pure: it
-// reads no loop state and mutates no process state — the cwd is applied with a
-// `cd` prefix, not a chdir. An empty command is a clear request error.
+// reads no loop state and mutates no parent process state.
 defn bash_run(req: BashRequest, cwd: String)
-    [true][term.exit_code >= -1]
+    [true][term.exit_code >= -1 && term.exit_code <= 255 && (!term.ok || (!term.timed_out && term.error == ""))]
     -> BashOutcome
 {
-    when req.command::Length > 0 {
-        let timeout: Int = clamp_timeout(req.timeout_ms);
-        check timeout > 0;
-        let cap: Int = clamp_max_output(req.max_output);
-        check cap > 0;
-        let full: String = with_cwd(req.command, cwd);
-        // `run_with_timeout` requires `cmd != ""`. The compiler cannot derive
-        // that from `with_cwd`'s length postcondition (`!= ""` and `Length > 0`
-        // are not equated), so establish it with a guard — the idiom the
-        // call-gate error names. It is never false here: `req.command` is
-        // non-empty and `with_cwd` preserves at least that many bytes.
-        when full != "" {
-            let e: ExecOutcome = run_with_timeout(full, timeout, cap);
-            term BashOutcome {
-                ok: e.timed_out == false,
-                captured: e.captured,
-                exit_code: e.exit_code,
-                timed_out: e.timed_out,
-                truncated: e.truncated,
-                error: "",
-            };
-        };
+    when req.command == "" { term error_outcome("empty command"); };
+    let e = run_in_directory(req.command, cwd, clamp_timeout(req.timeout_ms), clamp_max_output(req.max_output));
+    when e.exit_code < 0 && !e.timed_out && !e.truncated {
+        term error_outcome("command setup failed or process terminated by signal; check cwd and command");
     };
-    term error_outcome("empty command");
+    term BashOutcome {
+        ok: !e.timed_out, captured: e.captured, exit_code: e.exit_code,
+        timed_out: e.timed_out, truncated: e.truncated, error: "",
+    };
 };
 
 // render_bash_outcome — a one-line human/agent-readable summary.

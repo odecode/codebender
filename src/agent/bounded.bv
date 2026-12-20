@@ -27,6 +27,7 @@
 // Verified on the pinned toolchain: see tests/tier1/bounded.bv.
 
 import { syscall } from "std/posix/syscall.bv";
+import "../os_input.bv";
 import { is_err, unwrap } from "std/result.bv";
 import { to_c_string } from "std/string_c.bv";
 import { now_ns, sleep_ms } from "std/os/time.bv";
@@ -40,6 +41,10 @@ const SYS_EXECVE: Int = 59;
 const SYS_WAIT4:  Int = 61;
 const SYS_KILL:   Int = 62;
 const SYS_SETPGID: Int = 109;
+const SYS_CLOSE_RANGE: Int = 436;
+const SYS_PRCTL: Int = 157;
+const PR_SET_NO_NEW_PRIVS: Int = 38;
+const CLOSE_RANGE_CLOEXEC: Int = 4;
 const SIGKILL:  Int = 9;
 // wait4(2) option: return immediately when no child has exited yet.
 const WNOHANG:  Int = 1;
@@ -200,6 +205,8 @@ defn wait_bounded(pid: Int, st: Int, start: Int, timeout_ms: Int)
     let rem: Int = timeout_ms - ms_between(start, now_ns());
     when rem <= 0 {
         syscall(SYS_KILL, 0 - pid, SIGKILL);
+        // A deadline can expire before the child establishes its group.
+        syscall(SYS_KILL, pid, SIGKILL);
         syscall(SYS_WAIT4, pid, st, 0);
         term WaitResult { status: Load#(st, 4), killed: true };
     };
@@ -344,6 +351,14 @@ defn empty_outcome() -> ExecOutcome [true][term.exit_code < 0] {
 export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     [cmd != "" && timeout_ms > 0 && max_output > 0]
     [term.duration_ms >= 0] -> ExecOutcome {
+    term run_in_directory(cmd, "", timeout_ms, max_output);
+};
+
+// A child-only chdir guards the entire script, not just its first command.
+export defn run_in_directory(cmd: String, cwd: String, timeout_ms: Int, max_output: Int)
+    [cmd != "" && timeout_ms > 0 && max_output > 0]
+    [term.duration_ms >= 0 && term.exit_code >= -1 && term.exit_code <= 255] -> ExecOutcome {
+    when !os_input_valid(cmd) || !os_input_valid(cwd) { term empty_outcome(); };
     let start: Int = now_ns();
 
     // Finish pipe and poll setup before allocating exec vectors or forking.
@@ -365,16 +380,29 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     };
     let ps: PollSet = unwrap(psr);
     poll_set(ps, 0, rd, POLL_IN);
+    // Reserve standard descriptors for redirection; reject a malformed host
+    // descriptor table rather than accidentally closing a capture endpoint.
+    let setup = Malloc#(8) as Int;
+    when rd < 3 || SysCall#("Pipe2", setup, 524288 + 2048) != 0 {
+        Free#(setup as Ptr);
+        syscall(3, rd); syscall(3, wr); poll_free(ps);
+        term empty_outcome();
+    };
+    let notice = Load#(setup, 4);
+    let report = Load#(setup + 4, 4);
+    Free#(setup as Ptr);
 
     // Build exec vectors before forking so the child allocates nothing.
     let sh: Int = to_c_string("/bin/sh");
     let dashc: Int = to_c_string("-c");
     let cmdc: Int = to_c_string(cmd);
-    let argv: Int = Malloc#(32) as Int;
+    let endopts = to_c_string("--");
+    let argv: Int = Malloc#(40) as Int;
     Store#(argv, sh, 8);
     Store#(argv + 8, dashc, 8);
-    Store#(argv + 16, cmdc, 8);
-    Store#(argv + 24, 0, 8);
+    Store#(argv + 16, endopts, 8);
+    Store#(argv + 24, cmdc, 8);
+    Store#(argv + 32, 0, 8);
     // Hand the child a CURATED environment, never this process's whole
     // `environ` (issue #85). The harness runs with `CODEBENDER_API_KEY`
     // exported, so passing `Environ#()` straight through would let any
@@ -386,27 +414,40 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     let cenv: ChildEnv = build_child_envp();
     let envp: Int = cenv.entries;
 
+    // Linux x86_64: close_range(CLOEXEC) isolates inherited descriptors;
+    // PR_SET_NO_NEW_PRIVS prevents privilege gains across exec. Fail closed
+    // if either is unavailable. The setup pipe closes on successful exec,
+    // so even a legitimate shell exit 127 is distinct from a setup error.
+    let dir = to_c_string(cwd);
+    let nullpath = to_c_string("/dev/null");
+    let change_dir = cwd::Length > 0;
     let pid: Int = syscall(SYS_FORK);
     when pid == 0 {
-        // Child: new process group, stdout+stderr to the pipe, then exec.
-        syscall(SYS_SETPGID, 0, 0);
-        syscall(33, wr, 1);
-        syscall(33, wr, 2);
-        syscall(3, rd);
-        syscall(3, wr);
-        syscall(SYS_EXECVE, sh, argv, envp);
-        // execve failed (e.g. no /bin/sh): report a distinct exit code.
+        let input_fd = syscall(2, nullpath, 0, 0);
+        when input_fd >= 0 && syscall(SYS_SETPGID, 0, 0) == 0 &&
+             syscall(33, input_fd, 0) == 0 && syscall(33, wr, 1) == 1 && syscall(33, wr, 2) == 2 &&
+             syscall(SYS_CLOSE_RANGE, 3, 4294967295, CLOSE_RANGE_CLOEXEC) == 0 &&
+             syscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+             (!change_dir || SysCall#("ChDir", dir) == 0) {
+            syscall(SYS_EXECVE, sh, argv, envp);
+        };
+        syscall(1, report, sh, 1);
         syscall(60, 127);
     };
+    Free#(dir as Ptr);
+    Free#(nullpath as Ptr);
+    syscall(3, report);
 
     // The parent can release its copy of the vectors immediately after fork.
     Free#(argv as Ptr);
     Free#(sh as Ptr);
     Free#(dashc as Ptr);
+    Free#(endopts as Ptr);
     Free#(cmdc as Ptr);
     free_child_envp(cenv);
     syscall(3, wr);
     when pid < 0 {
+        syscall(3, notice);
         syscall(3, rd);
         poll_free(ps);
         term empty_outcome();
@@ -416,6 +457,7 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     // "one byte dropped" (see pump).
     let buf: Int = Malloc#(8 + max_output + 1) as Int;
     let d: Drain = pump(rd, pid, buf, max_output, 0, start, timeout_ms, ps);
+    syscall(3, rd);
     poll_free(ps);
 
     // Reap under the deadline too: `pump` returns on EOF even if the child is
@@ -424,6 +466,8 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     let st: Int = Malloc#(8) as Int;
     let w: WaitResult = wait_bounded(pid, st, start, timeout_ms);
     let status: Int = w.status;
+    let setup_rc = syscall(0, notice, st, 1);
+    syscall(3, notice);
     let duration: Int = ms_between(start, now_ns());
 
     // Wrap the raw capture as an owned String, then release the scratch.
@@ -438,5 +482,6 @@ export defn run_with_timeout(cmd: String, timeout_ms: Int, max_output: Int)
     when d.timed || w.killed {
         term ExecOutcome { captured: shown, exit_code: 0 - 1, timed_out: true, truncated: false, duration_ms: duration };
     };
+    when setup_rc != 0 { term empty_outcome(); };
     term ExecOutcome { captured: shown, exit_code: code, timed_out: false, truncated: d.trunc, duration_ms: duration };
 };

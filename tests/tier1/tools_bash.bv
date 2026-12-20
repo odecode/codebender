@@ -6,6 +6,7 @@
 import "../../src/agent/bounded.bv";
 import "../../src/tools/bash.bv";
 import "std/env.bv";
+import "std/os/fs.bv";
 import { to_c_string } from "std/string_c.bv";
 
 // bstr — Bool → "true"/"false" for the golden lines.
@@ -123,6 +124,24 @@ node main [done == false][done == true] {
 
     // 11. Render summary.
     println!("render=" + render_bash_outcome(o1));
+    // cd && first; second used to run second in the harness directory.
+    let bad = bash_run(req("true; echo wrong\necho also-wrong", 5000, 4096), "/dev/null/missing");
+    let nul = bash_run(req("echo wrong\0ignored", 5000, 4096), "/tmp");
+    let pathnul = bash_run(req("echo wrong", 5000, 4096), "/tmp\0ignored");
+    println!("setup blocked=" + bstr(!bad.ok && bad.exit_code == -1 && bad.captured == "" && bad.error != "")
+        + " command_nul=" + bstr(!nul.ok && nul.captured == "")
+        + " cwd_nul=" + bstr(!pathnul.ok && pathnul.captured == ""));
+    // Deliberately open a non-CLOEXEC descriptor; the child must not see it.
+    let host = to_c_string("/dev/null");
+    let inherited = fs_open(host, 0, 0);
+    Free#(host as Ptr);
+    let probe = "test ! -e /proc/self/fd/" + (inherited as String)
+        + " && test \"$(readlink /proc/self/fd/0)\" = /dev/null && grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status";
+    let isolated = bash_run(req(probe, 5000, 4096), "/tmp");
+    fs_close(inherited);
+    let normal127 = bash_run(req("exit 127", 5000, 4096), "");
+    println!("isolated=" + bstr(inherited > 2 && isolated.ok && isolated.exit_code == 0)
+        + " exit127=" + bstr(normal127.ok && normal127.exit_code == 127));
 
     done = true;
     term;

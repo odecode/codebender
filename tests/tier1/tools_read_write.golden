@@ -1,4 +1,5 @@
 window=2,0,5
+ambiguous blocked=true
 fidelity write_ok=true read_ok=true exact=true total=17 truncated=false
 missing ok=false has_error=true empty=true
 nested write_ok=true bytes=13 exists=true roundtrip=true
