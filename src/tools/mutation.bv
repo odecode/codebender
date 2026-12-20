@@ -1,0 +1,183 @@
+// Linux tool publication policy. Pin every directory component, never open a
+// symlink target, and never truncate the destination. A held original fd and
+// its statx snapshot span the entire edit, including matching and staging.
+import "../os_input.bv";
+import "std/os/fs.bv";
+import { syscall } from "std/posix/syscall.bv";
+
+// Linux x86_64 operations absent from the portable syscall table.
+const MUT_FLOCK: Int = 73;
+const MUT_FCHMOD: Int = 91;
+const MUT_FLISTXATTR: Int = 196;
+const MUT_RENAMEAT2: Int = 316;
+const MUT_SAFE: Int = 131072 + 524288; // O_NOFOLLOW | O_CLOEXEC
+const MUT_DIR: Int = 2097152 + 65536; // O_PATH | O_DIRECTORY
+const MUT_FIELDS: Int = 927; // type, mode, nlink, uid, gid, ctime, ino, size
+
+struct Mutation {
+    dir: Int;
+    leaf: String;
+    original: Int;
+    snapshot: Int;
+    created: Bool;
+};
+
+// A nonzero handle owns a statx buffer. Reject special bits, multiple links,
+// foreign owners and non-owner-writable targets even when running as root.
+defn mutation_stat(dir: Int, name: Int, flags: Int) [true][term >= 0] -> Int {
+    let p = Malloc#(256) as Int;
+    let rc = SysCall#("Statx", dir, name, flags, MUT_FIELDS, p);
+    when rc != 0 || (Load#(p, 4) & MUT_FIELDS) != MUT_FIELDS ||
+         (Load#(p + 28, 2) & 65152) != 32896 || Load#(p + 16, 4) != 1 ||
+         (Load#(p + 20, 4) & 4294967295) != SysCall#("GetEuid") {
+        Free#(p as Ptr);
+        term 0;
+    };
+    term p;
+};
+
+defn mutation_same(old: Int, current: Int) [true][!term || (old > 0 && current > 0)] -> Bool {
+    when old <= 0 || current <= 0 { term false; };
+    // size, inode, device major/minor, ctime seconds + nanoseconds, gid and mode
+    term Load#(old + 40, 8) == Load#(current + 40, 8) &&
+         Load#(old + 32, 8) == Load#(current + 32, 8) && Load#(old + 136, 8) == Load#(current + 136, 8) &&
+         Load#(old + 96, 8) == Load#(current + 96, 8) && Load#(old + 104, 4) == Load#(current + 104, 4) &&
+         Load#(old + 24, 4) == Load#(current + 24, 4) && Load#(old + 28, 2) == Load#(current + 28, 2);
+};
+
+defn mutation_fd_stat(fd: Int) [true][term >= 0] -> Int {
+    let empty = to_c_string("");
+    let p = mutation_stat(fd, empty, 4096); // AT_EMPTY_PATH
+    Free#(empty as Ptr);
+    term p;
+};
+
+defn mutation_close(m: Mutation) [true][!term || m.dir >= 0] -> Bool {
+    when m.original >= 0 { fs_close(m.original); };
+    when m.snapshot != 0 { Free#(m.snapshot as Ptr); };
+    let rc = fs_close(m.dir);
+    term rc == 0;
+};
+
+// Own dir on entry. Only ENOENT on a write permits creation, and only via
+// RENAME_NOREPLACE. Check type before open so devices and FIFOs are refused.
+defn mutation_leaf(dir: Int, leaf: String, create: Bool, made: Bool)
+    [true][is_err(term) || (dir >= 0 && leaf != "" && is_ok(term))] -> Result<Mutation,String> {
+    when dir < 0 { term Err("invalid directory"); };
+    let name = to_c_string(leaf);
+    let snap = mutation_stat(dir, name, 256); // AT_SYMLINK_NOFOLLOW
+    when snap == 0 {
+        let probe = SysCall#("Openat", dir, name, MUT_SAFE + 2097152, 0);
+        Free#(name as Ptr);
+        when create && probe == -2 {
+            term Ok(Mutation { dir: dir, leaf: leaf, original: -1, snapshot: 0, created: made });
+        };
+        when probe >= 0 { fs_close(probe); };
+        fs_close(dir);
+        term Err("missing or unsafe target (need an owned, writable, single-link regular file)");
+    };
+    let fd = SysCall#("Openat", dir, name, MUT_SAFE + 2048 + 2, 0); // NONBLOCK | RDWR
+    Free#(name as Ptr);
+    let m = Mutation { dir: dir, leaf: leaf, original: fd, snapshot: snap, created: made };
+    when fd < 0 || syscall(MUT_FLOCK, fd, 6) != 0 || syscall(MUT_FLISTXATTR, fd, 0, 0) != 0 {
+        mutation_close(m);
+        term Err("cannot lock target or preserve extended attributes");
+    };
+    let actual = mutation_fd_stat(fd);
+    let same = mutation_same(snap, actual);
+    when actual != 0 { Free#(actual as Ptr); };
+    when !same { mutation_close(m); term Err("target changed during open"); };
+    term Ok(m);
+};
+
+defn mutation_begin(path: String, cwd: String, create: Bool)
+    [true][is_err(term) || (path != "" && is_ok(term))] -> Result<Mutation,String> {
+    when path == "" || !os_input_valid(path) || !os_input_valid(cwd) { term Err("empty path or embedded NUL"); };
+    let full = path;
+    when byte_at(path, 0) != 47 && cwd != "" { full = cwd + "/" + path; };
+    when full::Length >= 4096 || byte_at(full, full::Length - 1) == 47 { term Err("invalid file path"); };
+    let root = ".";
+    when byte_at(full, 0) == 47 { root = "/"; };
+    let start = to_c_string(root);
+    let dir = fs_open(start, MUT_DIR + MUT_SAFE, 0);
+    Free#(start as Ptr);
+    when dir < 0 { term Err("cannot open base directory"); };
+    let made = false;
+    let begin = 0;
+    foreach i in 0..full::Length {
+        when byte_at(full, i) == 47 {
+            when i > begin {
+                let part = to_c_string(full[begin:i]);
+                let next = SysCall#("Openat", dir, part, MUT_DIR + MUT_SAFE, 0);
+                when next == -2 && create && (byte_at(path, 0) == 47 || i > cwd::Length) {
+                    let rc = SysCall#("MkDirAt", dir, part, 493);
+                    when rc == 0 { made = true; };
+                    next = SysCall#("Openat", dir, part, MUT_DIR + MUT_SAFE, 0);
+                };
+                Free#(part as Ptr);
+                fs_close(dir);
+                when next < 0 { term Err("cannot open parent directory without following links"); };
+                dir = next;
+            };
+            begin = i + 1;
+        };
+    };
+    term mutation_leaf(dir, full[begin:full::Length], create, made);
+};
+
+// Only publish a complete, synced, closed file. Reject inherited ACLs and
+// changed group ownership rather than silently changing who can read it.
+defn mutation_stage(m: Mutation, fd: Int, data: String)
+    [true][!term || fd >= 0] -> Bool {
+    when fd < 0 || syscall(MUT_FLISTXATTR, fd, 0, 0) != 0 { term false; };
+    when write_loop(fd, data, data::Length, 0) != data::Length { term false; };
+    when m.snapshot != 0 {
+        let staged = mutation_fd_stat(fd);
+        when staged == 0 { term false; };
+        let group_ok = Load#(staged + 24, 4) == Load#(m.snapshot + 24, 4);
+        Free#(staged as Ptr);
+        when !group_ok || syscall(MUT_FCHMOD, fd, Load#(m.snapshot + 28, 2) & 511) != 0 { term false; };
+    };
+    term SysCall#("FSync", fd) == 0;
+};
+
+defn mutation_publish(m: Mutation, data: String)
+    [true][!term || m.dir >= 0] -> Bool {
+    let salt = Malloc#(8) as Int;
+    when SysCall#("GetRandom", salt, 8, 0) != 8 { Free#(salt as Ptr); term false; };
+    let tmp = ".codebender-" + ((Load#(salt, 8) & 9223372036854775807) as String);
+    Free#(salt as Ptr);
+    when tmp == m.leaf { term false; };
+    let src = to_c_string(tmp);
+    let mode = 384; // existing: stage privately, then restore permissions
+    when m.snapshot == 0 { mode = 420; }; // new: 0644 subject to umask
+    let fd = SysCall#("Openat", m.dir, src, MUT_SAFE + 193, mode); // WRONLY | CREAT | EXCL
+    when fd < 0 { Free#(src as Ptr); term false; };
+    let ready = mutation_stage(m, fd, data);
+    // Pin the completed staging inode too. Do not publish a substituted
+    // name, or unlink somebody else's file on a detected substitution.
+    let staged = mutation_fd_stat(fd);
+    let closed = fs_close(fd);
+    let dst = to_c_string(m.leaf);
+    let saved = false;
+    let named = mutation_stat(m.dir, src, 256);
+    let ours = mutation_same(staged, named);
+    when staged != 0 { Free#(staged as Ptr); };
+    when named != 0 { Free#(named as Ptr); };
+    when ready && closed == 0 && ours {
+        when m.snapshot == 0 {
+            saved = syscall(MUT_RENAMEAT2, m.dir, src, m.dir, dst, 1) == 0;
+        };
+        when m.snapshot != 0 {
+            let current = mutation_stat(m.dir, dst, 256);
+            when mutation_same(m.snapshot, current) {
+                saved = syscall(MUT_RENAMEAT2, m.dir, src, m.dir, dst, 0) == 0;
+            };
+            when current != 0 { Free#(current as Ptr); };
+        };
+    };
+    when !saved && ours { SysCall#("UnlinkAt", m.dir, src, 0); };
+    Free#(src as Ptr);
+    Free#(dst as Ptr);
+    term saved;
+};

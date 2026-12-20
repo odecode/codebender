@@ -1,0 +1,8 @@
+// OS arguments are NUL-terminated. Never act on a shorter prefix than the
+// requested command or pathname. File contents are NOT OS arguments.
+export defn os_input_valid(s: String) [true][term || s::Length > 0] -> Bool {
+    foreach i in 0..s::Length {
+        when byte_at(s, i) == 0 { term false; };
+    };
+    term true;
+};

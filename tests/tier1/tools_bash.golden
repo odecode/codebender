@@ -11,3 +11,5 @@ clamp timeout=120000 600000 output=65536 1048576
 env ok=true exit=0 path_present=true
 leak seeded=true key_absent=true key_exit=1 path_present=true
 render=exit 0
+setup blocked=true command_nul=true cwd_nul=true
+isolated=true exit127=true

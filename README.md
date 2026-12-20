@@ -61,6 +61,10 @@ The TUI and mobile companion share the model saved for your profile. Use `model`
 
 Use `--session <id>` to continue the same conversation across invocations. A bare ID names `~/.codebender/sessions/<id>.jsonl` (default ID: `default`); an explicit path is used as given. The transcript, `.wire.jsonl` and `.audit.jsonl` sidecars can contain prompts, model traffic and tool output. Treat them as private. Tools run with your account's permissions; the working directory is not a sandbox.
 
+`write` and `edit` stage atomic replacements. They refuse symlink paths, multiply linked files, special files, and targets whose permissions or extended metadata they cannot safely preserve. Concurrent changes may require re-reading and retrying. The shell still has direct filesystem access; it does not use these safeguards.
+
+Shell tools require Linux x86-64 with `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11+) and `no_new_privs`. They receive `/dev/null` as stdin, cannot inherit extra open descriptors across exec, and cannot gain privileges through setuid or file capabilities. Run as an unprivileged user.
+
 **On Android:** Pair the app with the Linux companion over trusted Wi-Fi or Tailscale. The agent runs on the computer, not the phone. Use **⋮ → Sessions** to resume a chat and **⋮ → Session event log** to inspect messages, calls and results. The [mobile guide](mobile/README.md) covers pairing, building and transferring the APK.
 
 ## Test and contribute

@@ -45,6 +45,9 @@ node main [done == false][done == true] {
     // 1. Byte fidelity: CRLF, multi-byte UTF-8, and no trailing newline.
     let p1: String = "/tmp/codebender-rw-fidelity.txt";
     let w1: WriteOutcome = write_bytes(make_write_request(p1, "alpha\r\ncafé\nbeta"), "");
+    let bad = write_bytes(make_write_request(p1 + "\0other", "wrong"), "");
+    let after = read_file(p1);
+    println!("ambiguous blocked=" + bstr(!bad.ok && is_ok(after) && unwrap(after) == "alpha\r\ncafé\nbeta"));
     let r1: ReadOutcome = read_bytes(make_read_request(p1, 0, 0), "");
     println!("fidelity write_ok=" + bstr(w1.ok) + " read_ok=" + bstr(r1.ok)
         + " exact=" + bstr(r1.content == "alpha\r\ncafé\nbeta")

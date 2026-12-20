@@ -19,12 +19,12 @@
 // whitespace, multi-byte UTF-8 — is preserved exactly. The tool never
 // reconstructs the whole file and is never line-number based.
 //
-// Layer: L5 agent (src/tools/*). Depends only on std/os/fs.bv (file I/O),
-// std/result.bv (error values) and std/string_builder.bv (linear assembly).
+// Uses the shared descriptor-relative mutation policy for file I/O.
 
 import { is_ok, is_err, unwrap, unwrap_err, Ok, Err } from "std/result.bv";
 import { StringBuilder, new_builder, append_str_in_place, into_string } from "std/string_builder.bv";
 import "std/os/fs.bv";
+import "./mutation.bv";
 
 // ── cascade depth ────────────────────────────────────────────────────────
 // Per-model `edit_cascade` (docs/edit-contract.md §"Per-model selection")
@@ -670,29 +670,26 @@ defn make_request(path: String, old_string: String, new_string: String, replace_
     term EditRequest { path: path, old_string: old_string, new_string: new_string, replace_all: replace_all };
 };
 
-// resolve_path — absolute paths pass through; relative resolve against cwd.
-defn resolve_path(path: String, cwd: String) [true][term::Length >= 0] -> String {
-    when path::Length > 0 && path[0:1] == "/" { term path; };
-    term cwd + "/" + path;
-};
 
 // str_replace — the tool entry: read `req.path` (relative to cwd), apply the
 // default cascade, and write the result back with byte fidelity.
 defn str_replace(req: EditRequest, cwd: String)
     [true][(!term.ok && term.count == 0) ||
            (term.ok && term.count > 0 && (req.replace_all || term.count == 1) && term.error == "")] -> EditOutcome {
-    let full: String = resolve_path(req.path, cwd);
-    let rd: Result<String, Int> = read_file(full);
+    let target = mutation_begin(req.path, cwd, false);
+    when is_err(target) { term fail_outcome("", "io", "cannot edit " + req.path + ": " + unwrap_err(target)); };
+    let m = unwrap(target);
+    let rd = read_whole(m.original, Alloc#(4104) as Int, 4096, 0);
     when is_err(rd) {
-        term fail_outcome("", "io", "cannot read " + full + ": errno " + (unwrap_err(rd) as String));
+        mutation_close(m);
+        term fail_outcome("", "io", "cannot read " + req.path + ": errno " + (unwrap_err(rd) as String));
     };
-    let content: String = unwrap(rd);
-    let outcome: EditOutcome = apply_default(content, req);
-    when outcome.ok == false { term outcome; };
-    let wr: Result<Int, Int> = write_file(full, outcome.content);
-    when is_err(wr) {
-        term fail_outcome(content, "io", "cannot write " + full + ": errno " + (unwrap_err(wr) as String));
-    };
+    let content = unwrap(rd);
+    let outcome = apply_default(content, req);
+    when !outcome.ok { mutation_close(m); term outcome; };
+    let saved = mutation_publish(m, outcome.content);
+    mutation_close(m);
+    when !saved { term fail_outcome(content, "io", "cannot publish " + req.path + ": target changed or staging failed"); };
     term outcome;
 };
 

@@ -1,0 +1,88 @@
+// Real Linux filesystem failures in a private directory. No model or shell.
+import "../../src/tools/write.bv";
+import "../../src/tools/edit.bv";
+import "../../src/tools/mutation.bv";
+import "std/os/fs.bv";
+import { syscall } from "std/posix/syscall.bv";
+import { is_ok, unwrap } from "std/result.bv";
+
+frgn signal(sig: Int, handler: Int) -> Int from #Link<c>;
+
+defn unchanged(path: String, data: String) [true][!term || path != ""] -> Bool {
+    let r = read_file(path);
+    term is_ok(r) && unwrap(r) == data;
+};
+
+// Linux x86_64 prlimit64: reduce only this fixture's soft file-size limit.
+// First write is short, the retry fails with EFBIG. Restore before printing.
+defn partial_failure(path: String) [true][!term || path != ""] -> Bool {
+    let prior = Malloc#(16) as Int;
+    let limit = Malloc#(16) as Int;
+    let handler = signal(25, 1); // SIGXFSZ, SIG_IGN
+    let ok = false;
+    when syscall(302, 0, 1, 0, prior) == 0 {
+        Store#(limit, 2, 8);
+        Store#(limit + 8, Load#(prior + 8, 8), 8);
+        when syscall(302, 0, 1, limit, 0) == 0 {
+            let w = write_bytes(make_write_request(path, "partial"), "");
+            let e = str_replace(make_request(path, "old", "partial", false), "");
+            let restored = syscall(302, 0, 1, prior, 0);
+            ok = restored == 0 && !w.ok && w.bytes_written == 0 && !e.ok && e.count == 0 && unchanged(path, "old");
+        };
+    };
+    let _reset = signal(25, handler);
+    Free#(prior as Ptr); Free#(limit as Ptr);
+    term ok;
+};
+
+let done: Bool = false;
+node main [!done][done] {
+    let dir = "/tmp/cb-mutation-" + (SysCall#("GetPid") as String);
+    let base = to_c_string(dir);
+    when SysCall#("MkDirAt", -100, base, 448) != 0 { endprogram 1; };
+    let path = dir + "/target";
+    let leaf = to_c_string(path);
+    let link = to_c_string(dir + "/link");
+    let initial = write_bytes(make_write_request("target", "old"), dir);
+    println!("partial=" + ((initial.ok && partial_failure(path)) as String));
+
+    let sym = syscall(88, leaf, link);
+    let w = write_bytes(make_write_request("link", "bad"), dir);
+    let e = str_replace(make_request("link", "old", "bad", false), dir);
+    let nul = str_replace(make_request(path + "\0other", "old", "bad", false), "");
+    println!("link=" + ((sym == 0 && !w.ok && !e.ok && !nul.ok && unchanged(path, "old")) as String));
+    fs_unlink(link);
+    let parent = syscall(88, base, link);
+    let nested = write_bytes(make_write_request("link/target", "bad"), dir);
+    fs_unlink(link);
+    let hard = syscall(86, leaf, link);
+    let alias = write_bytes(make_write_request("target", "bad"), dir);
+    fs_unlink(link);
+    println!("aliases=" + ((parent == 0 && hard == 0 && !nested.ok && !alias.ok && unchanged(path, "old")) as String));
+
+    let ro = SysCall#("FChModAt", -100, leaf, 256);
+    let denied = write_bytes(make_write_request(path, "bad"), "");
+    let rw = SysCall#("FChModAt", -100, leaf, 448);
+    let replace = str_replace(make_request(path, "old", "edited", false), "");
+    let locked = unwrap(mutation_begin(path, "", false));
+    let mode = Load#(locked.snapshot + 28, 2) & 511;
+    let busy = write_bytes(make_write_request(path, "bad"), "");
+    println!("mode=" + ((ro == 0 && !denied.ok && rw == 0 && replace.ok && mode == 448 && !busy.ok && unchanged(path, "edited")) as String));
+
+    // Non-cooperating writer swaps out the file after the edit read it.
+    fs_unlink(leaf);
+    let other = write_file(path, "someone else");
+    let stale = mutation_publish(locked, "stale");
+    mutation_close(locked);
+    fs_unlink(link);
+    let absent = unwrap(mutation_begin(dir + "/link", "", true));
+    let winner = write_file(dir + "/link", "first");
+    let late = mutation_publish(absent, "second");
+    mutation_close(absent);
+    println!("races=" + ((is_ok(other) && is_ok(winner) && !stale && !late && unchanged(path, "someone else") && unchanged(dir + "/link", "first")) as String));
+    fs_unlink(link); fs_unlink(leaf);
+    println!("clean=" + ((SysCall#("UnlinkAt", -100, base, 512) == 0) as String));
+    Free#(link as Ptr); Free#(leaf as Ptr); Free#(base as Ptr);
+    done = true;
+    term;
+};
