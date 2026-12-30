@@ -144,6 +144,14 @@ scrolled_down_1=[user] Read the fixture.
 [turn_end] stop in=20 out=5
 [idle] mode=compact model=openrouter/dee
 scroll_floor=0
+<64;1;2M=two..four
+5~=one..three
+A=one..three
+B=two..four
+<65;12;20M=five..seven
+6~=five..seven
+<0;4;5M=five..seven
+<64;1;2m=five..seven
 == status ==
 status_line=[idle] mode=compact model=openrouter/dee
 ansi_has_clear=true
@@ -155,7 +163,6 @@ ansi=<E>[2J<E>[H<E>[34m[user] Read the fixture.<E>[0m<E>[K
 <E>[32m[assistant] Read the fixture.<E>[0m<E>[K
 [turn_end] stop in=20 out=5<E>[K
 <E>[1m[idle] mode=compact model=openrouter/dee<E>[0m
-
 == compact ==
 mode_default=compact
 compact_has_file_contents=false

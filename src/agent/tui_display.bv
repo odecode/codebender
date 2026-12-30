@@ -522,6 +522,14 @@ defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
     term tui_window_from(blocks, i + 1, cols, next, start, pane, kept, ansi);
 };
 
+// Use the same card-aware wrapping for both scroll bounds and rendering.
+defn tui_pending_rows(pending: StringBuilder, cols: Int, ansi: Bool)
+    [cols > 0][term >= 0] -> Int {
+    when pending.used == 0 { term 0; };
+    let buf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
+    term tui_layout(buf, cols, 0, 0, [], "", tui_chat_prefix(TUI_ASSISTANT_TAG, ansi)).count;
+};
+
 // tui_window — the `rows - 1` display lines a frame shows. A short transcript
 // is top-aligned and padded; a long one is a window `scroll` lines up from the
 // newest line, clamped so it never runs past either end. The long path wraps
@@ -536,12 +544,8 @@ defn tui_window(st: TuiState, cols: Int, rows: Int, ansi: Bool)
     let pane: Int = rows - 1;
     let view: List<String> = tui_view_blocks(st);
     let base: Int = tui_total_lines_at(view, 0, cols, 0, ansi);
-    let total: Int = base;
     let pending: StringBuilder = st.pending;
-    when pending.used > 0 {
-        let buf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
-        total = base + tui_layout(buf, cols, 0, 0, [], "", tui_chat_prefix(TUI_ASSISTANT_TAG, ansi)).count;
-    };
+    let total = base + tui_pending_rows(pending, cols, ansi);
     let max_scroll: Int = tui_imax(total - pane, 0);
     let end: Int = total - tui_clamp_scroll(st.scroll, max_scroll);
     let start: Int = tui_imax(end - pane, 0);
@@ -613,10 +617,11 @@ defn render_frame(st: TuiState, cols: Int, rows: Int)
     [term::Length >= 0]
     -> String
 {
-    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows), true);
+    let win: List<String> = tui_window(st, cols, rows, true);
     let sb: StringBuilder = tui_frame_lines(win, append_str(new_builder(), clear_screen()), erase_to_end() + "\r\n");
     let status: StringBuilder = append_str(append_str(sb, bold()), tui_status_line(st, cols));
-    term into_string(append_str(append_str(status, reset()), "\r\n"));
+    // A newline on the last row scrolls the entire frame into terminal history.
+    term into_string(append_str(status, reset()));
 };
 
 // render_frame_plain — the degraded, non-tty frame: the same transcript window
@@ -729,6 +734,33 @@ defn tui_apply_events(st: TuiState, evs: List<Event>) -> Void {
 
 // ── scroll (pure) ────────────────────────────────────────────────────────
 
+// Positive deltas move toward older rows. Ignore mouse releases and clicks.
+defn tui_scroll_delta(event: String, page: Int, wheel: Int)
+    [page > 0 && wheel > 0][term == 0 || term == 1 || term == -1 || term == page ||
+        term == 0 - page || term == wheel || term == 0 - wheel] -> Int {
+    when event == "A" { term 1; };
+    when event == "B" { term -1; };
+    when event == "5~" { term page; };
+    when event == "6~" { term 0 - page; };
+    when event::Length >= 8 && byte_at(event, event::Length - 1) == 77 {
+        when tui_starts_with(event, "<64;") { term wheel; };
+        when tui_starts_with(event, "<65;") { term 0 - wheel; };
+    };
+    term 0;
+};
+
+// Clamp the stored offset too: extra wheel ticks at the top must not create
+// invisible steps that have to be unwound before Down moves the viewport.
+defn tui_scroll_by(st: TuiState, cols: Int, rows: Int, delta: Int)
+    [cols > 0 && rows > 0][st.scroll >= 0] -> Void {
+    let total = tui_total_lines_at(tui_view_blocks(st), 0, cols, 0, true)
+        + tui_pending_rows(st.pending, cols, true);
+    let limit = tui_imax(total - (rows - 1), 0);
+    let current = tui_clamp_scroll(st.scroll, limit);
+    st.set_scroll(tui_clamp_scroll(current + delta, limit));
+    term;
+};
+
 // tui_scroll_up — scroll the transcript one line up (toward older lines).
 defn tui_scroll_up(st: TuiState) -> Void {
     st.set_scroll(st.scroll + 1);
@@ -750,19 +782,8 @@ defn tui_draw(st: TuiState, cols: Int, rows: Int, ansi: Bool)
     [true]
     -> Void
 {
-    let win: List<String> = tui_window(st, cols, tui_pane_rows(rows), ansi);
-    let ending: String = "\n";
-    when ansi {
-        print!(clear_screen());
-        ending = erase_to_end() + "\r\n";
-    };
-    foreach i in 0..win.Count#() {
-        print!(win[i]);
-        print!(ending);
-    };
-    when ansi { print!(bold()); };
-    print!(tui_status_line(st, cols));
-    when ansi { print!(reset()); print!("\r\n"); };
+    when ansi { print!(render_frame(st, cols, rows)); };
+    when !ansi { print!(render_frame_plain(st, cols, rows)); };
     let _f: Int = flush();
     term;
 };
