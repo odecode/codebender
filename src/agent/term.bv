@@ -152,6 +152,16 @@ defn flush() [true][term >= 0] -> Int {
 // The exact bytes a terminal interprets. Every return is a pure literal (SGR
 // parameters are interpolated), so a golden test can pin them.
 
+// Full-screen applications own their scrollback. Request button events
+// (1000) with SGR coordinates (1006) only for the lifetime of the TUI.
+defn tty_enter_screen() [true][term::Length > 0] -> String {
+    term ESC + "[?1049h" + ESC + "[?1006h" + ESC + "[?1000h";
+};
+
+defn tty_leave_screen() [true][term::Length > 0] -> String {
+    term ESC + "[?1000l" + ESC + "[?1006l" + ESC + "[?1049l";
+};
+
 // clear_screen — erase the display and home the cursor (CSI 2J, CSI H).
 defn clear_screen() [true][term::Length == 7] -> String {
     term ESC + "[2J" + ESC + "[H";

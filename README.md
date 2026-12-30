@@ -54,6 +54,7 @@ The TUI and mobile companion share the model saved for your profile. Use `model`
 | To… | Use |
 | --- | --- |
 | Work interactively | `tui`. **Ctrl-T** toggles compact/full tool output; **Ctrl-P** or `/model` opens the model picker. |
+| Scroll session history | **↑ / ↓** move one row, the mouse wheel moves three, and **Page Up / Page Down** move one screen. Hold **Shift** to select text in terminals that support it. |
 | Continue a saved chat in the TUI | **Ctrl-R** or `/sessions`, then arrows and Enter. Use `/new` to start fresh. |
 | Inspect saved chats outside the TUI | `sessions` lists them; `sessions <id>` prints the saved messages as JSONL. |
 | Send prompts from a script | `run --prompt <text>` for one turn; `chat` for one turn per stdin line. Both support `--json`. |

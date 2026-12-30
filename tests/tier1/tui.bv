@@ -248,6 +248,14 @@ node main [done == false][done == true] {
     tui_scroll_down(st2);
     println!("scroll_floor=" + (st2.scroll as String));
 
+    let nav = tui_new("model", "session");
+    nav.set_blocks(["one", "two", "three", "four", "five", "six", "seven"]);
+    foreach event in ["<64;1;2M", "5~", "A", "B", "<65;12;20M", "6~", "<0;4;5M", "<64;1;2m"] {
+        tui_scroll_by(nav, 40, 4, tui_scroll_delta(event, 3, 3));
+        let visible = tui_window(nav, 40, 4, true);
+        println!(event + "=" + visible[0] + ".." + visible[2]);
+    };
+
     // ── Scenario D: the status line and the ANSI frame ───────────────────
     // The status line is the last line of every frame; print it alone, then the
     // full ANSI frame with ESC shown as `<E>`.

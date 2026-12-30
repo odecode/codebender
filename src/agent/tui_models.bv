@@ -3,6 +3,24 @@ import "./tui_display.bv";
 import "../auth/session.bv";
 import "../model/stream_live.bv";
 
+// Read one CSI/SS3 event after ESC, including the final byte. Consume the
+// entire mouse report so coordinates never become prompt text. A lone ESC
+// or a truncated sequence times out instead of blocking the key loop.
+defn tty_scroll_event() [true][term::Length <= 32] -> String {
+    when poll_readable(0, 100) <= 0 { term ""; };
+    let prefix = read_key();
+    when prefix != 91 && prefix != 79 { term ""; };
+    let event = "";
+    foreach i in 0..32 {
+        when poll_readable(0, 100) <= 0 { term ""; };
+        let c = read_key();
+        when c < 32 || c > 126 { term ""; };
+        event = event + (c as Char as String);
+        when c >= 64 { term event; };
+    };
+    term "";
+};
+
 defn tui_picker_frame(heading: String, ids: List<String>, pos: Int, cols: Int, rows: Int)
     [pos >= 0 && pos < ids.Count#() && cols > 0 && rows > 0][term::Length > 0] -> String {
     let visible = tui_imax(rows - 2, 1);
@@ -32,14 +50,12 @@ defn tui_choose(heading: String, ids: List<String>, pos: Int, cols: Int, rows: I
     when key < 0 || key == 3 || key == 4 || key == 113 { term -1; };
     // Escape by itself cancels. An arrow starts with ESC [ or ESC O.
     when key == 27 {
-        when poll_readable(0, 100) <= 0 { term -1; };
-        let prefix = read_key();
-        when prefix != 91 && prefix != 79 { term -1; };
-        when poll_readable(0, 100) <= 0 { term -1; };
-        let direction = read_key();
+        let event = tty_scroll_event();
+        when event == "" { term -1; };
+        let movement = tui_scroll_delta(event, 1, 1);
         key = 0;
-        when direction == 65 { key = 107; };
-        when direction == 66 { key = 106; };
+        when movement > 0 { key = 107; };
+        when movement < 0 { key = 106; };
     };
     let next = pos;
     when key == 107 && pos > 0 { next = pos - 1; };

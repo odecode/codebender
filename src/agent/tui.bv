@@ -165,6 +165,7 @@ defn tui_drive(cfg: TurnConfig, history: List<Message>, user_text: String,
     -> TuiTurn
 {
     st.set_input("");
+    st.set_scroll(0);
     tui_user(st, user_text);
     tui_draw(st, cols, rows, ansi);
     let ts: TurnState = turn_begin_with_event_history(cfg, history, user_text, false);
@@ -266,9 +267,6 @@ const TUI_KEY_DEL: Int = 127;
 const TUI_KEY_ESC: Int = 27;
 const TUI_KEY_CTRL_P: Int = 16;
 const TUI_KEY_CTRL_T: Int = 20;
-const TUI_KEY_BRACKET: Int = 91;
-const TUI_KEY_UP: Int = 65;
-const TUI_KEY_DOWN: Int = 66;
 
 // tui_append_char — `s` followed by the one byte `b` (a printable key).
 defn tui_append_char(s: String, b: Int) [b >= 0][term::Length >= s::Length] -> String {
@@ -319,6 +317,10 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
     -> TuiState
 {
     when st.quit { term st; };
+    let screen = size();
+    when screen.cols > 0 && screen.rows > 0 && (cols != screen.cols || rows != screen.rows) {
+        term tui_key_loop(base, source, bodies, scripted, st, screen.cols, screen.rows, consumed, history);
+    };
     tui_draw(st, cols, rows, true);
     let k: Int = read_key();
     when k < 0 { term st; };
@@ -381,16 +383,12 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
         tui_toggle_mode(st);
         term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
     };
-    when k == TUI_KEY_ESC && poll_readable(0, 100) > 0 {
-        k = read_key();
-        when k == TUI_KEY_BRACKET || k == 79 {
-            when poll_readable(0, 100) > 0 {
-                let direction = read_key();
-                when direction == TUI_KEY_UP { tui_scroll_up(st); };
-                when direction == TUI_KEY_DOWN { tui_scroll_down(st); };
-            };
-            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
-        };
+    when k == TUI_KEY_ESC {
+        let event = tty_scroll_event();
+        let page = tui_imax(rows - 1, 1);
+        let delta = tui_scroll_delta(event, page, 3);
+        when delta != 0 { tui_scroll_by(st, cols, rows, delta); };
+        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
     };
     when k == TUI_KEY_DEL {
         when st.input::Length > 0 {
@@ -436,7 +434,10 @@ defn tui_interactive_with(base: TurnConfig, source: ModelSource, bodies: List<St
     st.set_blocks(tui_push_str(tui_history_blocks(history), "Ctrl-R  Sessions    /new  New chat"));
     when !scripted { st.set_blocks(tui_push_str(st.blocks, "Ctrl-P  Choose a ChatGPT model")); };
     let saved: Int = enter_raw();
+    print!(tty_enter_screen());
     defer {
+        print!(tty_leave_screen());
+        let _flushed = flush();
         restore_raw(saved);
     };
     term tui_key_loop(base, source, bodies, scripted, st, cols, rows, 0, history);

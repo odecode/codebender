@@ -114,6 +114,9 @@ jobs:
       - name: Smoke test the binary
         run: ./build/codebender version
 
+      - name: Verify scrolling in a scripted terminal
+        run: scripts/test-tui-scroll.sh
+
       - name: Run the test suite
         run: |
           cores=$(nproc)
