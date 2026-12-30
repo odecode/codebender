@@ -193,6 +193,20 @@ node main [done == false][done == true] {
     println!("plain_has_esc=" + tc_bool(tc_has(p[0], "\u{1b}")));
     println!("plain_read=" + tc_line_at(p, tc_find(p, "[tool] read", 0)));
 
+    println!("== code ==");
+    let chat = tui_new("model", "session");
+    tui_on_delta(chat, "```bv\nlet n: Int = 42;\nterm \"//\"; // ok");
+    tc_print_lines(tui_window(chat, 40, 4, true), 0);
+    tui_on_delta(chat, "\n```\nNext\n```rs\nfn main() {}\n```");
+    tui_flush(chat);
+    chat.set_mode(TUI_MODE_FULL);
+    tc_print_lines(tui_window(chat, 40, 6, true), 0);
+    tc_print_lines(tui_window(chat, 40, 4, false), 0);
+    let narrow = tui_new("model", "session");
+    tui_on_delta(narrow, "Example\n```\nabcdefghijklmnopqr\n\n```\nafter");
+    narrow.set_scroll(2);
+    tc_print_lines(tui_window(narrow, 20, 4, true), 0);
+
     done = true;
     term;
 };

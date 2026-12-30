@@ -39,3 +39,18 @@ assistant_uses_green=true
 plain_line0=[user] hi
 plain_has_esc=false
 plain_read=[tool] read {"path":"AGENTS.md"}
+== code ==
+L0=<E>[32m[assistant] <E>[0m<E>[36m╭── <E>[1mBriev<E>[0m
+L1=<E>[2m<E>[36m  1 │ <E>[0m<E>[95mlet<E>[0m n: <E>[96mInt<E>[0m = <E>[93m42<E>[0m;
+L2=<E>[2m<E>[36m  2 │ <E>[0m<E>[95mterm<E>[0m <E>[92m"//"<E>[0m; <E>[2m// ok<E>[0m
+L0=<E>[36m╰─────<E>[0m
+L1=<E>[32mNext<E>[0m
+L2=<E>[36m╭── <E>[1mRust<E>[0m
+L3=<E>[2m<E>[36m  1 │ <E>[0m<E>[95mfn<E>[0m <E>[94mmain<E>[0m() {}
+L4=<E>[36m╰─────<E>[0m
+L0=```rs
+L1=fn main() {}
+L2=```
+L0=<E>[2m<E>[36m  1 │ <E>[0mabcdefghijklmn
+L1=<E>[2m<E>[36m    │ <E>[0mopqr
+L2=<E>[2m<E>[36m  2 │ <E>[0m
