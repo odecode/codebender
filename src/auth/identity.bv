@@ -26,7 +26,8 @@ defn oauth_b64(buf: ByteBuf) [true][term::Length >= 0] -> String {
         when c != 61 { n = n + 1; };
     };
     let view = ByteBuf { ptr: p, len: n, cap: standard::Length };
-    let encoded = buf_slice_string(view, 0, n);
+    when view.len < 0 || view.len > view.cap { Free#(p as Ptr); term ""; };
+    let encoded = buf_slice_string(view, 0, view.len);
     Free#(p as Ptr);
     term encoded;
 };

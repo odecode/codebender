@@ -334,6 +334,7 @@ defn feed_model_bytes(h: StreamHandle, piece: String)
     // Each recognized frame consumes at least eight bytes. Stop as soon as
     // the piece is exhausted, including for a single large coalesced read.
     foreach frame in 0..(piece::Length / 8 + 1) {
+        when start < 0 { term -1; };
         when start >= piece::Length { term 0; };
         let end: Int = model_frame_end(piece, start);
         when end < 0 {
