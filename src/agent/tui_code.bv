@@ -1,0 +1,116 @@
+// ANSI chat cards. Fence detection borrows the transcript bytes; only visible
+// rows are copied and highlighted. Offsets and widths exclude terminal SGR.
+import "./term.bv";
+import { ByteBuf } from "std/net/bytes.bv";
+import { buf_slice_string } from "std/net/http.bv";
+import { StringBuilder, new_builder, append_str, into_string } from "std/string_builder.bv";
+
+// Return the info string offset or -1. Only a bare fence closes a card.
+defn tui_fence(buf: ByteBuf, start: Int, end: Int, closing: Bool)
+    [start >= 0 && start <= end && end <= buf.len][term == -1 || (term >= start + 3 && term <= end)] -> Int {
+    let i = start;
+    foreach k in 0..3 {
+        when i < end && Load#(buf.ptr + i, 1) == 32 { i = i + 1; };
+    };
+    when i + 3 > end { term -1; };
+    foreach k in 0..3 {
+        when Load#(buf.ptr + i + k, 1) != 96 { term -1; };
+    };
+    let info = i + 3;
+    foreach j in info..end {
+        let c = Load#(buf.ptr + j, 1);
+        when c == 96 { term -1; };
+        when c != 32 && c != 9 && c != 13 {
+            when closing { term -1; };
+        };
+    };
+    term info;
+};
+
+defn tui_code_title(buf: ByteBuf, info: Int, end: Int, room: Int)
+    [info >= 0 && info <= end && end <= buf.len && room >= 4][term::Length > 0 && term::Length <= room] -> String {
+    let first = info;
+    let last = info;
+    foreach j in info..end {
+        let c = Load#(buf.ptr + j, 1);
+        when j == first && (c == 32 || c == 9) { first = first + 1; last = first; };
+        when j == last && c > 32 && c < 127 && j - first < room { last = last + 1; };
+    };
+    when first < 0 || last <= first || last > buf.len { term "Code"; };
+    let tag = buf_slice_string(buf, first, last - first);
+    when tag == "rs" || tag == "rust" { term "Rust"; };
+    when room >= 5 && (tag == "bv" || tag == "briev") { term "Briev"; };
+    term tag;
+};
+
+defn tui_code_word(c: Int) [true][term == (c == 95 || (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122))] -> Bool {
+    term c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+};
+
+defn tui_code_ink(word: String, next: Int) [word::Length > 0][term::Length == 0 || term::Length == 5] -> String {
+    let c = byte_at(word, 0);
+    when (c >= 48 && c <= 57) || word == "true" || word == "false" { term fg_bright_yellow(); };
+    when c >= 65 && c <= 90 { term fg_bright_cyan(); };
+    when word == "let" || word == "const" || word == "defn" || word == "node" || word == "term" ||
+        word == "when" || word == "foreach" || word == "import" || word == "from" || word == "as" ||
+        word == "struct" || word == "enum" || word == "impl" || word == "fn" || word == "mut" ||
+        word == "pub" || word == "use" || word == "match" || word == "if" || word == "else" ||
+        word == "for" || word == "in" || word == "return" || word == "def" || word == "function" {
+        term fg_bright_magenta();
+    };
+    when next == 40 { term fg_bright_blue(); };
+    term "";
+};
+
+// Match quoted spans before looking for comments or keywords inside them.
+defn tui_code_end(s: String, i: Int) [i >= 0 && i < s::Length][term > i && term <= s::Length] -> Int {
+    let c = byte_at(s, i);
+    when c == 47 && byte_at(s, i + 1) == 47 { term s::Length; };
+    when c == 34 || c == 39 {
+        let escaped = false;
+        foreach j in (i + 1)..s::Length {
+            let b = byte_at(s, j);
+            when !escaped && b == c { term j + 1; };
+            escaped = !escaped && b == 92;
+        };
+        term s::Length;
+    };
+    when !tui_code_word(c) { term i + 1; };
+    foreach j in (i + 1)..s::Length {
+        when !tui_code_word(byte_at(s, j)) { term j; };
+    };
+    term s::Length;
+};
+
+defn tui_highlight(s: String) [true][term::Length >= s::Length] -> String {
+    let sb = new_builder();
+    let end = 0;
+    let plain = 0;
+    foreach i in 0..s::Length {
+        when i == end && i >= 0 && i < s::Length {
+            let c = byte_at(s, i);
+            end = tui_code_end(s, i);
+            let ink = "";
+            when tui_code_word(c) {
+                let word = s[i:end];
+                when word::Length > 0 { ink = tui_code_ink(word, byte_at(s, end)); };
+            };
+            when c == 34 || c == 39 { ink = fg_bright_green(); };
+            when c == 47 && byte_at(s, i + 1) == 47 { ink = dim(); };
+            when ink::Length > 0 {
+                sb = append_str(sb, s[plain:i] + ink + s[i:end] + reset());
+                plain = end;
+            };
+        };
+    };
+    term into_string(append_str(sb, s[plain:s::Length]));
+};
+
+defn tui_code_row(text: String, number: Int, continued: Bool)
+    [number > 0][term::Length > text::Length] -> String {
+    let label = number as String;
+    when continued { label = ""; };
+    when label::Length < 3 { label = "   "[0:3 - label::Length] + label; };
+    term dim() + fg_cyan() + label + " │ " + reset() + tui_highlight(text);
+};
