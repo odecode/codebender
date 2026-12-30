@@ -2,6 +2,7 @@
 // tool loop so frame behavior can be exercised on its own.
 
 import "./protocol.bv";
+import "./tui_code.bv";
 import "./term.bv";
 import { StringBuilder, new_builder, append_str, builder_free, into_string }
     from "std/string_builder.bv";
@@ -391,27 +392,18 @@ defn tui_toggle_mode(st: TuiState) -> Void {
 
 // ── the display model (pure) ─────────────────────────────────────────────
 
-// Count wrapped lines without creating Strings. A pending reply is already
-// laid out in its owned builder, including the assistant prefix.
-defn tui_byte_lines(ptr: Int, len: Int, cols: Int) [cols > 0][term >= 1] -> Int {
-    let count: Int = 1;
-    let st: Int = 0;
-    foreach i in 0..len {
-        let b: Int = Load#(ptr + i, 1);
-        when b == 10 {
-            count = count + 1;
-            st = i + 1;
-        };
-        when b != 10 && i - st >= cols {
-            count = count + 1;
-            st = i;
-        };
-    };
-    term count;
+// Only chat messages may open cards. Keep the ordinary byte layout for
+// plain output, tool payloads and terminals too small for a heading.
+defn tui_chat_prefix(s: String, ansi: Bool) [true][term >= 0] -> Int {
+    when !ansi { term 0; };
+    when tui_starts_with(s, TUI_ASSISTANT_TAG) { term TUI_ASSISTANT_TAG::Length; };
+    when tui_starts_with(s, TUI_USER_TAG) { term TUI_USER_TAG::Length; };
+    term 0;
 };
 
-defn tui_block_lines(s: String, cols: Int) [cols > 0][term >= 1] -> Int {
-    term tui_byte_lines(((s as Data) as Int) + 8, s::Length, cols);
+struct TuiLayout {
+    count: Int;
+    lines: List<String>;
 };
 
 defn tui_line_slice(buf: ByteBuf, start: Int, end: Int, color: String)
@@ -423,40 +415,85 @@ defn tui_line_slice(buf: ByteBuf, start: Int, end: Int, color: String)
     term color + text + reset();
 };
 
-// Materialize only the requested lines. The buffer is borrowed for this call;
-// the returned lines own their bytes and can outlive it. `color` is the SGR
-// prefix (`""` for plain output); each returned display line is wrapped as
-// `color + text + reset()` so the transcript is color-coded per block (issue
-// #115). The color is applied AFTER slicing, so it never affects wrapping.
-defn tui_wrap_slice(buf: ByteBuf, cols: Int, skip: Int, take: Int,
-                    acc: List<String>, color: String)
+// One layout pass for counting (take=0) and rendering. Scan logical lines
+// even above the viewport so a scrolled card keeps its gutter and numbering.
+defn tui_layout(buf: ByteBuf, cols: Int, skip: Int, take: Int,
+                acc: List<String>, color: String, prefix: Int)
     [cols > 0 && skip >= 0 && take >= 0]
-    [term.Count#() >= acc.Count#() && term.Count#() <= acc.Count#() + take]
-    -> List<String>
+    [term.count >= 1 && term.lines.Count#() >= acc.Count#() && term.lines.Count#() <= acc.Count#() + take]
+    -> TuiLayout
 {
-    let kept: List<String> = acc;
-    let idx: Int = 0;
-    let st: Int = 0;
-    foreach i in 0..buf.len {
-        let b: Int = Load#(buf.ptr + i, 1);
-        when b == 10 || i - st >= cols {
-            when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, i, color); };
-            idx = idx + 1;
-            st = i;
-            when b == 10 { st = i + 1; };
+    let kept = acc;
+    let idx = 0;
+    let start = 0;
+    let number = 0;
+    foreach i in 0..(buf.len + 1) {
+        when i == buf.len || Load#(buf.ptr + i, 1) == 10 {
+            let body = start;
+            when start == 0 { body = prefix; };
+            let info = -1;
+            when prefix > 0 && cols >= 20 && body >= 0 && body <= i && i <= buf.len {
+                info = tui_fence(buf, body, i, number > 0);
+            };
+            when info >= 0 {
+                when idx >= skip && idx < skip + take {
+                    let bar = "╰─────";
+                    when number == 0 && info <= i && i <= buf.len && cols - (body - start) >= 8 {
+                        let tag = tui_code_title(buf, info, i, cols - (body - start) - 4);
+                        bar = "╭── " + bold() + tag;
+                    };
+                    let who = "";
+                    when start == 0 { who = tui_line_slice(buf, 0, body, color); };
+                    kept <- who + fg_cyan() + bar + reset();
+                };
+                idx = idx + 1;
+                let opening = number == 0;
+                number = 0;
+                when opening { number = 1; };
+            };
+            when info < 0 {
+                let width = cols;
+                let end = i;
+                when number > 0 {
+                    width = cols - 6;
+                    when number >= 1000 { width = cols - 3 - (number as String)::Length; };
+                    when end > start && Load#(buf.ptr + end - 1, 1) == 13 { end = end - 1; };
+                };
+                let rows = 1;
+                when end > start && width > 0 { rows = 1 + (end - start - 1) / width; };
+                when idx + rows > skip && idx < skip + take && take > 0 {
+                    let first = tui_imax(skip - idx, 0);
+                    let limit = rows;
+                    when idx + rows > skip + take { limit = skip + take - idx; };
+                    foreach r in first..limit {
+                        let a = start + r * width;
+                        let b = a + width;
+                        when b > end { b = end; };
+                        when number > 0 { kept <- tui_code_row(tui_line_slice(buf, a, b, ""), number, r > 0); };
+                        when number == 0 { kept <- tui_line_slice(buf, a, b, color); };
+                    };
+                };
+                idx = idx + rows;
+                when number > 0 { number = number + 1; };
+            };
+            start = i + 1;
         };
     };
-    when idx >= skip && idx < skip + take { kept <- tui_line_slice(buf, st, buf.len, color); };
-    term kept;
+    term TuiLayout { count: idx, lines: kept };
+};
+
+defn tui_block_lines(s: String, cols: Int, ansi: Bool) [cols > 0][term >= 1] -> Int {
+    let buf = ByteBuf { ptr: ((s as Data) as Int) + 8, len: s::Length, cap: s::Length };
+    term tui_layout(buf, cols, 0, 0, [], "", tui_chat_prefix(s, ansi)).count;
 };
 
 // tui_total_lines_at — total display lines of `blocks[i..n)`.
-defn tui_total_lines_at(blocks: List<String>, i: Int, cols: Int, acc: Int)
+defn tui_total_lines_at(blocks: List<String>, i: Int, cols: Int, acc: Int, ansi: Bool)
     [i >= 0 && acc >= 0 && cols > 0][term >= acc]
     -> Int
 {
     when i >= blocks.Count#() { term acc; };
-    term tui_total_lines_at(blocks, i + 1, cols, acc + tui_block_lines(blocks[i], cols));
+    term tui_total_lines_at(blocks, i + 1, cols, acc + tui_block_lines(blocks[i], cols, ansi), ansi);
 };
 
 // tui_window_from — append the display lines of `blocks[i..n)` whose global
@@ -471,7 +508,7 @@ defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
 {
     when i >= blocks.Count#() { term acc; };
     when acc.Count#() >= pane { term acc; };
-    let bc: Int = tui_block_lines(blocks[i], cols);
+    let bc: Int = tui_block_lines(blocks[i], cols, ansi);
     let next: Int = idx + bc;
     let kept: List<String> = acc;
     when next > start {
@@ -479,8 +516,8 @@ defn tui_window_from(blocks: List<String>, i: Int, cols: Int, idx: Int,
         let block: String = blocks[i];
         let n: Int = block::Length;
         let view: ByteBuf = ByteBuf { ptr: ((block as Data) as Int) + 8, len: n, cap: n };
-        kept = tui_wrap_slice(view, cols, skip, pane - acc.Count#(), kept,
-            tui_block_color(block, ansi));
+        kept = tui_layout(view, cols, skip, pane - acc.Count#(), kept,
+            tui_block_color(block, ansi), tui_chat_prefix(block, ansi)).lines;
     };
     term tui_window_from(blocks, i + 1, cols, next, start, pane, kept, ansi);
 };
@@ -498,11 +535,12 @@ defn tui_window(st: TuiState, cols: Int, rows: Int, ansi: Bool)
 {
     let pane: Int = rows - 1;
     let view: List<String> = tui_view_blocks(st);
-    let base: Int = tui_total_lines_at(view, 0, cols, 0);
+    let base: Int = tui_total_lines_at(view, 0, cols, 0, ansi);
     let total: Int = base;
     let pending: StringBuilder = st.pending;
     when pending.used > 0 {
-        total = base + tui_byte_lines(pending.ptr, pending.used, cols);
+        let buf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
+        total = base + tui_layout(buf, cols, 0, 0, [], "", tui_chat_prefix(TUI_ASSISTANT_TAG, ansi)).count;
     };
     let max_scroll: Int = tui_imax(total - pane, 0);
     let end: Int = total - tui_clamp_scroll(st.scroll, max_scroll);
@@ -512,8 +550,11 @@ defn tui_window(st: TuiState, cols: Int, rows: Int, ansi: Bool)
         let view: ByteBuf = ByteBuf { ptr: pending.ptr, len: pending.used, cap: pending.cap };
         let pcol: String = "";
         when ansi { pcol = fg_green(); };
-        win = tui_wrap_slice(view, cols, tui_imax(start - base, 0), pane - win.Count#(),
-            win, pcol);
+        let remaining = pane - win.Count#();
+        when remaining > 0 {
+            win = tui_layout(view, cols, tui_imax(start - base, 0), remaining,
+                win, pcol, tui_chat_prefix(TUI_ASSISTANT_TAG, ansi)).lines;
+        };
     };
     term tui_pad_to(win, pane);
 };
@@ -539,7 +580,7 @@ defn tui_status_line(st: TuiState, cols: Int)
 // ── on transient allocation (issue #66) ──────────────────────────────────
 //
 // The frame builders allocate a `List<String>` plus a String per display line
-// every frame. The fix for #66 is allocation-side: `tui_wrap_slice`
+// every frame. The fix for #66 is allocation-side: `tui_layout`
 // takes one substring per display line (not per byte) and `tui_window`
 // materializes only the visible pane, so a frame's transient footprint is
 // O(rows); the request/session JSON quotes write one sized buffer instead of a
