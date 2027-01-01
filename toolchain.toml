@@ -7,18 +7,18 @@
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
 # under active development and the harness intentionally tracks it.
 #
-# Fork main plus Randozart/briev-lang#338 (typed list literals for TUI navigation).
+# Fork snapshot of upstream main with declaration-level verification reports.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "integration/codebender-337"
-commit  = "c9cb57e58a513bb301a39b04a83e5be92e8e2458"
+branch  = "integration/codebender-178"
+commit  = "0f3cf359e78f2aa1a5bd2cc2c43745a23d262ed8"
 version = "1.0.0"
 
 # sha256 of the local brievc binary used to verify this pin.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "a293fbad87b276e2"
+binary_sha256_prefix = "09c2b93e0f6fa2cc"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
