@@ -220,6 +220,22 @@ node main [done == false][done == true] {
 
     remove_file(SG_BAD);
 
+    // Stop mid-batch, retry twice, then stop again at EOF. Never replay a
+    // tool or turn a missing result into a claim that the command failed.
+    let a = ToolCall { id: "a", name: "bash", args: "{}" };
+    let bcall = ToolCall { id: "b", name: "bash", args: "{}" };
+    let c = ToolCall { id: "c", name: "bash", args: "{}" };
+    let stopped: List<Message> = [assistant_calls("", [a, bcall]), tool_msg("saved", "a"),
+        user_msg("wait"), user_msg("more info"), assistant_calls("", [c])];
+    append_messages(SG_BAD, stopped);
+    let fixed = unwrap(resume_history(SG_BAD));
+    println!("interrupted=" + sg_bool(fixed.Count#() == 7 && fixed[1].text == "saved"
+        && fixed[2].tool_call_id == "b" && sg_contains(fixed[2].text, "interrupted")
+        && fixed[3].text == "wait" && fixed[4].text == "more info"
+        && fixed[6].tool_call_id == "c" && sg_contains(fixed[6].text, "interrupted")));
+    println!("unchanged=" + sg_bool(sg_loaded_count(load_session(SG_BAD)) == 5));
+    remove_file(SG_BAD);
+
     // ── 4. A malformed present session is an explicit Err ────────────────
     write_file(SG_BAD, "{\"role\":\"user\",\"text\":\"ok\"}\nnot json\n");
     let b: Result<List<Message>, String> = resume_history(SG_BAD);

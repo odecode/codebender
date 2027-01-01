@@ -341,16 +341,43 @@ defn with_session_paths(req: ClientRequest, session_path: String, wire_path: Str
 // a present-but-malformed file propagates its `Err`, never a silently
 // truncated transcript.
 
-// resume_history — the transcript a new turn continues: the messages of an
-// existing `session_path`, or `[]` when the file is absent. A present file
-// that fails to load is an explicit Err (fail-fast). Thin wrapper over
-// `session.bv`'s `load_session_or_empty` so the client names its intent.
+// The loop persists calls before executing them. A stop can leave missing
+// results at EOF or before follow-ups from failed retries. Close those gaps
+// only in model history: never replay side effects or rewrite the session.
 defn resume_history(session_path: String)
     [session_path != ""]
     [is_ok(term) || is_err(term)]
     -> Result<List<Message>, String>
 {
-    term load_session_or_empty(session_path);
+    let loaded = load_session_or_empty(session_path);
+    when is_err(loaded) { term loaded; };
+    let history = unwrap(loaded);
+    let resumed: List<Message> = [];
+    let pending: List<ToolCall> = [];
+    let start: Int = 0;
+    foreach i in 0..history.Count#() {
+        let msg = history[i];
+        resumed <- msg;
+        when sess_role_wire(msg.role) == "assistant" {
+            pending = msg.tool_calls;
+            start = i + 1;
+        };
+        when i + 1 == history.Count#() || sess_role_wire(history[i + 1].role) != "tool" {
+            foreach j in 0..pending.Count#() {
+                let id = pending[j].id;
+                // Match by ID only within this batch, not across turns.
+                let found: Bool = false;
+                foreach k in start..(i + 1) {
+                    when history[k].tool_call_id == id { found = true; };
+                };
+                when !found {
+                    resumed <- tool_msg("Turn interrupted before a result was recorded. Outcome unknown; check for side effects before retrying.", id);
+                };
+            };
+            pending = [];
+        };
+    };
+    term Ok(resumed);
 };
 
 // ── argument parsing (pure) ──────────────────────────────────────────────

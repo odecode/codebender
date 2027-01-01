@@ -13,6 +13,8 @@ wire2_has_first_reply=true
 wire2_has_second_prompt=true
 fresh_has_first_reply=false
 fresh_messages=3
+interrupted=true
+unchanged=true
 == malformed ==
 bad_is_err=true
 bad_msg=malformed session at line 2: invalid JSON: unexpected_token
