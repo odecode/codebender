@@ -1,5 +1,6 @@
 // The picker runs between turns in the TUI's existing raw terminal mode.
 import "./tui_display.bv";
+import "./tui_workers.bv";
 import "../auth/session.bv";
 import "../model/stream_live.bv";
 
@@ -41,12 +42,23 @@ defn tui_picker_frame(heading: String, ids: List<String>, pos: Int, cols: Int, r
     term into_string(sb);
 };
 
-defn tui_choose(heading: String, ids: List<String>, pos: Int, cols: Int, rows: Int)
+defn tui_choose(chats: List<TuiChat>, heading: String, ids: List<String>, pos: Int, cols: Int, rows: Int)
     [pos >= 0 && pos < ids.Count#() && cols > 0 && rows > 0][term >= -1 && term < ids.Count#()] -> Int {
     print!(tui_picker_frame(heading, ids, pos, cols, rows));
     let _flushed = stdout_flush();
-    let key = read_key();
+    let raw = tui_wait(chats, -1);
+    when raw == -2 { term tui_choose(chats, heading, ids, pos, cols, rows); };
+    let key = tui_picker_key(raw);
     when key == 13 || key == 10 { term pos; };
+    when key < 0 { term -1; };
+    let next = pos;
+    when key == 107 && pos > 0 { next = pos - 1; };
+    when key == 106 && pos + 1 < ids.Count#() { next = pos + 1; };
+    when next < 0 || next >= ids.Count#() { term -1; };
+    term tui_choose(chats, heading, ids, next, cols, rows);
+};
+
+defn tui_picker_key(key: Int) [true][term >= -1] -> Int {
     when key < 0 || key == 3 || key == 4 || key == 113 { term -1; };
     // Escape by itself cancels. An arrow starts with ESC [ or ESC O.
     when key == 27 {
@@ -57,14 +69,10 @@ defn tui_choose(heading: String, ids: List<String>, pos: Int, cols: Int, rows: I
         when movement > 0 { key = 107; };
         when movement < 0 { key = 106; };
     };
-    let next = pos;
-    when key == 107 && pos > 0 { next = pos - 1; };
-    when key == 106 && pos + 1 < ids.Count#() { next = pos + 1; };
-    when next < 0 || next >= ids.Count#() { term -1; };
-    term tui_choose(heading, ids, next, cols, rows);
+    term key;
 };
 
-defn tui_pick_model(current: String, cols: Int, rows: Int)
+defn tui_pick_model(chats: List<TuiChat>, current: String, cols: Int, rows: Int)
     [cols > 0 && rows > 0][is_ok(term) || is_err(term)] -> Result<String,String> {
     print!(clear_screen() + "Loading ChatGPT models...");
     let _flushed = stdout_flush();
@@ -75,7 +83,7 @@ defn tui_pick_model(current: String, cols: Int, rows: Int)
     let pos = 0;
     foreach i in 0..ids.Count#() { when ids[i] == current { pos = i; }; };
     when pos < 0 || pos >= ids.Count#() { term Err("invalid model selection"); };
-    let index = tui_choose("ChatGPT models", ids, pos, cols, rows);
+    let index = tui_choose(chats, "ChatGPT models", ids, pos, cols, rows);
     when index < 0 { term Ok(""); };
     let chosen = ids[index];
     when chosen != "" && !oauth_save("model-" + oauth_profile(), chosen) { term Err("could not save the selected model"); };

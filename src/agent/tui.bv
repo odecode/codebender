@@ -38,9 +38,7 @@
 // KEY LOOP (live tty only, `tui_interactive`): Ctrl-C and Ctrl-D quit.
 // The arrow keys scroll, Ctrl-T toggles compact/full view, and Ctrl-P opens
 // the model picker. Printable keys edit the prompt. Enter submits it.
-// Single-threaded and blocking: a key pressed while a model call is in
-// flight is handled after the turn settles (the stdlib tty lane has no
-// non-blocking input; docs/phase5-tui.md records the scope).
+// Turn workers stream events over pipes; only the key loop owns the tty.
 //
 // Layering (DESIGN.md §4): L6 interface, on L5 agent (loop.bv, protocol.bv,
 // session.bv, model_source.bv) and L1 platform (term.bv). It talks to no model
@@ -53,6 +51,7 @@ import "./session.bv";
 import "./model_source.bv";
 import "./term.bv";
 import "./tui_models.bv";
+import "./tui_workers.bv";
 import "./session_catalog.bv";
 import { home_dir, session_dir, resolve_session_path, wire_path_for, ensure_session_dir, resume_history } from "../client.bv";
 import { clock_ns_res } from "std/os/time.bv";
@@ -74,7 +73,39 @@ defn tui_history_blocks(history: List<Message>) [true][term.Count#() >= 0] -> Li
     term blocks;
 };
 
-defn tui_pick_session(current: String, fresh: Bool, cols: Int, rows: Int)
+// Keep the row order fixed while the picker is open, but refresh badges
+// from the live jobs. A picker obscures even the previously visible chat.
+defn tui_session_menu(chats: List<TuiChat>, current: String, paths: List<String>,
+                      titles: List<String>, pos: Int, cols: Int, rows: Int)
+    [cols > 0 && rows > 0][term >= -1] -> Int {
+    let labels: List<String> = ["+ New chat"];
+    foreach i in 0..paths.Count#() {
+        let mark = "";
+        when paths[i] == current { mark = "* "; };
+        foreach j in 0..chats.Count#() {
+            let chat = chats[j];
+            when paths[i] == chat.cfg.session_path {
+                when chat.pid > 0 { mark = mark + "[running] "; };
+                when chat.unread { mark = mark + "[unread] "; };
+            };
+        };
+        labels <- mark + titles[i];
+    };
+    when pos < 0 || pos >= labels.Count#() { term -1; };
+    print!(tui_picker_frame("Sessions", labels, pos, cols, rows));
+    let _flushed = flush();
+    let raw = tui_wait(chats, -1);
+    let key = 0;
+    when raw != -2 { key = tui_picker_key(raw); };
+    when key < 0 { term -1; };
+    when key == 13 || key == 10 { term pos; };
+    let next = pos;
+    when key == 107 && pos > 0 { next = pos - 1; };
+    when key == 106 && pos + 1 < labels.Count#() { next = pos + 1; };
+    term tui_session_menu(chats, current, paths, titles, next, cols, rows);
+};
+
+defn tui_pick_session(chats: List<TuiChat>, current: String, fresh: Bool, cols: Int, rows: Int)
     [cols > 0 && rows > 0][is_ok(term) || is_err(term)] -> Result<String,String> {
     let home = home_dir();
     when !fresh {
@@ -83,20 +114,29 @@ defn tui_pick_session(current: String, fresh: Bool, cols: Int, rows: Int)
         let catalog = session_catalog(dir);
         when is_err(catalog) { term Err(unwrap_err(catalog)); };
         let items = unwrap(catalog);
-        let labels: List<String> = ["+ New chat"];
-        let pos = 0;
+        let paths: List<String> = [];
+        let titles: List<String> = [];
         foreach i in 0..items.Count#() {
             let item = items[i];
-            let mark = "";
-            when session_dir(home) + "/" + item.id + ".jsonl" == current { mark = "* "; pos = i + 1; };
-            labels <- mark + item.title + "  (" + item.id + ")";
+            paths <- dir + "/" + item.id + ".jsonl";
+            titles <- item.title + "  (" + item.id + ")";
         };
-        when pos < 0 || pos >= labels.Count#() { term Err("Invalid session selection"); };
-        let selected = tui_choose("Sessions", labels, pos, cols, rows);
+        // Include drafts, explicit paths and workers not yet on disk.
+        foreach j in 0..chats.Count#() {
+            let chat = chats[j];
+            let path = chat.cfg.session_path;
+            let found = false;
+            foreach i in 0..paths.Count#() { when paths[i] == path { found = true; }; };
+            when !found && (chat.pid > 0 || chat.view.input != "" || chat.unread || chat.history.Count#() > 0) {
+                paths <- path;
+                titles <- path;
+            };
+        };
+        let pos = 0;
+        foreach i in 0..paths.Count#() { when paths[i] == current { pos = i + 1; }; };
+        let selected = tui_session_menu(chats, current, paths, titles, pos, cols, rows);
         when selected < 0 { term Ok(""); };
-        when selected > 0 && selected <= items.Count#() {
-            term Ok(session_dir(home) + "/" + items[selected - 1].id + ".jsonl");
-        };
+        when selected > 0 && selected <= paths.Count#() { term Ok(paths[selected - 1]); };
     };
     when is_err(ensure_session_dir(home)) { term Err("Cannot create sessions directory"); };
     let stamp = clock_ns_res(0);
@@ -254,8 +294,7 @@ defn tui_run_lines_with(base: TurnConfig, source: ModelSource, bodies: List<Stri
 // ── the live key loop (tty only) ─────────────────────────────────────────
 //
 // Raw mode is process-global, so it is entered once and restored on every exit
-// path via the `defer` term.bv documents. The loop is blocking: it reads one
-// key, acts, and redraws. A turn runs to settlement between key reads.
+// path via the `defer` term.bv documents. Poll keys alongside worker events.
 
 // TUI_KEY_* — the control bytes the loop acts on. A printable letter is
 // compared by its ASCII value; an arrow key is ESC '[' then 'A'/'B'.
@@ -273,139 +312,120 @@ defn tui_append_char(s: String, b: Int) [b >= 0][term::Length >= s::Length] -> S
     term s + (b as Char as String);
 };
 
-// TuiSubmit — the advanced session cursor after one submitted turn: how many
-// scripted bodies are consumed and the transcript so far. The key loop threads
-// these; the display state advances in place.
-struct TuiSubmit {
-    consumed: Int;
-    history: List<Message>;
-};
-
-// tui_submit — run one turn from the current input line and return the advanced
-// cursor. An empty input is a no-op (no empty user message).
-defn tui_submit(base: TurnConfig, source: ModelSource, bodies: List<String>,
-                scripted: Bool, consumed: Int, history: List<Message>,
-                st: TuiState, cols: Int, rows: Int)
-    [consumed >= 0 && cols > 0 && rows > 0
-        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
-    [term.consumed >= consumed]
-    -> TuiSubmit
-{
-    let text: String = st.input;
-    when text::Length == 0 {
-        term TuiSubmit { consumed: consumed, history: history };
-    };
-    let turn_src: ModelSource = source;
-    when scripted {
-        turn_src = ModelSource.Scripted(tui_slice_from(bodies, consumed));
-    };
-    let cfg: TurnConfig = with_source(base, turn_src);
-    let tt: TuiTurn = tui_drive(cfg, history, text, st, cols, rows, true);
-    term TuiSubmit {
-        consumed: consumed + tt.loop.steps,
-        history: tt.loop.messages,
-    };
-};
-
-// tui_key_loop — the blocking key loop: draw, read one key, act, repeat.
-defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
-                  scripted: Bool, st: TuiState, cols: Int, rows: Int,
-                  consumed: Int, history: List<Message>)
-    [consumed >= 0 && cols > 0 && rows > 0
-        && base.max_steps > 0 && base.session_path != "" && base.wire_path != ""]
-    [term.steps >= 0]
-    -> TuiState
-{
-    when st.quit { term st; };
+defn tui_key_loop(chats: List<TuiChat>, active: Int, bodies: List<String>, scripted: Bool)
+    [active >= 0 && active < chats.Count#()][term.steps >= 0] -> TuiState {
+    let chat = chats[active];
+    chat.select();
+    let st = chat.view;
+    let base = chat.cfg;
+    when base.max_steps <= 0 || base.session_path == "" || base.wire_path == "" { term st; };
     let screen = size();
-    when screen.cols > 0 && screen.rows > 0 && (cols != screen.cols || rows != screen.rows) {
-        term tui_key_loop(base, source, bodies, scripted, st, screen.cols, screen.rows, consumed, history);
-    };
+    let cols = screen.cols;
+    let rows = screen.rows;
     tui_draw(st, cols, rows, true);
-    let k: Int = read_key();
-    when k < 0 { term st; };
-    when k == TUI_KEY_CTRL_C || k == TUI_KEY_CTRL_D { term st; };
+    let k = tui_wait(chats, active);
+    when k == -2 { term tui_key_loop(chats, active, bodies, scripted); };
+    when k < 0 || k == TUI_KEY_CTRL_C || k == TUI_KEY_CTRL_D {
+        foreach i in 0..chats.Count#() {
+            let job = chats[i];
+            when job.pid > 0 { let _ok = tui_stop(job, false); };
+        };
+        term st;
+    };
     let enter = k == TUI_KEY_CR || k == TUI_KEY_LF;
     when k == 18 || (enter && (st.input == "/sessions" || st.input == "/new")) {
         let fresh = enter && st.input == "/new";
         when enter { st.set_input(""); };
-        let picked = tui_pick_session(base.session_path, fresh, cols, rows);
+        let picked = tui_pick_session(chats, base.session_path, fresh, cols, rows);
         when is_err(picked) {
             tui_on_error(st, unwrap_err(picked));
-            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+            term tui_key_loop(chats, active, bodies, scripted);
         };
         let path = unwrap(picked);
-        when path == "" || path::Length == 0 { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
+        when path == "" || path::Length == 0 { term tui_key_loop(chats, active, bodies, scripted); };
+        foreach i in 0..chats.Count#() {
+            when i >= 0 && i < chats.Count#() && chats[i].cfg.session_path == path {
+                term tui_key_loop(chats, i, bodies, scripted);
+            };
+        };
         let prior = resume_history(path);
         when is_err(prior) {
             tui_on_error(st, unwrap_err(prior));
-            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+            term tui_key_loop(chats, active, bodies, scripted);
         };
         let wire = wire_path_for(path);
-        when wire == "" { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
-        let cfg = make_turn_config(base.cwd, st.model, base.tools, source, path, wire, base.max_steps);
-        when cfg.session_path == "" || cfg.wire_path == "" || cfg.max_steps <= 0 {
-            tui_on_error(st, "Invalid session configuration");
-            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
-        };
+        when wire == "" { term tui_key_loop(chats, active, bodies, scripted); };
+        let cfg = make_turn_config(base.cwd, st.model, base.tools, base.source, path, wire, base.max_steps);
         let next = tui_new(st.model, path);
         next.set_mode(st.mode);
-        next.set_input(st.input);
         let messages = unwrap(prior);
         next.set_blocks(tui_push_str(tui_history_blocks(messages), "Ctrl-R  Sessions    /new  New chat"));
-        term tui_key_loop(cfg, source, bodies, scripted, next, cols, rows, consumed, messages);
+        chats <- tui_chat(cfg, next, messages);
+        term tui_key_loop(chats, chats.Count#() - 1, bodies, scripted);
+    };
+    // Never launch a second writer or change model mid-turn. Leave any
+    // draft in place for the user to submit after completion.
+    when chat.pid > 0 && (enter || k == TUI_KEY_CTRL_P) {
+        st.set_status("busy: Ctrl-R sessions or /new");
+        term tui_key_loop(chats, active, bodies, scripted);
     };
     let model_command = enter && st.input == "/model";
     when k == TUI_KEY_CTRL_P || model_command {
         when model_command { st.set_input(""); };
         when scripted {
             st.set_blocks(tui_push_str(st.blocks, "[model] Model selection is available in live sessions."));
-            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+            term tui_key_loop(chats, active, bodies, scripted);
         };
-        let choice = tui_pick_model(st.model, cols, rows);
+        let choice = tui_pick_model(chats, st.model, cols, rows);
         when is_err(choice) {
             st.set_blocks(tui_push_str(st.blocks, "[error] " + unwrap_err(choice)));
             st.set_scroll(0);
-            term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+            term tui_key_loop(chats, active, bodies, scripted);
         };
         let model = unwrap(choice);
-        when model == "" { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
+        when model == "" { term tui_key_loop(chats, active, bodies, scripted); };
         let next = make_turn_config(base.cwd, model, base.tools, ModelSource.Subscription,
             base.session_path, base.wire_path, base.max_steps);
+        let history = chat.history;
         let transcript = history;
         when history.Count#() > 0 && history[0].text == base.system_prompt {
             transcript = comp_append_at([system_msg(next.system_prompt)], history, 1);
         };
         st.set_model(model);
-        term tui_key_loop(next, ModelSource.Subscription, bodies, false, st, cols, rows, consumed, transcript);
+        chat.configure(next);
+        chat.transcript(transcript);
+        term tui_key_loop(chats, active, bodies, scripted);
     };
     when k == TUI_KEY_CTRL_T {
         tui_toggle_mode(st);
-        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        term tui_key_loop(chats, active, bodies, scripted);
     };
     when k == TUI_KEY_ESC {
         let event = tty_scroll_event();
         let page = tui_imax(rows - 1, 1);
         let delta = tui_scroll_delta(event, page, 3);
         when delta != 0 { tui_scroll_by(st, cols, rows, delta); };
-        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        term tui_key_loop(chats, active, bodies, scripted);
     };
     when k == TUI_KEY_DEL {
         when st.input::Length > 0 {
             st.set_input(st.input[0:st.input::Length - 1]);
         };
-        term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+        term tui_key_loop(chats, active, bodies, scripted);
     };
-    when k == TUI_KEY_CR || k == TUI_KEY_LF {
-        let sub: TuiSubmit = tui_submit(base, source, bodies, scripted, consumed,
-            history, st, cols, rows);
-        term tui_key_loop(base, source, bodies, scripted, st, cols, rows,
-            sub.consumed, sub.history);
+    when enter && st.input != "" {
+        let cfg = base;
+        when scripted && chat.consumed >= 0 {
+            cfg = with_source(base, ModelSource.Scripted(tui_slice_from(bodies, chat.consumed)));
+        };
+        when cfg.session_path != "" && cfg.wire_path != "" && cfg.max_steps > 0 {
+            when !tui_launch(chat, cfg, st.input) { tui_on_error(st, "Cannot start agent"); };
+        };
     };
     when k >= 32 && k < TUI_KEY_DEL {
         st.set_input(tui_append_char(st.input, k));
     };
-    term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
+    term tui_key_loop(chats, active, bodies, scripted);
 };
 
 // tui_interactive — the live tty entry: enter raw mode (restored on every exit
@@ -440,5 +460,5 @@ defn tui_interactive_with(base: TurnConfig, source: ModelSource, bodies: List<St
         let _flushed = flush();
         restore_raw(saved);
     };
-    term tui_key_loop(base, source, bodies, scripted, st, cols, rows, 0, history);
+    term tui_key_loop([tui_chat(with_source(base, source), st, history)], 0, bodies, scripted);
 };

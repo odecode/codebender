@@ -117,6 +117,9 @@ jobs:
       - name: Verify scrolling in a scripted terminal
         run: scripts/test-tui-scroll.sh
 
+      - name: Verify parallel agents and session badges in a scripted terminal
+        run: scripts/test-tui-parallel.sh
+
       - name: Run the test suite
         run: |
           cores=$(nproc)

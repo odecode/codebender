@@ -576,7 +576,10 @@ defn tui_status_line(st: TuiState, cols: Int)
         + " session=" + st.session;
     let full: String = base;
     when st.input::Length > 0 {
-        full = base + " | > " + st.input;
+        // Keep the draft visible even when the session path fills the row.
+        let prompt = " | > " + st.input;
+        when prompt::Length >= cols { term prompt[prompt::Length - cols:prompt::Length]; };
+        full = tui_truncate(base, cols - prompt::Length) + prompt;
     };
     term tui_truncate(full, cols);
 };

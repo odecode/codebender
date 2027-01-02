@@ -421,10 +421,14 @@ export defn run_in_directory(cmd: String, cwd: String, timeout_ms: Int, max_outp
     let dir = to_c_string(cwd);
     let nullpath = to_c_string("/dev/null");
     let change_dir = cwd::Length > 0;
+    // A TUI worker may be stopped while blocked in pump. Do not leave its
+    // shell running without a timeout supervisor. Check for the fork race.
+    let supervisor = syscall(39);
     let pid: Int = syscall(SYS_FORK);
     when pid == 0 {
         let input_fd = syscall(2, nullpath, 0, 0);
-        when input_fd >= 0 && syscall(SYS_SETPGID, 0, 0) == 0 &&
+        when input_fd >= 0 && syscall(SYS_PRCTL, 1, SIGKILL) == 0 && syscall(110) == supervisor &&
+             syscall(SYS_SETPGID, 0, 0) == 0 &&
              syscall(33, input_fd, 0) == 0 && syscall(33, wr, 1) == 1 && syscall(33, wr, 2) == 2 &&
              syscall(SYS_CLOSE_RANGE, 3, 4294967295, CLOSE_RANGE_CLOEXEC) == 0 &&
              syscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
