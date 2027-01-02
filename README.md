@@ -55,10 +55,13 @@ The TUI and mobile companion share the model saved for your profile. Use `model`
 | --- | --- |
 | Work interactively | `tui`. **Ctrl-T** toggles compact/full tool output; **Ctrl-P** or `/model` opens the model picker. |
 | Scroll session history | **↑ / ↓** move one row, the mouse wheel moves three, and **Page Up / Page Down** move one screen. Hold **Shift** to select text in terminals that support it. |
-| Continue a saved chat in the TUI | **Ctrl-R** or `/sessions`, then arrows and Enter. Use `/new` to start fresh. |
+| Switch chats while an agent works | **Ctrl-R** or `/sessions`, then arrows and Enter. Choose **+ New chat** or type `/new` to start another agent without interrupting the first. |
+| Check progress | In the picker, `*` marks the current chat, `[running]` marks active turns, and `[unread]` marks background completions until you open the chat. |
 | Inspect saved chats outside the TUI | `sessions` lists them; `sessions <id>` prints the saved messages as JSONL. |
 | Send prompts from a script | `run --prompt <text>` for one turn; `chat` for one turn per stdin line. Both support `--json`. |
 | Consume streamed events | `serve` emits JSONL for one prompt per stdin line; `serve-one` treats all of stdin as one multiline prompt. |
+
+Each chat keeps its own draft and runs one turn at a time. If you press Enter while that chat is busy, your draft stays in the input line; submit it again when the turn ends. Agents share the working directory, so avoid asking them to edit the same files at once. Badges last for the current TUI process. Quitting the TUI stops its agent workers.
 
 Use `--session <id>` to continue the same conversation across invocations. A bare ID names `~/.codebender/sessions/<id>.jsonl` (default ID: `default`); an explicit path is used as given. The transcript, `.wire.jsonl` and `.audit.jsonl` sidecars can contain prompts, model traffic and tool output. Treat them as private. Tools run with your account's permissions; the working directory is not a sandbox.
 

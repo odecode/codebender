@@ -1,0 +1,240 @@
+// Interactive only: blocking model reads and tool dispatch happen in a forked
+// turn. The parent owns the terminal and one display and cursor per path.
+import "./loop.bv";
+import "./tui_display.bv";
+import { record_write_all } from "./jsonl_writer.bv";
+import { syscall } from "std/posix/syscall.bv";
+import { poll_new, poll_set, poll_wait, poll_events, poll_free } from "std/os/poll.bv";
+import { buf_new, buf_free, buf_received } from "std/net/bytes.bv";
+
+obj TuiChat {
+    cfg: TurnConfig;
+    view: TuiState;
+    history: List<Message>;
+    consumed: Int;
+    pid: Int;
+    fd: Int;
+    tail: StringBuilder;
+    unread: Bool;
+    settled: Bool;
+
+    defn select() [true][!unread] { unread = false; };
+    defn configure(c: TurnConfig) [true][cfg.model_id == c.model_id] { cfg = c; };
+    defn transcript(ms: List<Message>) [true][history.Count#() == ms.Count#()] { history = ms; };
+    defn fragment(s: StringBuilder) [true][tail.used == s.used] { tail = s; };
+    defn start(p: Int, r: Int) [p > 0 && r >= 0][pid == p && fd == r && !settled] {
+        pid = p; fd = r; settled = false;
+    };
+    defn commit(n: Int) [n >= 0][consumed == n && settled] { consumed = n; settled = true; };
+    defn finish(hidden: Bool) [true][pid == 0 && fd == -1 && unread == hidden] {
+        pid = 0; fd = -1; unread = hidden;
+    };
+};
+
+defn tui_chat(cfg: TurnConfig, view: TuiState, history: List<Message>)
+    [true][term.pid == 0 && term.fd == -1 && !term.unread && term.consumed == 0] -> TuiChat {
+    term TuiChat { cfg: cfg, view: view, history: history, consumed: 0,
+        pid: 0, fd: -1, tail: tui_no_pending(), unread: false, settled: false };
+};
+
+defn tui_send(fd: Int, line: String) [fd >= 0][term || !term] -> Bool {
+    let data = line + "\n";
+    term record_write_all(fd, StringData#(data) as Int, data::Length, 0) == data::Length;
+};
+
+// Follow the normal event protocol. Send only the new transcript suffix on
+// completion, unless compaction or refreshed conditioning replaced the prefix.
+defn tui_worker(fd: Int, ts: TurnState, prior: List<Message>)
+    [fd >= 0][term == 0 || term == 1] -> Int {
+    let steps = ts.steps;
+    let step = turn_next(ts);
+    let state = step.state;
+    when state.steps != steps {
+        when !tui_send(fd, "{\"steps\":" + (state.steps as String) + "}") { term 1; };
+    };
+    let events = step.events;
+    foreach i in 0..events.Count#() {
+        // Unlike the public protocol, quote raw tool arguments here. Even
+        // pretty-printed JSON must occupy exactly one private pipe record.
+        let line = match events[i] {
+            ToolCall(_, name, args) => "{\"type\":\"tool_call\",\"name\":" + json_quote(name)
+                + ",\"args\":" + json_quote(args) + "}",
+            _ => event_to_json(events[i]),
+        };
+        when !tui_send(fd, line) { term 1; };
+    };
+    when !step.done { term tui_worker(fd, state, prior); };
+    let ms = state.messages;
+    let first = prior.Count#();
+    when state.summary != "" || first > ms.Count#() || (first > 0 && ms[0].text != prior[0].text) {
+        first = 0;
+        when !tui_send(fd, "reset") { term 1; };
+    };
+    foreach i in first..ms.Count#() {
+        when !tui_send(fd, json_quote(message_line(ms[i]))) { term 1; };
+    };
+    when !state.persisted {
+        when !tui_send(fd, event_to_json(Event.ErrorEvent("Session could not be saved"))) { term 1; };
+    };
+    when !tui_send(fd, "{\"calls\":" + (state.model_calls as String) + "}") { term 1; };
+    term 0;
+};
+
+defn tui_launch(chat: TuiChat, cfg: TurnConfig, text: String)
+    [cfg.max_steps > 0 && cfg.session_path != "" && cfg.wire_path != ""]
+    [term || !term] -> Bool {
+    when chat.pid != 0 || text == "" { term false; };
+    let fds = Malloc#(8) as Int;
+    when SysCall#("Pipe2", fds, 524288) != 0 { Free#(fds as Ptr); term false; };
+    let rd = Load#(fds, 4);
+    let wr = Load#(fds + 4, 4);
+    Free#(fds as Ptr);
+    let parent = syscall(39); // getpid
+    let pid = syscall(57); // Linux fork, as in bounded.bv
+    when pid == 0 {
+        syscall(3, rd);
+        // PR_SET_PDEATHSIG plus a parent check covers a terminal disappearing
+        // both before and after the child has armed the death signal.
+        when syscall(157, 1, 9) != 0 || syscall(110) != parent {
+            syscall(60, 1);
+            term false;
+        };
+        // Never consume terminal keys or write frames from a worker.
+        let path = to_c_string("/dev/null");
+        let dev = syscall(2, path, 2, 0);
+        when dev < 0 || syscall(33, dev, 0) != 0 || syscall(33, dev, 1) != 1 || wr < 0 {
+            syscall(60, 1);
+            term false;
+        };
+        syscall(3, dev);
+        let ts = turn_begin_with_event_history(cfg, chat.history, text, false);
+        let code = tui_worker(wr, ts, chat.history);
+        syscall(60, code);
+    };
+    syscall(3, wr);
+    when pid <= 0 || rd < 0 { syscall(3, rd); term false; };
+    chat.start(pid, rd);
+    let st = chat.view;
+    st.set_input(""); st.set_scroll(0); st.set_steps(0); st.set_status("running");
+    tui_user(st, text);
+    term true;
+};
+
+defn tui_receive(chat: TuiChat, line: String) [true][term || !term] -> Bool {
+    let st = chat.view;
+    when line == "reset" { chat.transcript([]); term true; };
+    when line::Length > 0 && byte_at(line, 0) == 34 {
+        let msg = sess_parse_message(json_view_string(line, 0));
+        when is_err(msg) { term false; };
+        chat.transcript(push_message(chat.history, unwrap(msg)));
+        term true;
+    };
+    let calls = arg_int_or(line, "calls", -1);
+    when calls >= 0 && chat.consumed >= 0 { chat.commit(chat.consumed + calls); term true; };
+    let steps = arg_int_or(line, "steps", -1);
+    when steps >= 0 { st.set_steps(steps); term true; };
+    let kind = arg_str_or(line, "type", "");
+    when kind == "assistant_delta" { tui_on_delta(st, arg_str_or(line, "text", "")); term true; };
+    when kind == "error" { tui_on_error(st, arg_str_or(line, "message", "")); term true; };
+    when kind == "tool_result" {
+        tui_on_tool_result(st, arg_bool_or(line, "ok", false), arg_str_or(line, "output", ""));
+        term true;
+    };
+    when kind == "tool_call" {
+        tui_on_tool_call(st, arg_str_or(line, "name", ""), arg_str_or(line, "args", ""));
+        term true;
+    };
+    when kind == "turn_end" {
+        let pos = arg_pos(line, "tokens");
+        when pos < 0 || pos >= line::Length { term false; };
+        let tokens = line[pos:line::Length - 1];
+        tui_on_turn_end(st, arg_str_or(line, "reason", ""), arg_int_or(tokens, "in", 0), arg_int_or(tokens, "out", 0));
+        term true;
+    };
+    term false;
+};
+
+// Each ready pipe gets one bounded read per poll, including while picking.
+defn tui_drain(chat: TuiChat) [chat.fd >= 0][term || !term] -> Bool {
+    let buf = buf_new(16384);
+    defer { buf_free(buf); };
+    let n = syscall(0, chat.fd, buf.ptr, buf.cap);
+    when n == -4 { term true; };
+    when n <= 0 || n > buf.cap { term false; };
+    let data = buf_slice_string(buf_received(buf, n), 0, n);
+    let start = 0;
+    foreach i in 0..data::Length {
+        when byte_at(data, i) == 10 {
+            let line = data[start:i];
+            when chat.tail.used > 0 {
+                line = into_string(append_str(chat.tail, line));
+                chat.fragment(tui_no_pending());
+            };
+            when !tui_receive(chat, line) { term false; };
+            start = i + 1;
+        };
+    };
+    // Long tool results can span many pipe reads. Grow a partial record
+    // without rescanning or copying its entire prefix on each wakeup.
+    when start < data::Length {
+        let partial = chat.tail;
+        when partial.used == 0 { partial = new_builder(); };
+        chat.fragment(append_str(partial, data[start:data::Length]));
+    };
+    term true;
+};
+
+defn tui_reap(pid: Int) [pid > 0][term || !term] -> Bool {
+    let rc = syscall(61, pid, 0, 0);
+    when rc == -4 { term tui_reap(pid); };
+    term rc == pid;
+};
+
+defn tui_stop(chat: TuiChat, hidden: Bool) [chat.pid > 0][term || !term] -> Bool {
+    let pid = chat.pid;
+    when !chat.settled {
+        syscall(62, pid, 9);
+        tui_on_error(chat.view, "Agent stopped before completing the turn");
+    };
+    when chat.tail.used > 0 {
+        builder_free(chat.tail);
+        chat.fragment(tui_no_pending());
+    };
+    syscall(3, chat.fd);
+    let reaped = tui_reap(pid);
+    chat.finish(hidden);
+    term reaped;
+};
+
+// -2 requests a repaint; no timer-driven drawing while waiting for input.
+defn tui_wait(chats: List<TuiChat>, visible: Int) [true][term >= -4096] -> Int {
+    let key = tui_poll(chats, visible);
+    when key == -4096 { term tui_wait(chats, visible); };
+    term key;
+};
+
+// Release the poll set before waiting again on background-only activity.
+defn tui_poll(chats: List<TuiChat>, visible: Int) [true][term >= -4096] -> Int {
+    let result = poll_new(chats.Count#() + 1);
+    when is_err(result) { term -1; };
+    let ps = unwrap(result);
+    defer { poll_free(ps); };
+    poll_set(ps, 0, 0, 1);
+    foreach i in 0..chats.Count#() { poll_set(ps, i + 1, chats[i].fd, 1); };
+    let ready = poll_wait(ps, 60000);
+    when ready < 0 && ready != -4 { term -1; };
+    let redraw = ready <= 0;
+    foreach i in 0..chats.Count#() {
+        let chat = chats[i];
+        when poll_events(ps, i + 1) != 0 && chat.fd >= 0 && chat.pid > 0 {
+            when i == visible { redraw = true; };
+            when !tui_drain(chat) {
+                let _ok = tui_stop(chat, i != visible);
+                when visible < 0 { redraw = true; };
+            };
+        };
+    };
+    when poll_events(ps, 0) != 0 { term read_key(); };
+    when redraw { term -2; };
+    term -4096;
+};
