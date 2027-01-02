@@ -7,18 +7,18 @@
 # The compiler checkout is a sibling worktree, not vendored here: Briev is
 # under active development and the harness intentionally tracks it.
 #
-# Fork snapshot of upstream main with declaration-level verification reports.
+# Includes Briev PR #357: inline struct assignment in object members.
 
 [briev]
 repo    = "https://github.com/odecode/brief-lang.git"
-branch  = "integration/codebender-178"
-commit  = "0f3cf359e78f2aa1a5bd2cc2c43745a23d262ed8"
+branch  = "integration/codebender-185"
+commit  = "5d860c53c2982dd830256c6b0777fede5ec88c33"
 version = "1.0.0"
 
 # sha256 of the local brievc binary used to verify this pin.
 # Informational; the binary is rebuilt per host, so this is a sanity check,
 # not a hard gate. First 16 hex chars.
-binary_sha256_prefix = "09c2b93e0f6fa2cc"
+binary_sha256_prefix = "eaaee112c285b85f"
 
 # Paths (relative to this repo) that the build scripts resolve by default.
 # Override with BRIEV_ROOT / BRIEVC / BRIEV_STDLIB_PATH.
