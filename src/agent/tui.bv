@@ -54,7 +54,7 @@ import "./model_source.bv";
 import "./term.bv";
 import "./tui_models.bv";
 import "./session_catalog.bv";
-import { home_dir, session_dir, resolve_session_path, wire_path_for, ensure_session_dir } from "../client.bv";
+import { home_dir, session_dir, resolve_session_path, wire_path_for, ensure_session_dir, resume_history } from "../client.bv";
 import { clock_ns_res } from "std/os/time.bv";
 
 // The stored system instructions are model context, not a chat bubble.
@@ -336,7 +336,7 @@ defn tui_key_loop(base: TurnConfig, source: ModelSource, bodies: List<String>,
         };
         let path = unwrap(picked);
         when path == "" || path::Length == 0 { term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history); };
-        let prior = load_session_or_empty(path);
+        let prior = resume_history(path);
         when is_err(prior) {
             tui_on_error(st, unwrap_err(prior));
             term tui_key_loop(base, source, bodies, scripted, st, cols, rows, consumed, history);
